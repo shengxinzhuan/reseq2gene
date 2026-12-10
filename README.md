@@ -299,6 +299,22 @@ busco -i out_predict/proteins.faa -m proteins \
 （embryophyta_odb10，蛋白模式）C 86.2% [S 84.6%, D 1.6%]，参考注释本身为
 C 82.2%。
 
+## 性能（assembly 实测）
+
+同一份数据（PE 150，3,134 万对 reads；参考 386 Mb / 27,381 基因），`--cpu 64
+--k 25`，且开启全部可选功能（`--max-recall --fill-gaps --local-assemble
+--alt-pseudo`）：
+
+| 指标 | 实测 |
+|---|---|
+| 总墙钟 | **19 min 43 s**（平均 CPU 利用率 ≈ 26 核，user CPU 29,853 s） |
+| 峰值内存（VmHWM） | **55.3 GB**，出现在 unitig 阶段；k-mer 计数结束时为 32.0 GB（k=25 计数表 ≈ 21.5 GB 是主要常驻） |
+| 阶段拆分（s） | count 281 → unitig 206 → cleanup 54 → scaffold 152 → 招募定位 151 → reads 补洞 110 → 局部组装 188 |
+
+参考：Easy353 作者报告每样本 <30 min / <10 GB，但其只处理 353 个位点且任务
+定义不同，与上表不构成直接对比；本表为全注释 27,381 基因 + 伪染色体 + 等位
+清理 + 二级补洞的全流程。
+
 ## 已知限制
 
 - **依赖近缘种参考与注释**：参考缺失、注释错误或样本与参考分歧过大时，

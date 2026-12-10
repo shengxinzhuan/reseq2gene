@@ -339,6 +339,24 @@ Gene-level CDS coverage: ≥50% for 78.6%, ≥95% for 66.7%, median 100%. BUSCO
 (embryophyta_odb10, protein mode): C 86.2% [S 84.6%, D 1.6%] vs C 82.2% for
 the reference annotation itself.
 
+## Performance (assembly, measured)
+
+Same dataset (PE 150, 31.34 M read pairs; reference 386 Mb / 27,381 genes),
+`--cpu 64 --k 25`, with all optional features enabled (`--max-recall
+--fill-gaps --local-assemble --alt-pseudo`):
+
+| Metric | Measured |
+|---|---|
+| Total wall clock | **19 min 43 s** (mean CPU utilization ≈ 26 cores, user CPU 29,853 s) |
+| Peak memory (VmHWM) | **55.3 GB**, reached during unitig construction; 32.0 GB at the end of k-mer counting (the k=25 count table ≈ 21.5 GB is the dominant resident cost) |
+| Stage breakdown (s) | count 281 → unitig 206 → cleanup 54 → scaffold 152 → recruitment/placement 151 → read gap-fill 110 → local assembly 188 |
+
+For reference: Easy353's authors report <30 min / <10 GB per sample, but it
+processes only the 353 loci and defines the task differently, so that figure
+is not a direct comparison; the table above is the full pipeline over all
+27,381 annotated genes + pseudo-genome + allele purging + secondary gap
+filling.
+
 ## Known limitations
 
 - **Depends on the related-species reference and its annotation**: if the
