@@ -1,0 +1,249 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="1650" viewBox="0 0 1240 1650" font-family="'Comic Sans MS','Chalkboard SE','ZCOOL KuaiLe','Muyao-Softbrush','Noto Sans CJK SC','PingFang SC','Microsoft YaHei',cursive,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto"><path d="M0,0 L9,5 L0,10 z" fill="#595959"/></marker>
+    <marker id="arrG" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto"><path d="M0,0 L9,5 L0,10 z" fill="#389E0D"/></marker>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="3" dy="4" stdDeviation="3" flood-color="#000000" flood-opacity="0.12"/></filter>
+  </defs>
+  <rect width="1240" height="1650" fill="#FFFFFF"/>
+  <circle cx="1170" cy="70" r="40" fill="#FCFCFE"/>
+  <rect x="30" y="1500" width="90" height="90" rx="18" fill="#FCFCFE"/>
+  <circle cx="90" cy="90" r="26" fill="#FCFCFE"/>
+
+  <text x="620" y="52" font-size="26" font-weight="bold" text-anchor="middle" fill="#262626">reseq2gene：让“表哥”帮我们标注自己</text>
+  <text x="620" y="82" font-size="13" text-anchor="middle" fill="#8C8C8C">重测序 reads × 近缘种参考基因组 + 注释 —— 找回样本编码区，坐标仍与参考对齐</text>
+  <path d="M196,44 l4,-10 4,10 10,4 -10,4 -4,10 -4,-10 -10,-4 z" fill="#FAAD14"/>
+  <path d="M1040,60 l3,-8 3,8 8,3 -8,3 -3,8 -3,-8 -8,-3 z" fill="#FAAD14"/>
+
+  <!-- ============ panel 1: inputs ============ -->
+  <rect x="50" y="108" width="1140" height="184" rx="16" fill="#FCFCFD" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="142" r="16" fill="#1890FF"/><text x="84" y="148" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">1</text>
+  <text x="112" y="148" font-size="16" font-weight="bold" fill="#333">输入：样本的 reads + 近缘种的“说明书”</text>
+
+  <g transform="translate(150,190) rotate(-8)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#1890FF"/><polygon points="13,-7 24,0 13,7" fill="#1890FF"/></g>
+  <g transform="translate(210,172) rotate(6)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#13C2C2"/><polygon points="13,-7 24,0 13,7" fill="#13C2C2"/></g>
+  <g transform="translate(275,185) rotate(-3)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#722ED1"/><polygon points="13,-7 24,0 13,7" fill="#722ED1"/></g>
+  <g transform="translate(330,168) rotate(10)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#EB2F96"/><polygon points="13,-7 24,0 13,7" fill="#EB2F96"/></g>
+  <g transform="translate(165,235) rotate(4)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#EB2F96"/><polygon points="13,-7 24,0 13,7" fill="#EB2F96"/></g>
+  <g transform="translate(230,242) rotate(-6)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#1890FF"/><polygon points="13,-7 24,0 13,7" fill="#1890FF"/></g>
+  <g transform="translate(295,238) rotate(8)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#13C2C2"/><polygon points="13,-7 24,0 13,7" fill="#13C2C2"/></g>
+  <g transform="translate(355,228) rotate(-4)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#722ED1"/><polygon points="13,-7 24,0 13,7" fill="#722ED1"/></g>
+  <text x="252" y="272" font-size="12" font-weight="bold" fill="#595959" text-anchor="middle">样本重测序 reads（单/双端 · 可 .gz）</text>
+
+  <text x="530" y="205" font-size="30" font-weight="bold" fill="#BFBFBF" text-anchor="middle">+</text>
+
+  <rect x="620" y="180" width="420" height="26" rx="13" fill="#D9F7BE" stroke="#389E0D" stroke-width="2.5"/>
+  <rect x="660" y="180" width="36" height="26" fill="#389E0D"/>
+  <rect x="760" y="180" width="52" height="26" fill="#52C41A"/>
+  <rect x="860" y="180" width="40" height="26" fill="#389E0D"/>
+  <rect x="950" y="180" width="44" height="26" fill="#52C41A"/>
+  <text x="830" y="150" font-size="13" font-weight="bold" fill="#595959" text-anchor="middle">“表哥”——近缘种参考基因组</text>
+  <rect x="1075" y="160" width="88" height="66" rx="6" fill="#FFFFFF" stroke="#8C8C8C" stroke-width="2"/>
+  <rect x="1085" y="172" width="60" height="6" rx="3" fill="#1890FF"/>
+  <rect x="1085" y="186" width="42" height="6" rx="3" fill="#EB2F96"/>
+  <rect x="1085" y="200" width="52" height="6" rx="3" fill="#FAAD14"/>
+  <text x="1119" y="245" font-size="12" font-weight="bold" fill="#595959" text-anchor="middle">GFF3 / GTF 注释</text>
+
+  <line x1="620" y1="292" x2="620" y2="318" stroke="#595959" stroke-width="3" marker-end="url(#arr)"/>
+
+  <!-- ============ panel 2: assembly ============ -->
+  <rect x="50" y="322" width="1140" height="184" rx="16" fill="#FDFDFB" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="356" r="16" fill="#13C2C2"/><text x="84" y="362" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">2</text>
+  <text x="112" y="362" font-size="16" font-weight="bold" fill="#333">读段组装：机器吃掉短片段，吐出长 contig</text>
+
+  <g transform="translate(330,420) rotate(-6)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#1890FF"/><polygon points="13,-7 24,0 13,7" fill="#1890FF"/></g>
+  <g transform="translate(330,455) rotate(5)"><rect x="-16" y="-5" width="32" height="10" rx="5" fill="#EB2F96"/><polygon points="13,-7 24,0 13,7" fill="#EB2F96"/></g>
+  <path d="M362,408 L404,422 L388,448 L370,448 Z" fill="#F0F0F0" stroke="#8C8C8C" stroke-width="2"/>
+  <rect x="430" y="398" width="250" height="82" rx="16" fill="#E6F7FF" stroke="#2F6BBA" stroke-width="2.5" filter="url(#sh)"/>
+  <g transform="translate(472,439)">
+    <line x1="0" y1="-20" x2="0" y2="-13" stroke="#AD6800" stroke-width="7" stroke-linecap="round"/>
+    <line x1="0" y1="-20" x2="0" y2="-13" stroke="#AD6800" stroke-width="7" stroke-linecap="round" transform="rotate(90)"/>
+    <line x1="0" y1="-20" x2="0" y2="-13" stroke="#AD6800" stroke-width="7" stroke-linecap="round" transform="rotate(180)"/>
+    <line x1="0" y1="-20" x2="0" y2="-13" stroke="#AD6800" stroke-width="7" stroke-linecap="round" transform="rotate(270)"/>
+    <circle r="14" fill="#FFD591" stroke="#AD6800" stroke-width="2.5"/><circle r="4.5" fill="#FFFFFF"/>
+  </g>
+  <g transform="translate(534,433) scale(0.72)">
+    <line x1="0" y1="-20" x2="0" y2="-13" stroke="#AD6800" stroke-width="7" stroke-linecap="round"/>
+    <line x1="0" y1="-20" x2="0" y2="-13" stroke="#AD6800" stroke-width="7" stroke-linecap="round" transform="rotate(90)"/>
+    <line x1="0" y1="-20" x2="0" y2="-13" stroke="#AD6800" stroke-width="7" stroke-linecap="round" transform="rotate(180)"/>
+    <line x1="0" y1="-20" x2="0" y2="-13" stroke="#AD6800" stroke-width="7" stroke-linecap="round" transform="rotate(270)"/>
+    <circle r="14" fill="#FFD591" stroke="#AD6800" stroke-width="2.5"/><circle r="4.5" fill="#FFFFFF"/>
+  </g>
+  <rect x="596" y="414" width="70" height="46" rx="8" fill="#FFFFFF" stroke="#2F6BBA" stroke-width="2"/>
+  <text x="631" y="441" font-size="11.5" fill="#2F6BBA" text-anchor="middle">cDBG</text>
+  <rect x="680" y="430" width="26" height="18" fill="#E6F7FF" stroke="#2F6BBA" stroke-width="2.5"/>
+  <path d="M712,412 q10,-6 20,0 t20,0" stroke="#1890FF" stroke-width="7" fill="none" stroke-linecap="round"/>
+  <path d="M712,458 q10,-6 20,0 t20,0" stroke="#722ED1" stroke-width="7" fill="none" stroke-linecap="round"/>
+  <text x="884" y="405" font-size="12.5" fill="#595959">k=25 计数去错</text>
+  <text x="884" y="428" font-size="12.5" fill="#595959">压缩图 → unitig</text>
+  <text x="884" y="451" font-size="12.5" fill="#595959">tip / bubble 清理</text>
+  <text x="884" y="474" font-size="12.5" fill="#8C8C8C">（可选）双端连接 scaffold</text>
+  <text x="745" y="362" font-size="12" fill="#8C8C8C" text-anchor="end">Rust 全核并行</text>
+
+  <line x1="620" y1="506" x2="620" y2="532" stroke="#595959" stroke-width="3" marker-end="url(#arr)"/>
+
+  <!-- ============ panel 3: recruitment ============ -->
+  <rect x="50" y="536" width="1140" height="248" rx="16" fill="#FCFCFE" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="570" r="16" fill="#722ED1"/><text x="84" y="576" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">3</text>
+  <text x="112" y="576" font-size="16" font-weight="bold" fill="#333">招募与定位：磁铁 + 船锚，把 contig 挂回“表哥”的位置</text>
+
+  <rect x="150" y="660" width="940" height="26" rx="13" fill="#D9F7BE" stroke="#389E0D" stroke-width="2.5"/>
+  <rect x="280" y="660" width="50" height="26" fill="none" stroke="#FA8C16" stroke-width="3" stroke-dasharray="7 5"/>
+  <rect x="500" y="660" width="58" height="26" fill="none" stroke="#FA8C16" stroke-width="3" stroke-dasharray="7 5"/>
+  <rect x="700" y="660" width="46" height="26" fill="none" stroke="#FA8C16" stroke-width="3" stroke-dasharray="7 5"/>
+  <rect x="920" y="660" width="58" height="26" fill="none" stroke="#FA8C16" stroke-width="3" stroke-dasharray="7 5"/>
+
+  <g transform="translate(350,612)">
+    <path d="M-14,-16 V2 A14,14 0 0 0 14,2 V-16" stroke="#CF1322" stroke-width="10" fill="none"/>
+    <rect x="-19" y="2" width="10" height="15" fill="#595959"/>
+    <rect x="9" y="2" width="10" height="15" fill="#595959"/>
+    <path d="M-32,-4 l-8,-2 7,-5 M32,-4 l8,-2 -7,-5" stroke="#FA541C" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+  </g>
+  <rect x="392" y="600" width="152" height="24" rx="12" fill="#E6F7FF" stroke="#91D5FF"/>
+  <text x="468" y="617" font-size="12" fill="#1D5D9C" text-anchor="middle">DNA 唯一 k-mer ×磁铁</text>
+
+  <g transform="translate(860,610)">
+    <circle cy="-16" r="5.5" fill="none" stroke="#237804" stroke-width="3.5"/>
+    <line x1="0" y1="-10" x2="0" y2="14" stroke="#237804" stroke-width="3.5" stroke-linecap="round"/>
+    <line x1="-8" y1="-4" x2="8" y2="-4" stroke="#237804" stroke-width="3.5" stroke-linecap="round"/>
+    <path d="M-11,8 Q0,22 11,8" stroke="#237804" stroke-width="3.5" fill="none" stroke-linecap="round"/>
+  </g>
+  <rect x="700" y="600" width="132" height="24" rx="12" fill="#F6FFED" stroke="#B7EB8F"/>
+  <text x="766" y="617" font-size="12" fill="#237804" text-anchor="middle">蛋白锚点 ×船锚</text>
+
+  <g transform="translate(600,600)"><path d="M0,0 q12,-9 26,0 t26,0" stroke="#1890FF" stroke-width="7" fill="none" stroke-linecap="round"/></g>
+  <g transform="translate(980,600)"><path d="M0,0 q12,-9 26,0 t26,0" stroke="#722ED1" stroke-width="7" fill="none" stroke-linecap="round"/></g>
+  <line x1="330" y1="640" x2="302" y2="656" stroke="#FA541C" stroke-width="2.5" stroke-dasharray="6 4"/>
+  <line x1="845" y1="634" x2="938" y2="656" stroke="#52C41A" stroke-width="2.5" stroke-dasharray="6 4"/>
+  <line x1="630" y1="618" x2="548" y2="656" stroke="#595959" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <line x1="1005" y1="618" x2="972" y2="656" stroke="#595959" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+
+  <text x="620" y="720" font-size="12.5" font-weight="bold" fill="#595959" text-anchor="middle">图只按 reads 证据成形：参考只“贴标签”、不改连接 —— 真通的还是硬凑的，可逐条核对</text>
+  <text x="620" y="744" font-size="12.5" fill="#8C8C8C" text-anchor="middle">橙色虚线框 = 注释里的基因窗口（± flank 5 kb）；多条 contig 投票定位置与朝向，拿不准就宁缺毋滥</text>
+
+  <line x1="620" y1="784" x2="620" y2="810" stroke="#595959" stroke-width="3" marker-end="url(#arr)"/>
+
+  <!-- ============ panel 4: pseudo genome ============ -->
+  <rect x="50" y="814" width="1140" height="216" rx="16" fill="#FEFCFA" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="848" r="16" fill="#FA8C16"/><text x="84" y="854" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">4</text>
+  <text x="112" y="854" font-size="16" font-weight="bold" fill="#333">伪基因组：样本涂进“表哥”的基因窗口，坐标一点不动</text>
+
+  <rect x="120" y="905" width="60" height="26" fill="#F0F0F0" stroke="#BFBFBF" stroke-width="1.5"/>
+  <text x="150" y="923" font-size="11" fill="#8C8C8C" text-anchor="middle">N</text>
+  <rect x="180" y="905" width="88" height="26" fill="#1890FF" stroke="#0958D9" stroke-width="1.5"/>
+  <rect x="268" y="905" width="52" height="26" fill="#F0F0F0" stroke="#BFBFBF" stroke-width="1.5"/>
+  <text x="294" y="923" font-size="11" fill="#8C8C8C" text-anchor="middle">N</text>
+  <rect x="320" y="905" width="95" height="26" fill="#13C2C2" stroke="#08979C" stroke-width="1.5"/>
+  <rect x="415" y="905" width="55" height="26" fill="#F0F0F0" stroke="#BFBFBF" stroke-width="1.5"/>
+  <text x="442" y="923" font-size="11" fill="#8C8C8C" text-anchor="middle">N</text>
+  <rect x="470" y="905" width="90" height="26" fill="#722ED1" stroke="#531DAB" stroke-width="1.5"/>
+  <rect x="560" y="905" width="60" height="26" fill="#F0F0F0" stroke="#BFBFBF" stroke-width="1.5"/>
+  <text x="590" y="923" font-size="11" fill="#8C8C8C" text-anchor="middle">N</text>
+  <rect x="620" y="905" width="80" height="26" fill="#EB2F96" stroke="#C41D7F" stroke-width="1.5"/>
+  <rect x="700" y="905" width="60" height="26" fill="#F0F0F0" stroke="#BFBFBF" stroke-width="1.5"/>
+  <text x="730" y="923" font-size="11" fill="#8C8C8C" text-anchor="middle">N</text>
+  <text x="440" y="885" font-size="12.5" fill="#595959" text-anchor="middle">target_pseudo.fa：染色体框架 = 参考，窗口内 = 样本序列</text>
+  <text x="440" y="975" font-size="11.5" fill="#8C8C8C" text-anchor="middle">未覆盖仍是 N · --fill-gaps 共识修补 · --local-assemble 填长缺口</text>
+
+  <g transform="translate(950,900)">
+    <path d="M0,0 q12,-9 26,0 t26,0" stroke="#1890FF" stroke-width="7" fill="none" stroke-linecap="round"/>
+    <path d="M-6,12 q12,-9 26,0 t26,0" stroke="#EB2F96" stroke-width="7" fill="none" stroke-linecap="round" opacity="0.75"/>
+    <text x="52" y="34" font-size="17" fill="#CF1322" font-weight="bold">×2</text>
+  </g>
+  <rect x="1000" y="935" width="70" height="10" rx="5" fill="#434343"/>
+  <path d="M1002,945 L1068,945 L1054,968 L1016,968 Z" fill="#8C8C8C"/>
+  <text x="1002" y="1000" font-size="11.5" fill="#8C8C8C">扫进簸箕：*_purged / *_het</text>
+  <text x="1002" y="1022" font-size="11.5" fill="#8C8C8C">--alt-pseudo 第二套等位</text>
+
+  <text x="590" y="1022" font-size="11.5" fill="#8C8C8C" text-anchor="middle">每个基因好不好，都记在 target_gene_manifest.tsv——训练选择与评估的真值索引</text>
+
+  <line x1="620" y1="1030" x2="620" y2="1062" stroke="#389E0D" stroke-width="3.5" marker-end="url(#arrG)"/>
+  <text x="640" y="1052" font-size="12" font-weight="bold" fill="#389E0D">target_pseudo.fa（标准 FASTA，随便喂给谁）</text>
+
+  <!-- ============ panel 5: prediction trilemma ============ -->
+  <rect x="50" y="1066" width="1140" height="308" rx="16" fill="#FEFEFC" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="1100" r="16" fill="#EB2F96"/><text x="84" y="1106" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">5</text>
+  <text x="112" y="1106" font-size="16" font-weight="bold" fill="#333">求基因结构 · 三岔路（predict 可选，不做也有完整编码区序列）</text>
+
+  <rect x="110" y="1130" width="330" height="195" rx="14" fill="#FFFFFF" stroke="#722ED1" stroke-width="2.5" filter="url(#sh)"/>
+  <rect x="200" y="1140" width="110" height="24" rx="12" fill="#F9F0FF" stroke="#D3ADF7"/>
+  <text x="255" y="1157" font-size="11.5" fill="#531DAB" text-anchor="middle">有 GPU · 首选</text>
+  <g transform="translate(275,1216)">
+    <rect x="-32" y="-32" width="64" height="64" rx="8" fill="#D9D9D9" stroke="#722ED1" stroke-width="2.5"/>
+    <rect x="-14" y="-14" width="28" height="28" rx="4" fill="#722ED1"/>
+    <line x1="-20" y1="-38" x2="-20" y2="-32" stroke="#722ED1" stroke-width="3"/><line x1="0" y1="-38" x2="0" y2="-32" stroke="#722ED1" stroke-width="3"/><line x1="20" y1="-38" x2="20" y2="-32" stroke="#722ED1" stroke-width="3"/>
+    <line x1="-20" y1="32" x2="-20" y2="38" stroke="#722ED1" stroke-width="3"/><line x1="0" y1="32" x2="0" y2="38" stroke="#722ED1" stroke-width="3"/><line x1="20" y1="32" x2="20" y2="38" stroke="#722ED1" stroke-width="3"/>
+    <line x1="-38" y1="-14" x2="-32" y2="-14" stroke="#722ED1" stroke-width="3"/><line x1="-38" y1="0" x2="-32" y2="0" stroke="#722ED1" stroke-width="3"/><line x1="-38" y1="14" x2="-32" y2="14" stroke="#722ED1" stroke-width="3"/>
+    <line x1="32" y1="-14" x2="38" y2="-14" stroke="#722ED1" stroke-width="3"/><line x1="32" y1="0" x2="38" y2="0" stroke="#722ED1" stroke-width="3"/><line x1="32" y1="14" x2="38" y2="14" stroke="#722ED1" stroke-width="3"/>
+    <path d="M7,-25 L-7,-1 L-1,-1 L-6,23 L9,-3 L2,-3 Z" fill="#FADB14" stroke="#AD6800" stroke-width="2"/>
+  </g>
+  <text x="275" y="1265" font-size="13.5" font-weight="bold" fill="#333" text-anchor="middle">深度学习全基因组预测</text>
+  <text x="275" y="1289" font-size="12.5" fill="#595959" text-anchor="middle">ANNEVO · Tiberius · Helixer</text>
+  <text x="275" y="1311" font-size="11" fill="#8C8C8C" text-anchor="middle">快而准，天然吃染色体级长输入</text>
+
+  <rect x="460" y="1130" width="330" height="195" rx="14" fill="#FFFFFF" stroke="#13C2C2" stroke-width="2.5" filter="url(#sh)"/>
+  <rect x="560" y="1140" width="130" height="24" rx="12" fill="#E6FFFB" stroke="#87E8DE"/>
+  <text x="625" y="1157" font-size="11.5" fill="#006D75" text-anchor="middle">只要快 · 不求精确</text>
+  <g transform="translate(595,1200)">
+    <rect x="-22" y="-13" width="44" height="26" rx="5" fill="#BFBFBF" stroke="#595959" stroke-width="2"/>
+    <circle cx="10" cy="0" r="5" fill="#FFFFFF" stroke="#595959" stroke-width="1.5"/>
+    <polygon points="16,-5 96,-27 96,27 16,5" fill="#FAAD14" opacity="0.30"/>
+    <rect x="50" y="-22" width="13" height="13" rx="2" fill="#1890FF" transform="rotate(14 56 -16)"/>
+    <rect x="62" y="2" width="13" height="13" rx="2" fill="#EB2F96" transform="rotate(-9 68 8)"/>
+    <rect x="80" y="-11" width="13" height="13" rx="2" fill="#13C2C2" transform="rotate(6 86 -5)"/>
+  </g>
+  <text x="625" y="1265" font-size="13.5" font-weight="bold" fill="#333" text-anchor="middle">参考蛋白投影</text>
+  <text x="625" y="1289" font-size="12.5" fill="#595959" text-anchor="middle">miniprot · exonerate</text>
+  <text x="625" y="1311" font-size="11" fill="#8C8C8C" text-anchor="middle">几分钟到几十分钟，剪接结构较粗</text>
+
+  <rect x="810" y="1130" width="330" height="195" rx="14" fill="#FFFFFF" stroke="#FA8C16" stroke-width="2.5" filter="url(#sh)"/>
+  <rect x="915" y="1140" width="120" height="24" rx="12" fill="#FFF7E6" stroke="#FFD591"/>
+  <text x="975" y="1157" font-size="11.5" fill="#AD4E00" text-anchor="middle">无 GPU · 内置</text>
+  <g transform="translate(975,1200)">
+    <rect x="-28" y="-22" width="56" height="44" rx="10" fill="#B7EB8F" stroke="#389E0D" stroke-width="2.5"/>
+    <circle cx="-11" cy="-3" r="4" fill="#1F1F1F"/><circle cx="11" cy="-3" r="4" fill="#1F1F1F"/>
+    <path d="M-9,10 Q0,17 9,10" stroke="#1F1F1F" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+    <line x1="0" y1="-22" x2="0" y2="-31" stroke="#389E0D" stroke-width="2.5"/><circle cx="0" cy="-34" r="3.5" fill="#FAAD14"/>
+    <path d="M-20,28 L0,34 L20,28 L20,47 L0,53 L-20,47 Z" fill="#FFFFFF" stroke="#595959" stroke-width="2"/>
+    <line x1="0" y1="34" x2="0" y2="53" stroke="#595959" stroke-width="1.5"/>
+  </g>
+  <text x="975" y="1265" font-size="13.5" font-weight="bold" fill="#333" text-anchor="middle">reseq2gene predict · Augustus 自训练</text>
+  <text x="975" y="1289" font-size="12.5" fill="#595959" text-anchor="middle">用样本自身保守基因训剪接模型</text>
+  <text x="975" y="1311" font-size="11" fill="#8C8C8C" text-anchor="middle">无需预训练权重 · CPU 全程可跑</text>
+
+  <path d="M275,1325 V1350 H620" fill="none" stroke="#595959" stroke-width="2.2"/>
+  <path d="M975,1325 V1350 H620" fill="none" stroke="#595959" stroke-width="2.2"/>
+  <path d="M625,1325 V1350" fill="none" stroke="#595959" stroke-width="2.2"/>
+  <path d="M620,1350 V1366" stroke="#595959" stroke-width="2.2" marker-end="url(#arr)"/>
+  <text x="430" y="1392" font-size="12" font-weight="bold" fill="#595959" text-anchor="middle">殊途同归：基因结构 GFF3 / GTF，坐标直接对回参考注释</text>
+
+  <line x1="620" y1="1398" x2="620" y2="1406" stroke="#722ED1" stroke-width="3" marker-end="url(#arr)"/>
+
+  <!-- ============ panel 6: evaluation ============ -->
+  <rect x="50" y="1408" width="1140" height="160" rx="16" fill="#FCFCFE" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="1442" r="16" fill="#2F6BBA"/><text x="84" y="1448" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">6</text>
+  <text x="112" y="1448" font-size="16" font-weight="bold" fill="#333">拿同一把尺子量一量</text>
+
+  <rect x="150" y="1470" width="92" height="72" rx="6" fill="#FFF7E6" stroke="#AD6800" stroke-width="2"/>
+  <line x1="163" y1="1490" x2="229" y2="1490" stroke="#D3ADF7" stroke-width="5" stroke-linecap="round"/>
+  <line x1="163" y1="1506" x2="213" y2="1506" stroke="#91D5FF" stroke-width="5" stroke-linecap="round"/>
+  <line x1="163" y1="1522" x2="221" y2="1522" stroke="#FFD591" stroke-width="5" stroke-linecap="round"/>
+  <text x="196" y="1560" font-size="11.5" fill="#595959" text-anchor="middle">predictions.gff3</text>
+
+  <g transform="translate(480,1506)">
+    <circle cx="0" cy="-10" r="24" fill="#FFFFFF" stroke="#434343" stroke-width="5"/>
+    <line x1="17" y1="8" x2="36" y2="28" stroke="#434343" stroke-width="9" stroke-linecap="round"/>
+    <path d="M-11,-14 l7,9 12,-16" stroke="#389E0D" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <rect x="740" y="1462" width="300" height="100" rx="8" fill="#FFFFFF" stroke="#595959" stroke-width="2.5"/>
+  <rect x="853" y="1454" width="74" height="18" rx="6" fill="#8C8C8C"/>
+  <line x1="760" y1="1486" x2="1020" y2="1486" stroke="#BFBFBF" stroke-width="3"/>
+  <text x="760" y="1506" font-size="12" fill="#389E0D">✓ gffcompare（与参考注释逐层比）</text>
+  <text x="760" y="1524" font-size="12" fill="#389E0D">✓ BUSCO C 86.2% ＞ 参考注释 82.2%</text>
+  <text x="760" y="1542" font-size="10.5" fill="#8C8C8C">实测配置：pseudo + ANNEVO（外接）</text>
+  <text x="760" y="1556" font-size="10.5" fill="#8C8C8C">内置 predict 走同一评估框架可比</text>
+
+  <!-- footer -->
+  <text x="620" y="1620" font-size="12" fill="#8C8C8C" text-anchor="middle">reseq2gene：Rust 单二进制 · 全核并行 —— 细节、参数与实测见 README 正文</text>
+</svg>

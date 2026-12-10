@@ -1,0 +1,384 @@
+# reseq2gene — related-species-guided coding-region recruitment and gene prediction
+
+> 🌐 The canonical README is the Chinese [`README.md`](README.md) (updated
+> first); this file is its English translation.
+> 本文件是中文版 `README.md` 的英文译文，中文版为优先版本。
+
+`reseq2gene` works on resequencing DNA data. Given a **closely related
+species' genome FASTA + GFF/GTF annotation**, it first assembles the sample's
+Illumina reads **globally de novo** into contigs (the reference is entirely
+uninvolved during assembly), then locates and projects those sequences back
+onto the annotated gene windows **in reference coordinates**, building a
+sample pseudo-genome (`target_pseudo.fa`). Gene-structure prediction is
+deliberately decoupled and optional.
+
+This is not a whole-genome de novo assembler: the reference genome and
+annotation are required inputs, output coordinates match the reference, and
+only coding regions the reference can guide to are covered.
+
+![reseq2gene architecture](docs/architecture.svg)
+*Architecture diagram (labels in Chinese).*
+
+## Advantages, and how we differ from Easy353
+
+The usual point of comparison is **Easy353** (Zhang et al., *Mol Biol Evol*
+2022, doi:[10.1093/molbev/msac261](https://doi.org/10.1093/molbev/msac261),
+[github.com/plant720/Easy353](https://github.com/plant720/Easy353)): it also
+recruits sequences from resequencing reads using a related species' reference,
+but it runs on a different track — it recovers only the 353 low-copy nuclear
+Angiosperms353 markers for phylogenomics, while we target the full annotated
+coding space, keep coordinates aligned to the reference, and can additionally
+deliver sample-specific gene structures. Key advantages:
+
+- **Global de novo first — the reference locates, it never shapes**: contigs
+  are connected by read evidence alone; the reference neither participates in
+  assembly nor can it forge a connection that the reads do not support.
+  `target_placements.tsv` / `target_alleles.tsv` record each contig's anchors,
+  orientation and vote counts, so which paths genuinely exist in the graph and
+  which merely look contiguous because the reference suggests them is obvious
+  at a glance — no need to rationalize the assembly after the fact;
+- **Full annotation scope**: recruitment follows the user's GFF/GTF gene by
+  gene (observed: 27,381 genes, 482 pseudo-chromosome records / 356 MB); no
+  fixed marker panel;
+- **Protein anchors ≈ domain-level recognition, keeping phylogenetic bias
+  low**: the second channel indexes amino-acid k-mers translated from the
+  reference CDS (default k=5 aa; a contig needs ≥2 anchors to be accepted).
+  Synonymous substitutions leave the peptide unchanged, so loci already "fully
+  silent" at the DNA level can still hook in at the peptide level — behaving
+  like recognizing conserved domains rather than aligning whole sequences.
+  Recruitment success is far less sensitive to the sample–reference kinship
+  distance than DNA k-mers alone, pushing the "all near hits, no far hits"
+  systematic bias as low as possible;
+- **Coordinates = reference coordinates**: the pseudo-genome inherits the
+  reference chromosome frame, so predictions can be compared against, traced
+  to, and merged with the reference annotation directly;
+- **Prediction is decoupled**: the same `target_pseudo.fa` can go to the
+  built-in CPU Augustus self-training, or ANNEVO / Helixer / Tiberius (GPU),
+  or miniprot / exonerate (protein projection);
+- **Diploid-aware**: allele grouping and redundant-clone purging, with
+  `--alt-pseudo` writing a second set of allele-specific pseudo-chromosomes;
+- **Engineered**: single Rust binary, all-core parallelism, every dependency
+  version pinned by conda.
+
+Differences across the shared steps (related-reference guidance → read
+recruitment → target sequences):
+
+| Dimension | Easy353 | reseq2gene |
+|---|---|---|
+| Goal | 353 nuclear markers (phylogenomics) | full annotated coding space + optional gene structures |
+| Reference form | gene-level orthologous CDS (scraped from Kew ToL or user-supplied); no genome/annotation | reference genome FASTA + GFF/GTF (required) |
+| Recruitment | exact 31-mer hash filtering of reads → per-locus greedy assembly (41-mer, weighted by reference position; not a standard weighted dBG) | global cDBG assembly → dual-channel (reference-unique DNA k-mers + protein anchors) placement and projection |
+| Divergence tolerance | relies on exact k-mer matches; sensitivity drops first as divergence grows | peptide-level "domain-style" recognition; still lands under heavy DNA divergence |
+| Output | per-gene sequences | reference-coordinate pseudo-genome + manifest (+ optional GFF3/GTF) |
+| Diploid/alleles | none (single consensus) | allele grouping / purging / second allele pseudo-genome |
+| Implementation | multithreaded Python (authors report <30 min, <10 GB per sample) | single Rust binary; counting, bucketing, assembly and placement all parallel |
+
+If all you want is "353 markers for phylogenomics", Easy353 is lighter and
+more focused; "sample-specific gene structure in reference coordinates" is
+the problem this tool solves.
+
+The software has two steps, and the second is **optional**:
+
+1. **assembly** — build contigs from reads, place them on reference gene
+   regions via reference-unique DNA k-mers / protein anchors, and output
+   gene-region sequences and pseudo-chromosomes;
+2. **predict (optional, not the default recommendation)** — train a
+   sample-specific Augustus model on conservative loci that are complete in
+   the sample, then predict across the whole pseudo-genome, producing
+   `predictions.gff3` / `.gtf`. This is the route for **no-GPU setups that
+   still need reasonably accurate gene structures**; with a GPU, feed
+   `target_pseudo.fa` to ANNEVO / Helixer / Tiberius directly, and if you
+   only need speed and not exact structures, project reference proteins with
+   miniprot / exonerate.
+
+```bash
+reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] \
+    --ref near_species.fa --gff near_species.gff3 -o out
+reseq2gene predict out --ref-gff near_species.gff3   # optional
+```
+
+## Installation
+
+We recommend letting the conda environment provide every dependency
+(including the Rust toolchain), with versions pinned by
+`environment.yml`:
+
+```bash
+./scripts/install.sh
+# equivalent to:
+#   conda env create -f environment.yml
+#   conda activate reseq2gene
+#   cargo build --release --locked
+#   install -m 0755 target/release/reseq2gene "$CONDA_PREFIX/bin/"
+```
+
+Commands below use the environment's `reseq2gene`; if you only built locally
+without installing, substitute `./target/release/reseq2gene`.
+
+`environment.yml` pins `rust=1.96.0`, `python=3.11`, `augustus=3.5.0`,
+`gffread=0.12.9`, `gffcompare=0.12.10`; `Cargo.lock` pins crate versions.
+After the build, `reseq2gene` lives in the environment's `bin/`:
+
+```bash
+conda activate reseq2gene
+reseq2gene --help
+```
+
+If you already have a usable Rust toolchain, you can build without conda:
+
+```bash
+cargo build --release --locked
+# binary: target/release/reseq2gene
+```
+
+## Step 1: assembly
+
+```bash
+# paired-end resequencing reads (.gz auto-decompressed)
+reseq2gene assembly \
+    reads_R1.fq.gz reads_R2.fq.gz \
+    --ref near_species.fa --gff near_species.gff3 \
+    --flank 5000 --k 25 --cpu 32 \
+    -o out
+
+# single-end reads
+reseq2gene assembly \
+    reads.fq.gz \
+    --ref near_species.fa --gff near_species.gff3 \
+    -o out
+```
+
+Input conventions:
+
+- 1 positional argument = single-end reads; 2 = paired R1/R2;
+- `--ref` and `--gff` must be given together;
+- if `-o` is a prefix, outputs are `out.*`; if it is a directory (or ends
+  with `/`), outputs use fixed names `reseq.*` inside it.
+
+Main outputs:
+
+```text
+out.target_regions.fa           sample sequence per gene region (gene body ±flank)
+out.target_genes.fa             sample sequence per gene body (keyed by reference gene)
+out.target_placements.tsv       contig → region placement/orientation/anchors/source
+out.target_summary.json         region counts, coverage, dna/protein source stats
+out.target_pseudo.fa            pseudo-chromosomes: sample bases in reference coords, rest N, 1000-N pads
+out.target_pseudo.gff3          reference gene coordinates on the pseudo-chromosomes, with status
+out.target_gene_manifest.tsv    one row per gene: status/covered/identity/source
+out.target_purged.fa            purged allele/redundant contigs (alt per locus)
+out.target_alleles.tsv          allele-group detail (primary/alt, concordance, overlap)
+out.target_het.tsv              site differences between primary and alt
+out.target_pseudo_alt.*         optional (--alt-pseudo): second pseudo-genome from alt alleles
+out.contigs.fa                  contigs used for recruitment
+out.scaffolds.fa                scaffolds (when PE input given)
+out.assembly_stats.json         contig/scaffold statistics
+```
+
+Common options:
+
+| Option | Description |
+|---|---|
+| `--ref FASTA`, `--gff FILE` | related-species reference genome and annotation (required) |
+| `--flank INT` | bases retained on each side of the gene body, default 5000 |
+| `--k INT` | k-mer for contig construction, default 25 |
+| `--cpu INT` | threads, default all available cores |
+| `--target-seed-k INT` | reference anchoring k-mer, default 21 |
+| `--target-min-anchors INT` | minimum unique anchors to accept a contig, default 2 |
+| `--target-min-majority F` | projection majority threshold; below it → N, default 0.6 |
+| `--max-recall` | recall-first: majority threshold relaxed to 0.34, output bases wherever covered |
+| `--protein-k INT` | amino-acid k-mer for protein recruitment, default 5; 0 disables |
+| `--fill-gaps` | fill N positions inside regions with read consensus (off by default) |
+| `--local-assemble` | local assembly per region to fill remaining long gaps (off by default) |
+| `--pseudo-mode chrom\|region` | pseudo-chromosome layout (default chrom; coordinates = reference + pad) |
+| `--pseudo-pad INT` | leading/trailing N length on pseudo-chromosomes, default 1000 |
+| `--alt-pseudo` | additionally write the second (alt-allele) pseudo-genome |
+
+`--contigs FASTA` skips contig rebuilding and re-runs gene-region extraction
+on an existing `out.contigs.fa`; `--links TSV` restores PE linkage
+information.
+
+## Step 2: predict (optional)
+
+This step is not required. `target_pseudo.fa` from `assembly` is standard
+FASTA and can be handed to any gene predictor; `reseq2gene predict` is simply
+a local route for users without a GPU.
+
+Which route to pick (recommended order):
+
+| Condition | Recommendation |
+|---|---|
+| You have a GPU | Prefer **ANNEVO / Helixer / Tiberius** directly on `target_pseudo.fa` — fast and accurate |
+| Speed matters, exact structures do not | Project reference proteins with **miniprot / exonerate** |
+| No GPU, but high gene-structure accuracy is required | Use this section's Augustus train + predict flow (i.e. `reseq2gene predict`) |
+| Coding-region sequences are enough, no gene structure needed | Skip `predict`; use assembly outputs directly |
+
+The Augustus flow here targets the **no-GPU, sample-specific gene-structure**
+scenario: it trains a sample-specific splice model from the sample's own
+conservative genes, runs entirely on CPU, and the model self-trains from your
+data with no pretrained weights; the price is per-record prediction, clearly
+slower than GPU methods. miniprot / exonerate are the lightest option
+(minutes to tens of minutes) but only yield projected gene boundaries, with
+splice-structure accuracy below deep-learning and self-trained models.
+
+### Environment
+
+```bash
+conda activate reseq2gene
+
+# prediction runtime only (no Rust): lean environment
+# conda env create -f environment.predict.yml
+# conda activate reseq-predict
+```
+
+`predict` requires `augustus`, `autoAugTrain.pl`, `gffread` and
+`$CONDA_PREFIX/config` (or an explicit `AUGUSTUS_CONFIG_PATH`) in the active
+environment.
+
+### Running
+
+```bash
+# assembly outputs used a prefix: out.*
+reseq2gene predict out \
+    --ref-gff near_species.gff3 \
+    --threads 32
+
+# assembly outputs used a directory: out/ (containing out/reseq.target_pseudo.fa)
+reseq2gene predict out/ \
+    --ref-gff near_species.gff3 \
+    --threads 32
+
+# reuse the existing model, re-predict only
+reseq2gene predict out --ref-gff near_species.gff3 --skip-train
+
+# prepare the training set and train only, no prediction
+reseq2gene predict out --ref-gff near_species.gff3 --skip-predict
+```
+
+Default prediction directory: prefix → `out_predict/`, directory →
+`out/predict/`. Override with `--outdir`, or specify inputs explicitly via
+`--pseudo` / `--manifest`.
+
+Training-set policy (all defaults adjustable):
+
+- keep only reference loci with `status=full`, sufficient coverage and high
+  concordance with the reference;
+- at least 2 independent placements, sourced from DNA or protein anchors;
+- evenly subsample up to `--max-genes` in genome order, dropping overlapping
+  loci;
+- shift reference CDS onto pseudo-coordinates and translate with `gffread`,
+  keeping only genes that start with M, have no internal stop/N/frameshift,
+  and are ≥50 aa long.
+
+Training runs `autoAugTrain.pl --optrounds=0`; prediction splits the
+pseudo-genome into one job per record, runs `augustus` in parallel, then
+merges results, renames gene/transcript IDs and adds `##sequence-region`
+headers.
+
+Main outputs:
+
+```text
+out_predict/
+├── training.gff              # CDS-only training GFF of conservative loci (pseudo coords)
+├── training_genes.tsv        # selected reference genes/coords/CDS counts/concordance
+├── training_proteins.fa      # training proteins translated by gffread
+├── augustus_config/          # self-contained Augustus config + trained species
+├── predictions.gff3          # final sample gene structures (gene/transcript/exon/CDS)
+├── predictions.gtf           # GTF exported by gffread
+├── predict_summary.json      # training/prediction counts
+├── parts/                    # per-pseudo-record FASTA splits
+└── logs/                     # autoAugTrain / augustus / gffread logs
+```
+
+`seqid`s in `predictions.gff3` match `target_pseudo.fa`, and coordinates
+already include `--pseudo-pad`.
+
+### Evaluation
+
+```bash
+# compare with the reference annotation (gffcompare; --coding-only compares CDS exons)
+python3 scripts/eval_prediction.py \
+    --pseudo out.target_pseudo.fa --ref-gff near_species.gff3 \
+    --query out_predict/predictions.gff3 \
+    --out-prefix out_predict/eval --coding-only \
+    --gffcompare "$(command -v gffcompare)"
+
+# BUSCO (protein mode)
+conda activate busco
+gffread -g out.target_pseudo.fa -y out_predict/proteins.faa out_predict/predictions.gff3
+busco -i out_predict/proteins.faa -m proteins \
+    -l /path/to/embryophyta_odb10 -c 32 --offline --force \
+    --out_path out_predict --out busco
+```
+
+`eval_prediction.py` shifts the reference GFF onto pseudo coordinates, keeps
+only genes whose span is <5% N as ground truth, and reports gffcompare
+base/exon/intron/locus metrics plus gene-level CDS coverage.
+
+## Benchmarks
+
+A plant genome + related-species resequencing data (PE 150 bp, ~19×):
+
+- reference 386 Mb, 27,381 genes; pseudo-genome 356 MB, 482 records;
+- 2,000 candidate conservative genes → 1,805 after ORF filtering
+  (8,219 CDS, 2.24 Mb);
+- training-set self-evaluation accuracy ≈ 0.606;
+- whole pseudo-genome prediction (Augustus) produced `predictions.gff3` /
+  `.gtf`.
+
+External control on the same pseudo-genome (ANNEVO, 13 minutes, 20,824 genes
+/ 25.96 Mb CDS), compared against the reference annotation per CDS (only the
+19,552 reference genes in non-N regions):
+
+| Level | Sn | Pr | F1 |
+|---|---:|---:|---:|
+| Base | 86.40 | 81.30 | 83.77 |
+| Exon | 74.40 | 71.90 | 73.13 |
+| Locus | 46.40 | 45.10 | 45.74 |
+
+Gene-level CDS coverage: ≥50% for 78.6%, ≥95% for 66.7%, median 100%. BUSCO
+(embryophyta_odb10, protein mode): C 86.2% [S 84.6%, D 1.6%] vs C 82.2% for
+the reference annotation itself.
+
+## Known limitations
+
+- **Depends on the related-species reference and its annotation**: if the
+  reference is missing, misannotated, or too diverged from the sample, both
+  recruitment and the training set become biased.
+- Only coding regions the reference can guide to are covered; regions absent
+  from the reference are not in the output.
+- Positions in the pseudo-genome without read coverage remain N, so the
+  affected genes may be partial.
+- Only CDS is trained/predicted, no UTRs; with no RNA-seq, splice sites are
+  decided by the training set and the sequence itself.
+- Low-complexity/tandem-repeat regions lack region-unique k-mers and may fail
+  to anchor or be conservatively skipped.
+- Large-scale rearrangements/inversions between sample and reference are not
+  modeled: contigs are only ever placed at the corresponding reference
+  position.
+
+## Repository layout
+
+```text
+crates/reseq-common   FASTA/FASTQ, gzip sniffing, timing/memory stats
+crates/reseq-kmer     k-mer encoding, canonical form, minimizers, counters, histograms
+crates/reseq-graph    contig building, cleaning, scaffolding, reference-guided
+                      gene-region extraction, protein recruitment (protein),
+                      allele handling, output
+crates/reseq-cli      reseq2gene CLI: assembly pipeline + predict orchestration
+scripts/              read simulation, contig/scaffold/target evaluation
+scripts/predict_genes.py   Augustus conservative training-set selection, training, full prediction
+scripts/eval_prediction.py gffcompare evaluation of predicted GFF vs reference annotation
+environment.yml            full environment (Rust 1.96 + Python + Augustus + gffread + gffcompare)
+environment.predict.yml    lean prediction environment (no Rust)
+scripts/install.sh         conda env create + cargo build --locked + install into the env's bin/
+docs/references.md         method literature and design trade-offs
+docs/architecture.svg      architecture diagram (embedded at the top of the README)
+work/                      benchmark data and outputs (not tracked)
+```
+
+## Development
+
+```bash
+cargo test --release
+cargo clippy --release
+```

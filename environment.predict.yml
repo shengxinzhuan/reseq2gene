@@ -1,0 +1,8 @@
+name: reseq-predict
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+  - augustus=3.5.0
+  - gffread

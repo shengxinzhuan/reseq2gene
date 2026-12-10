@@ -1,0 +1,2897 @@
+//! 参考引导的基因区提取（靶向 scaffold）。
+//!
+//! 输入：近缘种基因组 FASTA + GFF/GTF 注释 + 本样本的组装 contigs。
+//! 输出：每个基因区（基因体 ± flank）的样本序列，以及每个基因体的序列。
+//!
+//! 思路（"先构图，再用参考当模板"）：
+//! 1. 解析 GFF 的 gene（缺失时回退 mRNA/CDS）→ 区间 ±flank → 合并重叠；
+//! 2. 只在目标区序列上建 canonical k-mer 索引（唯一 k-mer 才能做锚点）；
+//! 3. 每条 contig 用唯一 k-mer 锚定，按 (region, 朝向) 分组聚类；
+//!    只有"最佳锚点簇 ≥2× 次佳簇"才接受（拒绝重复/旁系同源歧义）；
+//! 4. 把接受的 contig 按参考坐标投影到目标区（逐位点投票），
+//!    无覆盖处填 N；深度不足或票数不过半处也填 N（保守）。
+//!
+//! 这样 contig 的排序/定向/间隙完全由参考引导，contig 本身仍提供样本碱基；
+//! 参考序列不会作为碱基填入（只提供坐标），避免把近缘种序列当成样本序列。
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use reseq_common::error::CommonError;
+use reseq_common::fasta::FastaReader;
+use reseq_common::io_util::open_maybe_gz;
+use reseq_kmer::kmer;
+
+use crate::allele::{self, AlleleParams, PurgeResult, PurgedPlacement};
+use crate::builder::revcomp_seq;
+use crate::novel_allele::{self, NovelAlleleGroup, NovelAlleleParams};
+use crate::protein::{Cds, ProteinIndex, ProteinParams};
+use crate::scaffold::ScaffoldLink;
+use crate::types::Unitig;
+use crate::ukindex::UniqueIndex;
+
+#[derive(Debug, Clone)]
+pub struct TargetParams {
+    /// 锚定 k-mer 大小（近缘种建议 19–25）。
+    pub seed_k: usize,
+    /// 基因体两侧保留长度。
+    pub flank: i64,
+    /// 最少唯一锚点数。
+    pub min_anchors: usize,
+    /// 同一 contig 锚点聚类的坐标容差（bp）。
+    pub cluster_tol: i64,
+    /// 投票时最多累计的深度（防止 u16 溢出）。
+    pub max_depth: u16,
+    /// 多数碱基占比低于该值时输出 N（0..1）。
+    pub min_majority: f64,
+    /// 蛋白招募的氨基酸 k-mer 大小（默认 5）。
+    pub protein_k: usize,
+    /// 是否在每个 gene region 内做等位识别/清理（默认 true）。
+    pub purge_alleles: bool,
+    /// 判定等位所需的最低序列一致性（默认 0.90）。
+    pub allele_min_identity: f64,
+    /// 重叠长度至少为较短 contig 的比例（默认 0.80）。
+    pub allele_min_overlap: f64,
+    /// 重叠的绝对长度下限（bp，默认 60）。
+    pub allele_min_bp: usize,
+    /// 重叠区 8-mer 多样性下限（默认 0.50）。
+    pub allele_min_complexity: f64,
+    /// 一致性比较允许的坐标微调（bp，默认 10）。
+    pub allele_max_shift: i64,
+    /// 样本 k-mer 覆盖峰 λ（0 = 未知，跳过等位覆盖度门控）。
+    pub sample_coverage_peak: f64,
+    /// 等位 contig 覆盖度上限占 λ 的比例（默认 0.70）。
+    pub allele_max_cov_frac: f64,
+    /// 是否做"无参考同源"基因救援（PE 链接 + ORF），默认 true。
+    pub novel_rescue: bool,
+    /// 参与救援的 contig 最短长度（bp，默认 200）。
+    pub novel_min_len: usize,
+    /// ORF 救援所需的最长无终止密码子阅读框（aa，默认 90；0 关闭 ORF 通道）。
+    pub novel_min_orf_aa: usize,
+    /// PE 链接救援要求的最少一致链接数（默认 2）。
+    pub novel_min_links: usize,
+}
+
+impl TargetParams {
+    pub fn defaults() -> Self {
+        TargetParams {
+            seed_k: 21,
+            flank: 5000,
+            min_anchors: 2,
+            cluster_tol: 200,
+            max_depth: 10_000,
+            min_majority: 0.6,
+            protein_k: 5,
+            purge_alleles: true,
+            allele_min_identity: 0.90,
+            allele_min_overlap: 0.80,
+            allele_min_bp: 60,
+            allele_min_complexity: 0.50,
+            allele_max_shift: 10,
+            sample_coverage_peak: 0.0,
+            allele_max_cov_frac: 0.70,
+            novel_rescue: true,
+            novel_min_len: 200,
+            novel_min_orf_aa: 90,
+            novel_min_links: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RefRecord {
+    pub accession: String,
+    pub seq: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Gene {
+    pub seqid: String,
+    pub start: i64, // 0-based, inclusive
+    pub end: i64,   // exclusive
+    pub name: String,
+    pub strand: char,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegionDef {
+    pub seqid_idx: usize,
+    pub start: i64,
+    pub end: i64,
+    pub genes: Vec<Gene>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementSource {
+    /// 参考 DNA 唯一 k-mer 锚定。
+    Dna,
+    /// 蛋白（CDS 翻译 + 6 帧）锚定，抗同义/部分非同义突变。
+    Protein,
+    /// 由已锚定 contig 的 PE 链接招募。
+    Pe,
+    /// 无参考同源：仅由 PE 链接定位（物种特有插入/替换）。
+    PeNovel,
+    /// 无参考同源：未放置但具有足够长的 ORF（全局候选）。
+    Orf,
+}
+
+impl PlacementSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlacementSource::Dna => "dna",
+            PlacementSource::Protein => "protein",
+            PlacementSource::Pe => "pe",
+            PlacementSource::PeNovel => "pe_novel",
+            PlacementSource::Orf => "orf",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TargetPlacement {
+    pub contig: usize,
+    /// 在 region 坐标系中的起点（0 = region.start）。
+    pub start: i64,
+    pub len: usize,
+    pub flip: bool,
+    pub anchors: usize,
+    pub source: PlacementSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct TargetRegion {
+    pub def: RegionDef,
+    pub seq: Vec<u8>,
+    pub depth_sum: u64,
+    pub covered: u64,
+    pub placements: Vec<TargetPlacement>,
+}
+
+/// 无参考同源候选的等位关系（primary/alt 分组后填写）。
+#[derive(Debug, Clone)]
+pub struct NovelAlleleMember {
+    /// 组号（从 1 开始；仅在成组候选上存在）。
+    pub group: usize,
+    /// alt 对应的 primary contig；primary 自身为 None。
+    pub primary_contig: Option<usize>,
+    /// 与 primary 在重叠区的碱基一致性。
+    pub identity: f64,
+    /// 参与一致性比较的碱基数。
+    pub overlap_bp: usize,
+    /// 无坐标对齐参数：plus `alt = primary + offset`；reverse `alt = offset - primary`。
+    pub offset: i64,
+    pub reverse: bool,
+}
+
+/// 无参考同源的救援候选（单独输出，不参与主 pseudo 的投票与 purge）。
+#[derive(Debug, Clone)]
+pub struct NovelPlacement {
+    pub contig: usize,
+    /// 若由 PE 链接定位到某个 target region，则为该 region 下标。
+    pub region: Option<usize>,
+    /// region 坐标系下的估计起点（region=None 时无意义）。
+    pub start: i64,
+    pub flip: bool,
+    pub links: usize,
+    pub source: PlacementSource,
+    /// 最长无终止阅读框长度（aa）。
+    pub orf_aa: usize,
+    /// 同 locus 的 primary/alt 归属；未成组时为 None。
+    pub allele: Option<NovelAlleleMember>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TargetStats {
+    pub num_regions: usize,
+    pub regions_with_contigs: usize,
+    pub missing_regions: usize,
+    pub total_region_bp: u64,
+    pub covered_bp: u64,
+    pub placements: usize,
+    pub contigs_placed: usize,
+    pub genes_skipped_unknown_seqid: usize,
+    pub dna_placements: usize,
+    pub protein_placements: usize,
+    pub pe_placements: usize,
+    pub cds_used: usize,
+    // ---- 等位清理 ----
+    pub allele_groups: usize,
+    pub purged_placements: usize,
+    pub purged_contigs: usize,
+    pub purged_bp: u64,
+    /// contig 级等位比较得到的候选杂合位点数。
+    pub het_sites: usize,
+    // ---- 无参考同源救援 ----
+    pub novel_pe: usize,
+    pub novel_orf: usize,
+    pub novel_bp: u64,
+    /// 含 alt 的 novel 等位组数。
+    pub novel_groups: usize,
+    /// 单独输出的 novel alt 候选数/碱基数。
+    pub novel_alt_contigs: usize,
+    pub novel_alt_bp: u64,
+    // ---- reads 补洞（--fill-gaps） ----
+    pub gap_fill: bool,
+    pub gap_fill_reads: u64,
+    pub gap_fill_anchored: u64,
+    pub gap_fill_positions: u64,
+    pub gap_fill_regions: usize,
+    // ---- 区域局部组装（--local-assemble） ----
+    pub local_asm: bool,
+    pub local_asm_reads: u64,
+    pub local_asm_contigs: usize,
+    pub local_asm_contig_bp: u64,
+    pub local_asm_positions: u64,
+    pub local_asm_regions: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TargetResult {
+    pub regions: Vec<TargetRegion>,
+    pub stats: TargetStats,
+    /// 被 purge 的等位/冗余片段及候选杂合位点（用于单独输出）。
+    pub purge: PurgeResult,
+    /// 无参考同源的救援候选 primary（单独 FASTA/GFF 输出）。
+    pub novel: Vec<NovelPlacement>,
+    /// 与 primary 同 locus 的 alt 候选（单独输出，不进入主 novel 集合）。
+    pub novel_alt: Vec<NovelPlacement>,
+    /// novel primary/alt 分组明细。
+    pub novel_groups: Vec<NovelAlleleGroup>,
+}
+
+// ---------------------------------------------------------------------------
+// 参考 / GFF 读取
+// ---------------------------------------------------------------------------
+
+pub fn read_reference(path: &Path) -> Result<Vec<RefRecord>, CommonError> {
+    let mut r = FastaReader::new(open_maybe_gz(path)?);
+    let mut out = Vec::new();
+    while let Some(rec) = r.next_record()? {
+        out.push(RefRecord {
+            accession: rec.accession,
+            seq: rec.sequence.into_bytes(),
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_attrs(s: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for part in s.split(';') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = p.split_once('=') {
+            m.insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
+        } else {
+            // GTF: key "value"
+            let mut it = p.splitn(2, char::is_whitespace);
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                m.insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    m
+}
+
+/// 解析 GFF3/GTF：优先 gene，其次 mRNA/transcript，最后 CDS。
+pub fn parse_gff(path: &Path) -> Result<Vec<Gene>, CommonError> {
+    let mut text = String::new();
+    {
+        use std::io::Read;
+        let mut r = open_maybe_gz(path)?;
+        r.read_to_string(&mut text)?;
+    }
+    let mut by_type: HashMap<String, Vec<Gene>> = HashMap::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 9 {
+            continue;
+        }
+        let ty = f[2];
+        let start: i64 = match f[3].parse::<i64>() {
+            Ok(v) => v - 1,
+            Err(_) => continue,
+        };
+        let end: i64 = match f[4].parse::<i64>() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if end <= start {
+            continue;
+        }
+        let attrs = parse_attrs(f[8]);
+        let name = attrs
+            .get("Name")
+            .or_else(|| attrs.get("gene_name"))
+            .or_else(|| attrs.get("gene"))
+            .or_else(|| attrs.get("ID"))
+            .or_else(|| attrs.get("gene_id"))
+            .cloned()
+            .unwrap_or_else(|| format!("{}_{}_{}", f[0], start + 1, end));
+        let strand = f[6].chars().next().unwrap_or('.');
+        let g = Gene {
+            seqid: f[0].to_string(),
+            start,
+            end,
+            name: name.replace(char::is_whitespace, "_"),
+            strand,
+        };
+        by_type.entry(ty.to_string()).or_default().push(g);
+    }
+    for ty in ["gene", "mRNA", "transcript", "CDS"] {
+        if let Some(v) = by_type.remove(ty) {
+            let mut genes = v;
+            genes.sort_by(|a, b| {
+                a.seqid
+                    .cmp(&b.seqid)
+                    .then(a.start.cmp(&b.start))
+                    .then(a.end.cmp(&b.end))
+            });
+            genes.dedup_by(|a, b| {
+                a.seqid == b.seqid && a.start == b.start && a.end == b.end && a.name == b.name
+            });
+            return Ok(genes);
+        }
+    }
+    Err(CommonError::Param(
+        "GFF 中没有 gene/mRNA/transcript/CDS 特征".into(),
+    ))
+}
+
+/// GFF 基因 → 扩展 flank 并合并重叠区间。
+pub fn build_regions(genes: &[Gene], refs: &[RefRecord], flank: i64) -> (Vec<RegionDef>, usize) {
+    let mut idx_of: HashMap<&str, usize> = HashMap::new();
+    for (i, r) in refs.iter().enumerate() {
+        idx_of.insert(r.accession.as_str(), i);
+    }
+    let mut by_seq: Vec<Vec<Gene>> = vec![Vec::new(); refs.len()];
+    let mut skipped = 0usize;
+    for g in genes {
+        match idx_of.get(g.seqid.as_str()) {
+            Some(&i) => by_seq[i].push(g.clone()),
+            None => skipped += 1,
+        }
+    }
+    let mut out = Vec::new();
+    for (i, list) in by_seq.into_iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        let len = refs[i].seq.len() as i64;
+        let mut list = list;
+        list.sort_by_key(|g| (g.start, g.end));
+        let mut cur: Option<RegionDef> = None;
+        for g in list {
+            let s = (g.start - flank).max(0);
+            let e = (g.end + flank).min(len);
+            if e <= s {
+                continue;
+            }
+            match &mut cur {
+                Some(r) if s <= r.end => {
+                    if e > r.end {
+                        r.end = e;
+                    }
+                    r.genes.push(g);
+                }
+                _ => {
+                    if let Some(r) = cur.take() {
+                        out.push(r);
+                    }
+                    cur = Some(RegionDef {
+                        seqid_idx: i,
+                        start: s,
+                        end: e,
+                        genes: vec![g],
+                    });
+                }
+            }
+        }
+        if let Some(r) = cur {
+            out.push(r);
+        }
+    }
+    out.sort_by_key(|r| (r.seqid_idx, r.start));
+    (out, skipped)
+}
+
+// ---------------------------------------------------------------------------
+// 锚定索引
+// ---------------------------------------------------------------------------
+
+const ID_MASK: u64 = 0x7fff_ffff;
+const POS_MASK: u64 = 0x7fff_ffff;
+
+pub(crate) fn pack_loc(rid: u32, pos: u32, rev: bool) -> u64 {
+    (rid as u64 & ID_MASK) | ((pos as u64 & POS_MASK) << 32) | ((rev as u64) << 63)
+}
+
+pub(crate) fn unpack_loc(v: u64) -> (u32, u32, bool) {
+    (
+        (v & ID_MASK) as u32,
+        ((v >> 32) & POS_MASK) as u32,
+        (v >> 63) != 0,
+    )
+}
+
+struct TargetIndex {
+    k: usize,
+    locs: UniqueIndex,
+}
+
+impl TargetIndex {
+    fn build(refs: &[RefRecord], regions: &[RegionDef], k: usize) -> Self {
+        let mut seqs: Vec<&[u8]> = Vec::with_capacity(regions.len());
+        for r in regions.iter() {
+            let seq = &refs[r.seqid_idx].seq;
+            let s = r.start as usize;
+            let e = (r.end as usize).min(seq.len());
+            seqs.push(if e.saturating_sub(s) >= k {
+                &seq[s..e]
+            } else {
+                &[]
+            });
+        }
+        let locs = UniqueIndex::build(&seqs, k, |ri, pos, rev| {
+            pack_loc(ri as u32, pos as u32, rev)
+        });
+        TargetIndex { k, locs }
+    }
+
+    /// contig → (region, 起点, 是否翻转, 锚点数)。
+    fn place_contig(
+        &self,
+        contig: &[u8],
+        regions: &[RegionDef],
+        p: &TargetParams,
+    ) -> Option<(usize, i64, bool, usize)> {
+        let l = contig.len();
+        let k = self.k;
+        if l < k {
+            return None;
+        }
+        let mut groups: FxHashMap<(u32, bool), Vec<i64>> = FxHashMap::default();
+        kmer::for_each_kmer_pos(contig, k, |off, canon, read_rev| {
+            let Some(packed) = self.locs.get(canon) else {
+                return;
+            };
+            let (rid, pos, c_rev) = unpack_loc(packed);
+            let plus = read_rev == c_rev;
+            let start = if plus {
+                pos as i64 - off as i64
+            } else {
+                pos as i64 - (l - k - off) as i64
+            };
+            groups.entry((rid, plus)).or_default().push(start);
+        });
+        if groups.is_empty() {
+            return None;
+        }
+        // 每组按坐标间隙聚类；取最佳簇，并要求 ≥2× 次佳（组内或组间）
+        let mut best: Option<(u32, bool, usize, i64)> = None;
+        let mut competitor = 0usize;
+        // 固定按 (region, 朝向) 顺序评估：并列最佳时选 region 序号小的，
+        // 避免 FxHashMap 迭代顺序导致同一输入偶发不同放置。
+        let mut keys: Vec<(u32, bool)> = groups.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let starts = &groups[&key];
+            let (rid, plus) = key;
+            let (count, med, second) = cluster_stats(starts, p.cluster_tol);
+            competitor = competitor.max(second);
+            match best {
+                Some((_, _, bc, _)) if count <= bc => {
+                    competitor = competitor.max(count);
+                }
+                _ => {
+                    if let Some((_, _, bc, _)) = best {
+                        competitor = competitor.max(bc);
+                    }
+                    best = Some((rid, plus, count, med));
+                }
+            }
+        }
+        let (rid, plus, count, med) = best?;
+        if count < p.min_anchors || count < 2 * competitor {
+            return None;
+        }
+        if rid as usize >= regions.len() {
+            return None;
+        }
+        // 起点太离谱（contig 与 region 完全不相交）则丢弃
+        let rlen = regions[rid as usize].end - regions[rid as usize].start;
+        if med >= rlen || med + l as i64 <= 0 {
+            return None;
+        }
+        Some((rid as usize, med, !plus, count))
+    }
+}
+
+/// 单链聚类：相邻锚点起点差 > tol 则新簇。返回 (最大簇大小, 中位起点, 次大簇大小)。
+pub(crate) fn cluster_stats(starts: &[i64], tol: i64) -> (usize, i64, usize) {
+    let mut v = starts.to_vec();
+    v.sort_unstable();
+    let mut clusters: Vec<(usize, usize, usize)> = Vec::new(); // (start_idx, end_idx, count)
+    let mut s = 0usize;
+    for i in 1..=v.len() {
+        if i == v.len() || v[i] - v[i - 1] > tol {
+            clusters.push((s, i, i - s));
+            s = i;
+        }
+    }
+    clusters.sort_unstable_by_key(|c| std::cmp::Reverse(c.2));
+    let (bs, be, bc) = clusters[0];
+    let med = v[bs + (be - bs) / 2];
+    let second = clusters.get(1).map_or(0, |c| c.2);
+    (bc, med, second)
+}
+
+// ---------------------------------------------------------------------------
+// 投影 + 输出
+// ---------------------------------------------------------------------------
+
+fn base_idx(b: u8) -> Option<usize> {
+    match b {
+        b'A' => Some(0),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
+    }
+}
+
+/// 参考区的短 k-mer 索引，用于给 PE 招募的 contig 定位。
+///
+/// 链接估计的 gap 有几十 bp 误差，直接投影会让整条 contig 错位（哪怕只差 1 bp
+/// 都会让该段序列全部错误）。这里用较短的参考 k-mer（默认 ≤15）在链接给出的
+/// 位置附近投票，把起点校正到参考坐标系的精确位置；参考只提供坐标，
+/// 投影仍然使用样本 contig 的碱基。
+struct RefineIndex {
+    k: usize,
+    locs: FxHashMap<u64, Vec<(i64, bool)>>, // canonical → [(region 坐标, 是否反向)]
+}
+
+const MAX_OCC: usize = 64;
+
+impl RefineIndex {
+    fn build(refseq: &[u8], k: usize) -> Self {
+        let mut locs: FxHashMap<u64, Vec<(i64, bool)>> = FxHashMap::default();
+        if refseq.len() >= k {
+            for i in 0..=refseq.len() - k {
+                let Some(f) = kmer::encode(&refseq[i..i + k]) else {
+                    continue;
+                };
+                let rc = kmer::revcomp(f, k);
+                let canon = f.min(rc);
+                let v = locs.entry(canon).or_default();
+                if v.len() < MAX_OCC {
+                    v.push((i as i64, f > rc));
+                }
+            }
+        }
+        // 出现次数达到上限的 k-mer 过于重复，直接丢弃
+        locs.retain(|_, v| v.len() < MAX_OCC);
+        RefineIndex { k, locs }
+    }
+
+    /// 在 approx 附近找候选 contig 的真实起点；返回 (起点, 翻转, 命中数)。
+    ///
+    /// 朝向由 PE 链接给出（拼图阶段的朝向已由配对读数验证过）。这里只用
+    /// 该朝向做坐标投票——若同时试正反两向，二者恒有相同的 canonical k-mer
+    /// 命中数，反而无法区分。
+    fn verify(&self, u: &Unitig, flip_hint: bool, approx: i64) -> Option<(i64, bool, usize)> {
+        let l = u.seq.len();
+        let k = self.k;
+        if l < k || self.locs.is_empty() {
+            return None;
+        }
+        const MAX_SHIFT: i64 = 1000;
+        const MIN_HITS: usize = 8;
+        let rc;
+        let s: &[u8] = if flip_hint {
+            rc = revcomp_seq(&u.seq);
+            &rc
+        } else {
+            &u.seq
+        };
+        let mut starts: Vec<i64> = Vec::new();
+        for off in 0..=l - k {
+            let Some(f) = kmer::encode(&s[off..off + k]) else {
+                continue;
+            };
+            let canon = f.min(kmer::revcomp(f, k));
+            let Some(list) = self.locs.get(&canon) else {
+                continue;
+            };
+            for &(pos, occ_rev) in list {
+                // s 已按 flip_hint 摆成 region 正链；只有与参考正向一致时才接受
+                if (f > canon) != occ_rev {
+                    continue;
+                }
+                let st = pos - off as i64;
+                if (st - approx).abs() <= MAX_SHIFT {
+                    starts.push(st);
+                }
+            }
+        }
+        if starts.len() < MIN_HITS {
+            return None;
+        }
+        let (count, med, second) = cluster_stats(&starts, 0);
+        if count < MIN_HITS || count < 2 * second {
+            return None;
+        }
+        Some((med, flip_hint, count))
+    }
+}
+
+pub fn extract_targets(
+    contigs: &[Unitig],
+    refs: &[RefRecord],
+    regions: Vec<RegionDef>,
+    p: &TargetParams,
+) -> TargetResult {
+    extract_targets_with_links(contigs, refs, regions, &[], &[], p)
+}
+
+/// 完整流程：DNA 锚定 → 蛋白锚定（DNA 失败时）→ PE 链接逐轮招募 → 投影。
+///
+/// 三种来源的优先级固定为 DNA > 蛋白 > PE：contig 一旦被更可靠的方式放置，
+/// 后续步骤不会覆盖它。PE 招募只把同一 region 内已锚定 contig 的邻居拉进来，
+/// 且必须用参考短 k-mer 在链接位置附近重新定位成功；这样既消除了链接 gap
+/// 估计误差导致的整体错位，也避免把重复序列招募到错误拷贝。
+pub fn extract_targets_with_links(
+    contigs: &[Unitig],
+    refs: &[RefRecord],
+    regions: Vec<RegionDef>,
+    cds: &[Cds],
+    links: &[ScaffoldLink],
+    p: &TargetParams,
+) -> TargetResult {
+    let mut placements: Vec<Vec<TargetPlacement>> = vec![Vec::new(); regions.len()];
+    // contig → (region, start, flip)：用于 PE 招募时判断邻居是否已放置
+    let mut placed: FxHashMap<usize, (usize, i64, bool)> = FxHashMap::default();
+    let mut stats = TargetStats {
+        num_regions: regions.len(),
+        ..TargetStats::default()
+    };
+
+    // ---- 1. DNA 唯一 k-mer 锚定 ----
+    // 每条 contig 的锚定是独立纯函数；真实数据上 gene region 参考索引可达
+    // 数亿条 k-mer，串行扫描 1800 万 contig 会成为整个提取阶段的主瓶颈。
+    // 并行收集后按 contig 顺序落盘，保持 placements 的顺序确定。
+    let idx = TargetIndex::build(refs, &regions, p.seed_k);
+    let dna_hits: Vec<(usize, usize, i64, bool, usize)> = contigs
+        .par_iter()
+        .enumerate()
+        .filter_map(|(ci, u)| {
+            idx.place_contig(&u.seq, &regions, p)
+                .map(|(rid, start, flip, anchors)| (ci, rid, start, flip, anchors))
+        })
+        .collect();
+    for (ci, rid, start, flip, anchors) in dna_hits {
+        placements[rid].push(TargetPlacement {
+            contig: ci,
+            start,
+            len: contigs[ci].seq.len(),
+            flip,
+            anchors,
+            source: PlacementSource::Dna,
+        });
+        placed.insert(ci, (rid, start, flip));
+        stats.dna_placements += 1;
+    }
+
+    // ---- 2. 蛋白锚定（抗同义/部分非同义突变） ----
+    if !cds.is_empty() && p.protein_k >= 2 {
+        let pp = ProteinParams {
+            k: p.protein_k,
+            // 蛋白锚点要求至少 k+3 个连续命中（即 ≥k+3 个氨基酸的完全相同片段）。
+            // 随机序列出现 8 aa 偶然匹配并不罕见（~20^-8），会产生假锚定并
+            // 被 PE 传播放大；提高门槛对真实同源基因仍很宽松。
+            min_anchors: p.min_anchors.max(p.protein_k + 3),
+            cluster_tol: 45,
+        };
+        let pidx = ProteinIndex::build(refs, cds, &regions, pp.k);
+        stats.cds_used = pidx.cds_count();
+        let prot_hits: Vec<(usize, usize, i64, bool, usize)> = contigs
+            .par_iter()
+            .enumerate()
+            .filter_map(|(ci, u)| {
+                if placed.contains_key(&ci) {
+                    return None;
+                }
+                pidx.place_contig(&u.seq, &regions, &pp)
+                    .map(|(rid, start, flip, anchors)| (ci, rid, start, flip, anchors))
+            })
+            .collect();
+        for (ci, rid, start, flip, anchors) in prot_hits {
+            placements[rid].push(TargetPlacement {
+                contig: ci,
+                start,
+                len: contigs[ci].seq.len(),
+                flip,
+                anchors,
+                source: PlacementSource::Protein,
+            });
+            placed.insert(ci, (rid, start, flip));
+            stats.protein_placements += 1;
+        }
+    }
+
+    // ---- 3. PE 链接招募：邻居的起点用参考短 k-mer 校正后才投影 ----
+    if !links.is_empty() {
+        const MAX_ROUNDS: usize = 16;
+        let vk = p.seed_k.min(15);
+        // 每个 region 的参考短 k-mer 索引按需构建（参考坐标，不参与碱基填充）
+        let mut refine: Vec<Option<RefineIndex>> = (0..regions.len()).map(|_| None).collect();
+        for _ in 0..MAX_ROUNDS {
+            let mut added = 0usize;
+            for lk in links {
+                let (a, b) = (lk.c1, lk.c2);
+                if a >= contigs.len() || b >= contigs.len() {
+                    continue;
+                }
+                let (known_is_a, other) = if placed.contains_key(&a) {
+                    (true, b)
+                } else if placed.contains_key(&b) {
+                    (false, a)
+                } else {
+                    continue;
+                };
+                if placed.contains_key(&other) {
+                    continue;
+                }
+                let (rid, start, flip) = placed[&if known_is_a { a } else { b }];
+                let len_known = contigs[if known_is_a { a } else { b }].seq.len() as i64;
+                let len_other = contigs[other].seq.len() as i64;
+                // 链接坐标系与 region 坐标系的相对朝向：r=1 表示链接在 region 上是反向的
+                let r = flip ^ if known_is_a { lk.flip1 } else { lk.flip2 };
+                let flip_other = flip ^ lk.flip1 ^ lk.flip2;
+                let backward = if known_is_a { r } else { !r };
+                let approx = if backward {
+                    start - len_other - lk.gap
+                } else {
+                    start + len_known + lk.gap
+                };
+                let rlen = regions[rid].end - regions[rid].start;
+                if approx >= rlen || approx + len_other <= 0 {
+                    continue;
+                }
+                let r = &regions[rid];
+                let rseq = &refs[r.seqid_idx].seq[r.start as usize..r.end as usize];
+                let ri = refine[rid].get_or_insert_with(|| RefineIndex::build(rseq, vk));
+                let Some((start_exact, flip_exact, hits)) =
+                    ri.verify(&contigs[other], flip_other, approx)
+                else {
+                    continue;
+                };
+                placements[rid].push(TargetPlacement {
+                    contig: other,
+                    start: start_exact,
+                    len: len_other as usize,
+                    flip: flip_exact,
+                    anchors: hits,
+                    source: PlacementSource::Pe,
+                });
+                placed.insert(other, (rid, start_exact, flip_exact));
+                stats.pe_placements += 1;
+                added += 1;
+            }
+            if added == 0 {
+                break;
+            }
+        }
+    }
+
+    // ---- 3b. 无参考同源救援（recall-first：不回写 placements，单独输出） ----
+    // 物种特有/分歧过深的基因没有参考 k-mer，也没有可用的蛋白锚点：
+    // - PE 链接通道：未放置 contig 与已锚定 contig 有 ≥novel_min_links 条
+    //   一致方向的链接，且按 insert size 推算落在某基因区内；用链接做定位，
+    //   不要求参考短 k-mer 重定位成功（RefineIndex 对无同源序列必然失败）。
+    // - ORF 通道：未放置 contig 只要足够长且含足够长的无终止阅读框，
+    //   就作为全局候选输出（没有坐标，交给下游/Helixer 扫描）。
+    let mut novel: Vec<NovelPlacement> = Vec::new();
+    let mut novel_alt: Vec<NovelPlacement> = Vec::new();
+    let mut novel_groups: Vec<NovelAlleleGroup> = Vec::new();
+    if p.novel_rescue {
+        let mut ev: FxHashMap<usize, Vec<(usize, i64, bool)>> = FxHashMap::default();
+        for lk in links {
+            let (a, b) = (lk.c1, lk.c2);
+            if a >= contigs.len() || b >= contigs.len() {
+                continue;
+            }
+            let (known_is_a, other) = if placed.contains_key(&a) {
+                (true, b)
+            } else if placed.contains_key(&b) {
+                (false, a)
+            } else {
+                continue;
+            };
+            if placed.contains_key(&other) {
+                continue;
+            }
+            let u = &contigs[other];
+            if u.seq.len() < p.novel_min_len {
+                continue;
+            }
+            if p.sample_coverage_peak > 0.0 && u.cov_mean > 0.0 {
+                let lam = p.sample_coverage_peak;
+                // 单拷贝区间：排除高覆盖重复/低覆盖噪声片段。
+                if u.cov_mean < 0.30 * lam || u.cov_mean > 1.70 * lam {
+                    continue;
+                }
+            }
+            let (rid, start, flip) = placed[&if known_is_a { a } else { b }];
+            let len_known = contigs[if known_is_a { a } else { b }].seq.len() as i64;
+            let len_other = u.seq.len() as i64;
+            let r = flip ^ if known_is_a { lk.flip1 } else { lk.flip2 };
+            let flip_other = flip ^ lk.flip1 ^ lk.flip2;
+            let backward = if known_is_a { r } else { !r };
+            let approx = if backward {
+                start - len_other - lk.gap
+            } else {
+                start + len_known + lk.gap
+            };
+            let rlen = regions[rid].end - regions[rid].start;
+            if approx >= rlen || approx + len_other <= 0 {
+                continue;
+            }
+            ev.entry(other).or_default().push((rid, approx, flip_other));
+        }
+
+        let mut pe_novel: FxHashSet<usize> = FxHashSet::default();
+        for (ci, evs) in ev {
+            let total = evs.len();
+            if total < p.novel_min_links {
+                continue;
+            }
+            // 按 region 分组，取证据最多的 region 内的一致起点簇。
+            let mut by_region: FxHashMap<usize, Vec<(i64, bool)>> = FxHashMap::default();
+            for (rid, start, flip) in evs {
+                by_region.entry(rid).or_default().push((start, flip));
+            }
+            let mut best: Option<(usize, usize, i64, bool)> = None;
+            let mut keys: Vec<usize> = by_region.keys().copied().collect();
+            keys.sort_unstable();
+            for rid in keys {
+                let v = &by_region[&rid];
+                let starts: Vec<i64> = v.iter().map(|x| x.0).collect();
+                let (count, med, second) = cluster_stats(&starts, 500);
+                if count < p.novel_min_links || count < 2 * second {
+                    continue;
+                }
+                let flips = v.iter().filter(|x| (x.0 - med).abs() <= 500 && x.1).count();
+                let flip = flips * 2 >= count;
+                match best {
+                    Some((_, bc, _, _)) if count <= bc => {}
+                    _ => best = Some((rid, count, med, flip)),
+                }
+            }
+            let Some((rid, links_n, start, flip)) = best else {
+                continue;
+            };
+            let aa = longest_orf_aa(&contigs[ci].seq);
+            pe_novel.insert(ci);
+            novel.push(NovelPlacement {
+                contig: ci,
+                region: Some(rid),
+                start,
+                flip,
+                links: links_n,
+                source: PlacementSource::PeNovel,
+                orf_aa: aa,
+                allele: None,
+            });
+        }
+
+        if p.novel_min_orf_aa > 0 {
+            let orf_hits: Vec<(usize, usize)> = contigs
+                .par_iter()
+                .enumerate()
+                .filter_map(|(ci, u)| {
+                    if placed.contains_key(&ci) || pe_novel.contains(&ci) {
+                        return None;
+                    }
+                    if u.seq.len() < p.novel_min_len {
+                        return None;
+                    }
+                    let aa = longest_orf_aa(&u.seq);
+                    (aa >= p.novel_min_orf_aa).then_some((ci, aa))
+                })
+                .collect();
+            for (ci, aa) in orf_hits {
+                novel.push(NovelPlacement {
+                    contig: ci,
+                    region: None,
+                    start: 0,
+                    flip: false,
+                    links: 0,
+                    source: PlacementSource::Orf,
+                    orf_aa: aa,
+                    allele: None,
+                });
+            }
+        }
+
+        novel.sort_unstable_by_key(|n| (n.region.unwrap_or(usize::MAX), n.start, n.contig));
+        // 无参考候选也做 primary/alt 分组：ORF 通道没有坐标，用共享 k-mer
+        // 估计偏移/朝向，再在重叠段上复验一致性。alt 不进入主 novel 集合。
+        let grouped = novel_allele::group_novel_alleles(
+            contigs,
+            &novel,
+            &NovelAlleleParams {
+                enabled: p.purge_alleles,
+                min_identity: p.allele_min_identity,
+                min_overlap: p.allele_min_overlap,
+                min_overlap_bp: p.allele_min_bp,
+                min_complexity: p.allele_min_complexity,
+                max_shift: p.allele_max_shift,
+                coverage_peak: p.sample_coverage_peak,
+                max_cov_frac: p.allele_max_cov_frac,
+                ..NovelAlleleParams::default()
+            },
+        );
+        novel = grouped.primary;
+        novel_alt = grouped.alt;
+        novel_groups = grouped.groups;
+        stats.novel_groups = grouped.stats.groups;
+        stats.novel_alt_contigs = grouped.stats.alt_contigs;
+        stats.novel_alt_bp = grouped.stats.alt_bp;
+        stats.novel_pe = novel
+            .iter()
+            .filter(|n| matches!(n.source, PlacementSource::PeNovel))
+            .count();
+        stats.novel_orf = novel
+            .iter()
+            .filter(|n| matches!(n.source, PlacementSource::Orf))
+            .count();
+        stats.novel_bp = novel
+            .iter()
+            .map(|n| contigs[n.contig].seq.len() as u64)
+            .sum();
+    }
+
+    // ---- 4. 等位识别 / purge（二倍体杂合位点） ----
+    let purge = allele::purge_alleles(
+        contigs,
+        &mut placements,
+        &AlleleParams {
+            enabled: p.purge_alleles,
+            min_identity: p.allele_min_identity,
+            min_overlap: p.allele_min_overlap,
+            min_overlap_bp: p.allele_min_bp,
+            min_complexity: p.allele_min_complexity,
+            max_shift: p.allele_max_shift,
+            coverage_peak: p.sample_coverage_peak,
+            max_cov_frac: p.allele_max_cov_frac,
+        },
+    );
+    stats.allele_groups = purge.stats.groups;
+    stats.purged_placements = purge.stats.purged_placements;
+    stats.purged_contigs = purge.stats.purged_contigs;
+    stats.purged_bp = purge.stats.purged_bp;
+    stats.het_sites = purge.stats.het_sites;
+    stats.contigs_placed = placements
+        .iter()
+        .flatten()
+        .map(|x| x.contig)
+        .collect::<FxHashSet<_>>()
+        .len();
+    // 来源计数也以 purge 后的 placement 为准，避免 summary 中
+    // placements 与 dna/protein/pe 三项对不上。
+    stats.dna_placements = placements
+        .iter()
+        .flatten()
+        .filter(|x| matches!(x.source, PlacementSource::Dna))
+        .count();
+    stats.protein_placements = placements
+        .iter()
+        .flatten()
+        .filter(|x| matches!(x.source, PlacementSource::Protein))
+        .count();
+    stats.pe_placements = placements
+        .iter()
+        .flatten()
+        .filter(|x| matches!(x.source, PlacementSource::Pe))
+        .count();
+    // 每个区域的投影/逐位投票互相独立，按区域并行；collect 保序，
+    // 因此输出与串行版本逐字节一致。
+    let out: Vec<TargetRegion> = placements
+        .into_par_iter()
+        .zip(regions.into_par_iter())
+        .map(|(mut pls, def)| {
+            let len = (def.end - def.start).max(0) as usize;
+            let mut counts: Vec<[u16; 4]> = vec![[0u16; 4]; len];
+            pls.sort_unstable_by_key(|x| (x.start, std::cmp::Reverse(x.len)));
+
+            for pl in &pls {
+                let u = &contigs[pl.contig];
+                let s: Cow<'_, [u8]> = if pl.flip {
+                    Cow::Owned(revcomp_seq(&u.seq))
+                } else {
+                    Cow::Borrowed(&u.seq)
+                };
+                for (i, &b) in s.iter().enumerate() {
+                    let rp = pl.start + i as i64;
+                    if rp < 0 || rp >= len as i64 {
+                        continue;
+                    }
+                    if let Some(bi) = base_idx(b) {
+                        let slot = &mut counts[rp as usize][bi];
+                        *slot = slot.saturating_add(1).min(p.max_depth);
+                    }
+                }
+            }
+
+            let mut seq = Vec::with_capacity(len);
+            let mut depth_sum = 0u64;
+            let mut covered = 0u64;
+            for c in &counts {
+                let total: u32 = c.iter().map(|&x| x as u32).sum();
+                if total == 0 {
+                    seq.push(b'N');
+                    continue;
+                }
+                let mut order: Vec<(u32, usize)> =
+                    c.iter().enumerate().map(|(j, &v)| (v as u32, j)).collect();
+                order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                let mx = order[0].0;
+                if (mx as f64) / (total as f64) < p.min_majority {
+                    // 有读数但票数不过半：保守填 N，且不计入 covered。
+                    seq.push(b'N');
+                    continue;
+                }
+                seq.push(b"ACGT"[order[0].1]);
+                covered += 1;
+                depth_sum += total as u64;
+            }
+            TargetRegion {
+                def,
+                seq,
+                depth_sum,
+                covered,
+                placements: pls,
+            }
+        })
+        .collect();
+
+    // 汇总统计在并行投影之后统一结算。
+    stats.placements = out.iter().map(|r| r.placements.len()).sum();
+    stats.regions_with_contigs = out.iter().filter(|r| !r.placements.is_empty()).count();
+    stats.missing_regions = out.len() - stats.regions_with_contigs;
+    stats.total_region_bp = out
+        .iter()
+        .map(|r| (r.def.end - r.def.start).max(0) as u64)
+        .sum();
+    stats.covered_bp = out.iter().map(|r| r.covered).sum();
+    TargetResult {
+        regions: out,
+        stats,
+        purge,
+        novel,
+        novel_alt,
+        novel_groups,
+    }
+}
+
+/// 最长无终止密码子阅读框（aa），6 帧。用于"是否像编码序列"的粗筛。
+pub(crate) fn longest_orf_aa(seq: &[u8]) -> usize {
+    fn frames(s: &[u8]) -> usize {
+        let mut best = 0usize;
+        for f in 0..3 {
+            let mut run = 0usize;
+            let mut i = f;
+            while i + 3 <= s.len() {
+                let c = &s[i..i + 3];
+                let stop = c.eq_ignore_ascii_case(b"TAA")
+                    || c.eq_ignore_ascii_case(b"TAG")
+                    || c.eq_ignore_ascii_case(b"TGA");
+                if stop {
+                    best = best.max(run);
+                    run = 0;
+                } else {
+                    run += 1;
+                }
+                i += 3;
+            }
+            best = best.max(run);
+        }
+        best
+    }
+    let rc = revcomp_seq(seq);
+    frames(seq).max(frames(&rc))
+}
+
+fn sanitize_id(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '>' && c != '|' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn write_region_fasta(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    for (i, r) in res.regions.iter().enumerate() {
+        let seqid = &refs[r.def.seqid_idx].accession;
+        let cov = if r.seq.is_empty() {
+            0.0
+        } else {
+            r.covered as f64 / r.seq.len() as f64
+        };
+        let depth = if r.covered == 0 {
+            0.0
+        } else {
+            r.depth_sum as f64 / r.covered as f64
+        };
+        writeln!(
+            w,
+            ">TARGET_{} region={}:{}-{} genes={} contigs={} covered={:.3} depth={:.1}",
+            i + 1,
+            sanitize_id(seqid),
+            r.def.start,
+            r.def.end,
+            r.def.genes.len(),
+            r.placements.len(),
+            cov,
+            depth
+        )?;
+        for chunk in r.seq.chunks(80) {
+            w.write_all(chunk)?;
+            w.write_all(b"\n")?;
+        }
+    }
+    w.flush()
+}
+
+/// 单基因记录：从所属 region 的投影序列中切出基因体。
+pub fn write_gene_fasta(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    let mut used: FxHashMap<String, usize> = FxHashMap::default();
+    for r in &res.regions {
+        let seqid = &refs[r.def.seqid_idx].accession;
+        for g in &r.def.genes {
+            let a = (g.start - r.def.start).max(0).min(r.seq.len() as i64) as usize;
+            let b = (g.end - r.def.start).max(0).min(r.seq.len() as i64) as usize;
+            if b <= a {
+                continue;
+            }
+            let n = used.entry(g.name.clone()).or_insert(0);
+            *n += 1;
+            let id = if *n == 1 {
+                sanitize_id(&g.name)
+            } else {
+                format!("{}_{}", sanitize_id(&g.name), *n)
+            };
+            writeln!(
+                w,
+                ">{} region={}:{}-{} strand={} covered={}",
+                id,
+                sanitize_id(seqid),
+                g.start,
+                g.end,
+                g.strand,
+                r.seq[a..b].iter().filter(|&&c| c != b'N').count()
+            )?;
+            for chunk in r.seq[a..b].chunks(80) {
+                w.write_all(chunk)?;
+                w.write_all(b"\n")?;
+            }
+        }
+    }
+    w.flush()
+}
+
+pub fn write_placements(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    writeln!(
+        w,
+        "region\tseqid\tstart\tend\tcontig\tcontig_start\tcontig_end\tstrand\tanchors\tsource"
+    )?;
+    for (i, r) in res.regions.iter().enumerate() {
+        let seqid = &refs[r.def.seqid_idx].accession;
+        for pl in &r.placements {
+            writeln!(
+                w,
+                "TARGET_{}\t{}\t{}\t{}\tNODE_{}\t{}\t{}\t{}\t{}\t{}",
+                i + 1,
+                sanitize_id(seqid),
+                r.def.start,
+                r.def.end,
+                pl.contig + 1,
+                pl.start,
+                pl.start + pl.len as i64,
+                if pl.flip { '-' } else { '+' },
+                pl.anchors,
+                pl.source.as_str()
+            )?;
+        }
+    }
+    w.flush()
+}
+
+// ---------------------------------------------------------------------------
+// 等位清理输出
+// ---------------------------------------------------------------------------
+
+/// 被 purge 的等位/冗余 contig 序列（按参考方向输出，便于与 primary 对齐）。
+pub fn write_purged_fasta(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    for (i, pp) in res.purge.purged.iter().enumerate() {
+        let r = &res.regions[pp.region];
+        let seqid = &refs[r.def.seqid_idx].accession;
+        let u = &contigs[pp.placement.contig];
+        let s: Cow<'_, [u8]> = if pp.placement.flip {
+            Cow::Owned(revcomp_seq(&u.seq))
+        } else {
+            Cow::Borrowed(&u.seq)
+        };
+        let ref_start = r.def.start + pp.placement.start;
+        let ref_end = ref_start + pp.placement.len as i64;
+        writeln!(
+            w,
+            ">PURGED_{} contig=NODE_{} region=TARGET_{} ref={}:{}-{} class={} identity={:.4} overlap={} shift={} het={} cov={:.1} primary=NODE_{}",
+            i + 1,
+            pp.placement.contig + 1,
+            pp.region + 1,
+            sanitize_id(seqid),
+            ref_start,
+            ref_end,
+            pp.class.as_str(),
+            pp.identity,
+            pp.overlap_bp,
+            pp.shift,
+            pp.het_sites,
+            u.cov_mean,
+            pp.primary_contig + 1
+        )?;
+        for chunk in s.chunks(80) {
+            w.write_all(chunk)?;
+            w.write_all(b"\n")?;
+        }
+    }
+    w.flush()
+}
+
+/// 等位组明细：primary 与每个被 purge 的成员各一行。
+pub fn write_alleles_tsv(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    writeln!(
+        w,
+        "region\tseqid\tgroup\tclass\trole\tcontig\tstart\tend\tstrand\tcov\tanchors\tsource\toverlap_bp\tidentity\tshift\thet_sites\tprimary"
+    )?;
+    // (region, contig) -> purged 记录
+    let mut alt_map: FxHashMap<(usize, usize), &PurgedPlacement> = FxHashMap::default();
+    for pp in &res.purge.purged {
+        alt_map.insert((pp.region, pp.placement.contig), pp);
+    }
+    for (gi, g) in res.purge.groups.iter().enumerate() {
+        let r = &res.regions[g.region];
+        let seqid = &refs[r.def.seqid_idx].accession;
+        if let Some(pp) = r.placements.iter().find(|p| p.contig == g.primary_contig) {
+            writeln!(
+                w,
+                "TARGET_{}\t{}\t{}\t{}\tprimary\tNODE_{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t1.0000\t0\t{}\t-",
+                g.region + 1,
+                sanitize_id(seqid),
+                gi + 1,
+                g.class.as_str(),
+                pp.contig + 1,
+                pp.start,
+                pp.start + pp.len as i64,
+                if pp.flip { '-' } else { '+' },
+                contigs[pp.contig].cov_mean,
+                pp.anchors,
+                pp.source.as_str(),
+                g.overlap_bp,
+                g.het_sites
+            )?;
+        }
+        for &c in &g.alt_contigs {
+            if let Some(pp) = alt_map.get(&(g.region, c)) {
+                let pl = &pp.placement;
+                writeln!(
+                    w,
+                    "TARGET_{}\t{}\t{}\t{}\talt\tNODE_{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{:.4}\t{}\t{}\tNODE_{}",
+                    g.region + 1,
+                    sanitize_id(seqid),
+                    gi + 1,
+                    pp.class.as_str(),
+                    pl.contig + 1,
+                    pl.start,
+                    pl.start + pl.len as i64,
+                    if pl.flip { '-' } else { '+' },
+                    contigs[pl.contig].cov_mean,
+                    pl.anchors,
+                    pl.source.as_str(),
+                    pp.overlap_bp,
+                    pp.identity,
+                    pp.shift,
+                    pp.het_sites,
+                    g.primary_contig + 1
+                )?;
+            }
+        }
+    }
+    w.flush()
+}
+
+/// 候选杂合位点（primary 与 alt 都非 N 且碱基不同）。
+pub fn write_het_tsv(path: &Path, res: &TargetResult, refs: &[RefRecord]) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    writeln!(
+        w,
+        "region\tseqid\tref_pos\tprimary_contig\talt_contig\tprimary\talt\tshift"
+    )?;
+    for h in &res.purge.het {
+        let r = &res.regions[h.region];
+        let seqid = &refs[r.def.seqid_idx].accession;
+        writeln!(
+            w,
+            "TARGET_{}\t{}\t{}\tNODE_{}\tNODE_{}\t{}\t{}\t{}",
+            h.region + 1,
+            sanitize_id(seqid),
+            r.def.start + h.region_pos + 1,
+            h.primary_contig + 1,
+            h.alt_contig + 1,
+            h.primary as char,
+            h.alt as char,
+            h.shift
+        )?;
+    }
+    w.flush()
+}
+
+// ---------------------------------------------------------------------------
+// 无参考同源救援输出 + 基因级清单
+// ---------------------------------------------------------------------------
+
+/// 无参考同源的救援候选序列：每条前后各 pad 个 N，单独成记录，便于
+/// Helixer/BUSCO 等工具直接扫描。序列按组装方向输出，flip 在 header 标注。
+fn novel_allele_meta(a: &NovelAlleleMember) -> String {
+    let role = if a.primary_contig.is_none() {
+        "primary"
+    } else {
+        "alt"
+    };
+    let mut s = format!(
+        " allele_group={} role={} identity={:.4} overlap_bp={} offset={} reverse={}",
+        a.group, role, a.identity, a.overlap_bp, a.offset, a.reverse
+    );
+    if let Some(pc) = a.primary_contig {
+        s.push_str(&format!(" primary=NODE_{}", pc + 1));
+    }
+    s
+}
+
+fn write_novel_fasta_set(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    items: &[NovelPlacement],
+    prefix: &str,
+    pad: usize,
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    let n_pad = vec![b'N'; pad];
+    for (i, n) in items.iter().enumerate() {
+        let u = &contigs[n.contig];
+        let mut meta = format!(
+            "contig=NODE_{} source={} len={} cov={:.1} orf_aa={} links={} flip={}",
+            n.contig + 1,
+            n.source.as_str(),
+            u.seq.len(),
+            u.cov_mean,
+            n.orf_aa,
+            n.links,
+            n.flip
+        );
+        if let Some(a) = &n.allele {
+            meta.push_str(&novel_allele_meta(a));
+        }
+        if let Some(ri) = n.region {
+            let r = &res.regions[ri];
+            let seqid = &refs[r.def.seqid_idx].accession;
+            meta.push_str(&format!(
+                " region=TARGET_{} ref={}:{}-{} est_start={}",
+                ri + 1,
+                sanitize_id(seqid),
+                (r.def.start + n.start).max(0),
+                (r.def.start + n.start + u.seq.len() as i64).max(0),
+                n.start
+            ));
+        }
+        writeln!(w, ">{}_{} {}", prefix, i + 1, meta)?;
+        if pad > 0 {
+            w.write_all(&n_pad)?;
+            w.write_all(b"\n")?;
+        }
+        for chunk in u.seq.chunks(80) {
+            w.write_all(chunk)?;
+            w.write_all(b"\n")?;
+        }
+        if pad > 0 {
+            w.write_all(&n_pad)?;
+            w.write_all(b"\n")?;
+        }
+    }
+    w.flush()
+}
+
+pub fn write_novel_fasta(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    pad: usize,
+) -> std::io::Result<()> {
+    write_novel_fasta_set(path, res, refs, contigs, &res.novel, "NOVEL", pad)
+}
+
+/// 同 locus 的 alt 候选单独输出，便于下游一起扫描但不混入主 novel 集合。
+pub fn write_novel_alt_fasta(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    pad: usize,
+) -> std::io::Result<()> {
+    write_novel_fasta_set(path, res, refs, contigs, &res.novel_alt, "NOVEL_ALT", pad)
+}
+
+/// 救援候选的 GFF3：坐标是"pad 之后"的记录内坐标；带 region/ref 证据。
+fn write_novel_gff3_set(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    items: &[NovelPlacement],
+    prefix: &str,
+    pad: usize,
+    label: &str,
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    writeln!(w, "##gff-version 3")?;
+    writeln!(
+        w,
+        "# reseq novel {label}: 无参考同源的 PE-link / ORF 候选，pad={pad}"
+    )?;
+    for (i, n) in items.iter().enumerate() {
+        let u = &contigs[n.contig];
+        let name = format!("{}_{}", prefix, i + 1);
+        writeln!(w, "##sequence-region {} 1 {}", name, pad * 2 + u.seq.len())?;
+        let mut attr = format!(
+            "ID={};contig=NODE_{};source={};len={};cov={:.1};orf_aa={};links={};flip={}",
+            name,
+            n.contig + 1,
+            n.source.as_str(),
+            u.seq.len(),
+            u.cov_mean,
+            n.orf_aa,
+            n.links,
+            n.flip
+        );
+        if let Some(a) = &n.allele {
+            let role = if a.primary_contig.is_none() {
+                "primary"
+            } else {
+                "alt"
+            };
+            attr.push_str(&format!(
+                ";allele_group={};role={};identity={:.4};overlap_bp={};offset={};reverse={}",
+                a.group, role, a.identity, a.overlap_bp, a.offset, a.reverse
+            ));
+            if let Some(pc) = a.primary_contig {
+                attr.push_str(&format!(";primary=NODE_{}", pc + 1));
+            }
+        }
+        let mut strand = '.';
+        if let Some(ri) = n.region {
+            let r = &res.regions[ri];
+            let seqid = &refs[r.def.seqid_idx].accession;
+            attr.push_str(&format!(
+                ";region=TARGET_{};ref={}:{}-{};est_start={}",
+                ri + 1,
+                sanitize_id(seqid),
+                (r.def.start + n.start).max(0),
+                (r.def.start + n.start + u.seq.len() as i64).max(0),
+                n.start
+            ));
+            if n.flip {
+                strand = '-';
+            } else {
+                strand = '+';
+            }
+        }
+        writeln!(
+            w,
+            "{}\treseq\tnovel_contig\t{}\t{}\t.\t{}\t.\t{}",
+            name,
+            pad + 1,
+            pad + u.seq.len(),
+            strand,
+            attr
+        )?;
+    }
+    w.flush()
+}
+
+pub fn write_novel_gff3(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    pad: usize,
+) -> std::io::Result<()> {
+    write_novel_gff3_set(
+        path,
+        res,
+        refs,
+        contigs,
+        &res.novel,
+        "NOVEL",
+        pad,
+        "primary candidates",
+    )
+}
+
+pub fn write_novel_alt_gff3(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    pad: usize,
+) -> std::io::Result<()> {
+    write_novel_gff3_set(
+        path,
+        res,
+        refs,
+        contigs,
+        &res.novel_alt,
+        "NOVEL_ALT",
+        pad,
+        "alt candidates",
+    )
+}
+
+/// novel 等位组明细（与 `target_alleles.tsv` 对应）。
+pub fn write_novel_alleles_tsv(
+    path: &Path,
+    res: &TargetResult,
+    contigs: &[Unitig],
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    writeln!(
+        w,
+        "group\tprimary_contig\tprimary_len\tprimary_source\talt_contig\talt_len\talt_source\tclass\tidentity\toverlap_bp\toffset\treverse"
+    )?;
+    let prim: FxHashMap<usize, &NovelPlacement> = res.novel.iter().map(|n| (n.contig, n)).collect();
+    let alts: FxHashMap<usize, &NovelPlacement> =
+        res.novel_alt.iter().map(|n| (n.contig, n)).collect();
+    for g in &res.novel_groups {
+        let Some(p) = prim.get(&g.primary_contig) else {
+            continue;
+        };
+        for &ac in &g.alt_contigs {
+            let Some(a) = alts.get(&ac) else {
+                continue;
+            };
+            let (identity, overlap_bp, offset, reverse) = a
+                .allele
+                .as_ref()
+                .map(|x| (x.identity, x.overlap_bp, x.offset, x.reverse))
+                .unwrap_or((0.0, 0, 0, false));
+            writeln!(
+                w,
+                "{}\tNODE_{}\t{}\t{}\tNODE_{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}",
+                g.id,
+                p.contig + 1,
+                contigs[p.contig].seq.len(),
+                p.source.as_str(),
+                a.contig + 1,
+                contigs[a.contig].seq.len(),
+                a.source.as_str(),
+                g.class.as_str(),
+                identity,
+                overlap_bp,
+                offset,
+                reverse
+            )?;
+        }
+    }
+    w.flush()
+}
+
+/// 基因级清单（recall-first）：每个参考基因一行，给出提取状态/覆盖率/一致性
+/// 以及区域内的 placement 来源，便于挑出 missing/partial 基因做后续救援。
+pub fn write_gene_manifest(
+    path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+) -> std::io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    writeln!(
+        w,
+        "gene_id\tseqid\tstart\tend\tstrand\tregion\tregion_has_contig\tgene_len\tcovered_bp\tcovered_frac\tidentity\tstatus\tplacements\tsources\tnovel_in_region"
+    )?;
+    let novel_in_region: Vec<usize> = {
+        let mut v = vec![0usize; res.regions.len()];
+        for n in &res.novel {
+            if let Some(ri) = n.region {
+                v[ri] += 1;
+            }
+        }
+        v
+    };
+    let mut used: FxHashMap<String, usize> = FxHashMap::default();
+    for (ri, r) in res.regions.iter().enumerate() {
+        let seqid = &refs[r.def.seqid_idx].accession;
+        let refseq = &refs[r.def.seqid_idx].seq;
+        for g in &r.def.genes {
+            let a = (g.start - r.def.start).max(0).min(r.seq.len() as i64) as usize;
+            let b = (g.end - r.def.start).max(0).min(r.seq.len() as i64) as usize;
+            let (covered, ident_num, ident_den) = if b > a {
+                let mut covered = 0usize;
+                let mut num = 0usize;
+                let mut den = 0usize;
+                for (k, &base) in r.seq[a..b].iter().enumerate() {
+                    if base == b'N' {
+                        continue;
+                    }
+                    covered += 1;
+                    let rp = r.def.start + a as i64 + k as i64;
+                    if rp >= 0 && (rp as usize) < refseq.len() {
+                        let rb = refseq[rp as usize].to_ascii_uppercase();
+                        if matches!(rb, b'A' | b'C' | b'G' | b'T') {
+                            den += 1;
+                            if rb == base {
+                                num += 1;
+                            }
+                        }
+                    }
+                }
+                (covered, num, den)
+            } else {
+                (0, 0, 0)
+            };
+            let len = (b - a).max(1);
+            let frac = covered as f64 / len as f64;
+            let ident = if ident_den > 0 {
+                ident_num as f64 / ident_den as f64
+            } else {
+                0.0
+            };
+            let status = if covered == 0 {
+                "missing"
+            } else if frac >= 0.9 {
+                "full"
+            } else {
+                "partial"
+            };
+            let mut placements = 0usize;
+            let mut has_dna = false;
+            let mut has_prot = false;
+            let mut has_pe = false;
+            for pl in &r.placements {
+                let ps = pl.start.max(a as i64);
+                let pe = (pl.start + pl.len as i64).min(b as i64);
+                if pe > ps {
+                    placements += 1;
+                    match pl.source {
+                        PlacementSource::Dna => has_dna = true,
+                        PlacementSource::Protein => has_prot = true,
+                        PlacementSource::Pe | PlacementSource::PeNovel => has_pe = true,
+                        PlacementSource::Orf => {}
+                    }
+                }
+            }
+            let mut sources = Vec::new();
+            if has_dna {
+                sources.push("dna");
+            }
+            if has_prot {
+                sources.push("protein");
+            }
+            if has_pe {
+                sources.push("pe");
+            }
+            let mut src = sources.join(",");
+            if src.is_empty() {
+                src.push('-');
+            }
+            let base_id = sanitize_id(&g.name);
+            let cnt = used.entry(base_id.clone()).or_insert(0);
+            *cnt += 1;
+            let id = if *cnt == 1 {
+                base_id
+            } else {
+                format!("{}_{}", base_id, *cnt)
+            };
+            writeln!(
+                w,
+                "{}\t{}\t{}\t{}\t{}\tTARGET_{}\t{}\t{}\t{}\t{:.3}\t{:.4}\t{}\t{}\t{}\t{}",
+                id,
+                sanitize_id(seqid),
+                g.start + 1,
+                g.end,
+                g.strand,
+                ri + 1,
+                if r.placements.is_empty() { 0 } else { 1 },
+                g.end - g.start,
+                covered,
+                frac,
+                ident,
+                status,
+                placements,
+                src,
+                novel_in_region[ri]
+            )?;
+        }
+    }
+    w.flush()
+}
+
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PseudoMode {
+    /// 每条有基因区的参考序列输出一条伪染色体：长度 = 参考长度 + 2×pad，
+    /// 坐标 = 参考坐标 + pad，基因区外全部为 N。
+    Chrom,
+    /// 每个合并后的 target region 输出一条伪序列：长度 = region 长度 + 2×pad。
+    Region,
+}
+
+impl PseudoMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PseudoMode::Chrom => "chrom",
+            PseudoMode::Region => "region",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PseudoStats {
+    pub records: usize,
+    pub total_bp: u64,
+    pub contig_features: usize,
+    pub genes: usize,
+    pub genes_full: usize,
+    pub genes_partial: usize,
+    pub genes_missing: usize,
+}
+
+fn source_rank(s: PlacementSource) -> u8 {
+    match s {
+        PlacementSource::Dna => 0,
+        PlacementSource::Protein => 1,
+        PlacementSource::Pe => 2,
+        PlacementSource::PeNovel => 3,
+        PlacementSource::Orf => 4,
+    }
+}
+
+/// GFF3 属性值转义（只保留安全字符）。
+fn gff_attr(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 把一条 contig 按放置坐标写入 canvas；只填 N 位置（高优先级先写）。
+fn paint_placement(
+    seq: &mut [u8],
+    origin: i64,
+    lo: i64,
+    hi: i64,
+    pl: &TargetPlacement,
+    u: &Unitig,
+) {
+    let s: Cow<'_, [u8]> = if pl.flip {
+        Cow::Owned(revcomp_seq(&u.seq))
+    } else {
+        Cow::Borrowed(&u.seq)
+    };
+    for (i, &b) in s.iter().enumerate() {
+        let p = origin + pl.start + i as i64;
+        if p < lo || p >= hi {
+            continue;
+        }
+        let idx = p as usize;
+        if seq[idx] == b'N' && b != b'N' {
+            seq[idx] = b.to_ascii_uppercase();
+        }
+    }
+}
+
+/// 用 region 共识序列填补伪染色体上仍为 N 的位置（不覆盖已涂上的 contig 碱基）。
+///
+/// `--fill-gaps` 开启时 region.seq 已被 reads 共识补洞；这里把同一坐标上的
+/// 非 N 碱基同步到 pseudo，保证 regions/genes/pseudo 三套输出一致。未开启时
+/// region.seq 的缺口本来就是 N，此函数不改变任何输出。
+fn fill_pseudo_from_region(seq: &mut [u8], origin: i64, lo: i64, hi: i64, r: &TargetRegion) {
+    for (i, &b) in r.seq.iter().enumerate() {
+        if b == b'N' {
+            continue;
+        }
+        let p = origin + i as i64;
+        if p < lo || p >= hi {
+            continue;
+        }
+        if seq[p as usize] == b'N' {
+            seq[p as usize] = b;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pseudo_features(
+    w: &mut impl Write,
+    pseudo_name: &str,
+    region_idx: usize,
+    r: &TargetRegion,
+    refs: &[RefRecord],
+    seq: &[u8],
+    origin: i64,
+    lo: i64,
+    hi: i64,
+    pls: &[&TargetPlacement],
+    used_ids: &mut FxHashMap<String, usize>,
+    stats: &mut PseudoStats,
+) -> std::io::Result<()> {
+    let seqid = &refs[r.def.seqid_idx].accession;
+    let refseq = &refs[r.def.seqid_idx].seq;
+
+    // contig 来源特征
+    for pl in pls {
+        let a0 = (origin + pl.start).max(lo);
+        let a1 = (origin + pl.start + pl.len as i64).min(hi);
+        if a1 <= a0 {
+            continue;
+        }
+        writeln!(
+            w,
+            "{}\treseq\tcontig\t{}\t{}\t.\t{}\t.\tID=NODE_{};Name=NODE_{};source={};anchors={};region=TARGET_{};ref={}:{}-{}",
+            pseudo_name,
+            a0 + 1,
+            a1,
+            if pl.flip { '-' } else { '+' },
+            pl.contig + 1,
+            pl.contig + 1,
+            pl.source.as_str(),
+            pl.anchors,
+            region_idx + 1,
+            gff_attr(seqid),
+            r.def.start,
+            r.def.end
+        )?;
+        stats.contig_features += 1;
+    }
+
+    // gene 同源区段特征
+    for g in &r.def.genes {
+        let g0 = origin + (g.start - r.def.start);
+        let g1 = origin + (g.end - r.def.start);
+        let a0 = g0.max(lo);
+        let a1 = g1.min(hi);
+        if a1 <= a0 {
+            continue;
+        }
+        let mut covered = 0usize;
+        let mut ident_num = 0usize;
+        let mut ident_den = 0usize;
+        for p in a0..a1 {
+            let b = seq[p as usize];
+            if b == b'N' {
+                continue;
+            }
+            covered += 1;
+            let refp = (p - origin + r.def.start) as usize;
+            if refp < refseq.len() {
+                let rb = refseq[refp].to_ascii_uppercase();
+                if matches!(rb, b'A' | b'C' | b'G' | b'T') {
+                    ident_den += 1;
+                    if b == rb {
+                        ident_num += 1;
+                    }
+                }
+            }
+        }
+        let len = (a1 - a0) as f64;
+        let frac = covered as f64 / len;
+        let ident = if ident_den > 0 {
+            ident_num as f64 / ident_den as f64
+        } else {
+            0.0
+        };
+        let status = if covered == 0 {
+            "missing"
+        } else if frac >= 0.9 {
+            "full"
+        } else {
+            "partial"
+        };
+        let base_id = gff_attr(&g.name);
+        let cnt = used_ids.entry(base_id.clone()).or_insert(0);
+        *cnt += 1;
+        let id = if *cnt == 1 {
+            base_id
+        } else {
+            format!("{}_{}", base_id, *cnt)
+        };
+        writeln!(
+            w,
+            "{}\treseq\tgene\t{}\t{}\t.\t{}\t.\tID={};Name={};ref={}:{}-{};region=TARGET_{};gene_len={};extracted={};covered_frac={:.3};ident={:.4};status={}",
+            pseudo_name,
+            a0 + 1,
+            a1,
+            match g.strand {
+                '+' => '+',
+                '-' => '-',
+                _ => '.',
+            },
+            id,
+            id,
+            gff_attr(seqid),
+            g.start + 1,
+            g.end,
+            region_idx + 1,
+            g.end - g.start,
+            covered,
+            frac,
+            ident,
+            status
+        )?;
+        stats.genes += 1;
+        match status {
+            "full" => stats.genes_full += 1,
+            "partial" => stats.genes_partial += 1,
+            _ => stats.genes_missing += 1,
+        }
+    }
+    Ok(())
+}
+
+/// 输出伪染色体 FASTA + 类 GFF3（基因同源区段与 contig 来源）。
+pub fn write_pseudo(
+    fa_path: &Path,
+    gff_path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    mode: PseudoMode,
+    pad: usize,
+) -> std::io::Result<PseudoStats> {
+    let plan: Vec<Vec<&TargetPlacement>> = res
+        .regions
+        .iter()
+        .map(|r| r.placements.iter().collect())
+        .collect();
+    write_pseudo_plan(
+        fa_path,
+        gff_path,
+        res,
+        refs,
+        contigs,
+        mode,
+        pad,
+        &plan,
+        "PSEUDO",
+        res.stats.gap_fill || res.stats.local_asm,
+    )
+}
+
+/// 用被 purge 的等位片段生成"第二套等位"伪染色体（坐标与 primary 相同）。
+///
+/// 注意：各 locus 的 primary/alt 是独立选择的，因此这不是一条经过定相的
+/// 单倍型，而是"每个基因区另一个等位"的集合，适合基因层面比较。
+pub fn write_pseudo_alt(
+    fa_path: &Path,
+    gff_path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    mode: PseudoMode,
+    pad: usize,
+) -> std::io::Result<PseudoStats> {
+    let mut plan: Vec<Vec<&TargetPlacement>> = vec![Vec::new(); res.regions.len()];
+    for pp in &res.purge.purged {
+        plan[pp.region].push(&pp.placement);
+    }
+    write_pseudo_plan(
+        fa_path,
+        gff_path,
+        res,
+        refs,
+        contigs,
+        mode,
+        pad,
+        &plan,
+        "PSEUDO_ALT",
+        // 第二套等位只应包含被 purge 的另一条 contig，不能混入 region 共识。
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_pseudo_plan(
+    fa_path: &Path,
+    gff_path: &Path,
+    res: &TargetResult,
+    refs: &[RefRecord],
+    contigs: &[Unitig],
+    mode: PseudoMode,
+    pad: usize,
+    plan: &[Vec<&TargetPlacement>],
+    name_prefix: &str,
+    fill_regions: bool,
+) -> std::io::Result<PseudoStats> {
+    let mut fa = BufWriter::with_capacity(1 << 20, File::create(fa_path)?);
+    let mut gff = BufWriter::with_capacity(1 << 20, File::create(gff_path)?);
+    writeln!(gff, "##gff-version 3")?;
+    writeln!(
+        gff,
+        "# reseq pseudo-genome set={} mode={} pad={}；坐标 = 参考坐标 + {}（region 模式为 region 内坐标 + {}）",
+        name_prefix,
+        mode.as_str(),
+        pad,
+        pad,
+        pad
+    )?;
+    let mut stats = PseudoStats::default();
+    let mut used_ids: FxHashMap<String, usize> = FxHashMap::default();
+
+    let write_record = |w: &mut BufWriter<File>,
+                        name: &str,
+                        seq: &[u8],
+                        si: usize,
+                        nreg: usize|
+     -> std::io::Result<()> {
+        writeln!(
+            w,
+            ">{} mode={} ref={} regions={} length={} pad={}",
+            name,
+            mode.as_str(),
+            gff_attr(&refs[si].accession),
+            nreg,
+            seq.len(),
+            pad
+        )?;
+        for chunk in seq.chunks(80) {
+            w.write_all(chunk)?;
+            w.write_all(b"\n")?;
+        }
+        Ok(())
+    };
+
+    match mode {
+        PseudoMode::Region => {
+            for (ri, r) in res.regions.iter().enumerate() {
+                let name = format!("{}_TARGET_{}", name_prefix, ri + 1);
+                let rlen = (r.def.end - r.def.start).max(0) as usize;
+                let mut seq = vec![b'N'; pad + rlen + pad];
+                let origin = pad as i64;
+                let lo = pad as i64;
+                let hi = (pad + rlen) as i64;
+                let mut pls: Vec<&TargetPlacement> = plan[ri].clone();
+                pls.sort_by_key(|p| (source_rank(p.source), std::cmp::Reverse(p.anchors), p.start));
+                for pl in &pls {
+                    paint_placement(&mut seq, origin, lo, hi, pl, &contigs[pl.contig]);
+                }
+                if fill_regions {
+                    fill_pseudo_from_region(&mut seq, origin, lo, hi, r);
+                }
+                write_record(&mut fa, &name, &seq, r.def.seqid_idx, 1)?;
+                writeln!(gff, "##sequence-region {} 1 {}", name, seq.len())?;
+                emit_pseudo_features(
+                    &mut gff,
+                    &name,
+                    ri,
+                    r,
+                    refs,
+                    &seq,
+                    origin,
+                    lo,
+                    hi,
+                    &pls,
+                    &mut used_ids,
+                    &mut stats,
+                )?;
+                stats.records += 1;
+                stats.total_bp += seq.len() as u64;
+            }
+        }
+        PseudoMode::Chrom => {
+            let mut groups: Vec<Vec<usize>> = vec![Vec::new(); refs.len()];
+            for (ri, r) in res.regions.iter().enumerate() {
+                groups[r.def.seqid_idx].push(ri);
+            }
+            for (si, ris) in groups.iter().enumerate() {
+                if ris.is_empty() {
+                    continue;
+                }
+                let name = format!("{}_{}", name_prefix, sanitize_id(&refs[si].accession));
+                let ref_len = refs[si].seq.len();
+                let mut seq = vec![b'N'; pad + ref_len + pad];
+                let lo = pad as i64;
+                let hi = (pad + ref_len) as i64;
+                for ri in ris {
+                    let r = &res.regions[*ri];
+                    let origin = pad as i64 + r.def.start;
+                    let mut pls: Vec<&TargetPlacement> = plan[*ri].clone();
+                    pls.sort_by_key(|p| {
+                        (source_rank(p.source), std::cmp::Reverse(p.anchors), p.start)
+                    });
+                    for pl in &pls {
+                        paint_placement(&mut seq, origin, lo, hi, pl, &contigs[pl.contig]);
+                    }
+                    if fill_regions {
+                        fill_pseudo_from_region(&mut seq, origin, lo, hi, r);
+                    }
+                }
+                write_record(&mut fa, &name, &seq, si, ris.len())?;
+                writeln!(gff, "##sequence-region {} 1 {}", name, seq.len())?;
+                for ri in ris {
+                    let r = &res.regions[*ri];
+                    let origin = pad as i64 + r.def.start;
+                    let mut pls: Vec<&TargetPlacement> = plan[*ri].clone();
+                    pls.sort_by_key(|p| {
+                        (source_rank(p.source), std::cmp::Reverse(p.anchors), p.start)
+                    });
+                    emit_pseudo_features(
+                        &mut gff,
+                        &name,
+                        *ri,
+                        r,
+                        refs,
+                        &seq,
+                        origin,
+                        lo,
+                        hi,
+                        &pls,
+                        &mut used_ids,
+                        &mut stats,
+                    )?;
+                }
+                stats.records += 1;
+                stats.total_bp += seq.len() as u64;
+            }
+        }
+    }
+    fa.flush()?;
+    gff.flush()?;
+    Ok(stats)
+}
+
+pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
+    let s = &res.stats;
+    let frac = if s.total_region_bp == 0 {
+        0.0
+    } else {
+        s.covered_bp as f64 / s.total_region_bp as f64
+    };
+    format!(
+        concat!(
+            "{{\n",
+            "  \"seed_k\": {seed_k},\n",
+            "  \"flank\": {flank},\n",
+            "  \"min_anchors\": {min_anchors},\n",
+            "  \"protein_k\": {protein_k},\n",
+            "  \"num_regions\": {num_regions},\n",
+            "  \"regions_with_contigs\": {with_contigs},\n",
+            "  \"missing_regions\": {missing},\n",
+            "  \"total_region_bp\": {total_bp},\n",
+            "  \"covered_bp\": {covered_bp},\n",
+            "  \"covered_fraction\": {frac:.4},\n",
+            "  \"placements\": {placements},\n",
+            "  \"contigs_placed\": {contigs_placed},\n",
+            "  \"dna_placements\": {dna},\n",
+            "  \"protein_placements\": {protein},\n",
+            "  \"pe_placements\": {pe},\n",
+            "  \"cds_used\": {cds_used},\n",
+            "  \"genes_skipped_unknown_seqid\": {skipped},\n",
+            "  \"purge_alleles\": {purge_alleles},\n",
+            "  \"allele_min_identity\": {allele_identity:.4},\n",
+            "  \"allele_min_overlap\": {allele_overlap:.4},\n",
+            "  \"allele_groups\": {allele_groups},\n",
+            "  \"purged_placements\": {purged_placements},\n",
+            "  \"purged_contigs\": {purged_contigs},\n",
+            "  \"purged_bp\": {purged_bp},\n",
+            "  \"het_sites\": {het_sites},\n",
+            "  \"novel_rescue\": {novel_rescue},\n",
+            "  \"novel_pe\": {novel_pe},\n",
+            "  \"novel_orf\": {novel_orf},\n",
+            "  \"novel_bp\": {novel_bp},\n",
+            "  \"novel_groups\": {novel_groups},\n",
+            "  \"novel_alt_contigs\": {novel_alt_contigs},\n",
+            "  \"novel_alt_bp\": {novel_alt_bp},\n",
+            "  \"gap_fill\": {gap_fill},\n",
+            "  \"gap_fill_reads\": {gap_fill_reads},\n",
+            "  \"gap_fill_anchored\": {gap_fill_anchored},\n",
+            "  \"gap_fill_positions\": {gap_fill_positions},\n",
+            "  \"gap_fill_regions\": {gap_fill_regions},\n",
+            "  \"local_asm\": {local_asm},\n",
+            "  \"local_asm_reads\": {local_asm_reads},\n",
+            "  \"local_asm_contigs\": {local_asm_contigs},\n",
+            "  \"local_asm_contig_bp\": {local_asm_contig_bp},\n",
+            "  \"local_asm_positions\": {local_asm_positions},\n",
+            "  \"local_asm_regions\": {local_asm_regions}\n",
+            "}}\n"
+        ),
+        seed_k = p.seed_k,
+        flank = p.flank,
+        min_anchors = p.min_anchors,
+        protein_k = p.protein_k,
+        num_regions = s.num_regions,
+        with_contigs = s.regions_with_contigs,
+        missing = s.missing_regions,
+        total_bp = s.total_region_bp,
+        covered_bp = s.covered_bp,
+        frac = frac,
+        placements = s.placements,
+        contigs_placed = s.contigs_placed,
+        dna = s.dna_placements,
+        protein = s.protein_placements,
+        pe = s.pe_placements,
+        cds_used = s.cds_used,
+        skipped = s.genes_skipped_unknown_seqid,
+        purge_alleles = p.purge_alleles,
+        allele_identity = p.allele_min_identity,
+        allele_overlap = p.allele_min_overlap,
+        allele_groups = s.allele_groups,
+        purged_placements = s.purged_placements,
+        purged_contigs = s.purged_contigs,
+        purged_bp = s.purged_bp,
+        het_sites = s.het_sites,
+        novel_rescue = p.novel_rescue,
+        novel_pe = s.novel_pe,
+        novel_orf = s.novel_orf,
+        novel_bp = s.novel_bp,
+        novel_groups = s.novel_groups,
+        novel_alt_contigs = s.novel_alt_contigs,
+        novel_alt_bp = s.novel_alt_bp,
+        gap_fill = s.gap_fill,
+        gap_fill_reads = s.gap_fill_reads,
+        gap_fill_anchored = s.gap_fill_anchored,
+        gap_fill_positions = s.gap_fill_positions,
+        gap_fill_regions = s.gap_fill_regions,
+        local_asm = s.local_asm,
+        local_asm_reads = s.local_asm_reads,
+        local_asm_contigs = s.local_asm_contigs,
+        local_asm_contig_bp = s.local_asm_contig_bp,
+        local_asm_positions = s.local_asm_positions,
+        local_asm_regions = s.local_asm_regions
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: u64) -> impl FnMut() -> u64 {
+        let mut x = seed;
+        move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            x >> 33
+        }
+    }
+
+    fn rand_seq(n: usize, seed: u64) -> Vec<u8> {
+        let mut rng = lcg(seed);
+        (0..n).map(|_| b"ACGT"[rng() as usize % 4]).collect()
+    }
+
+    fn mk(seq: Vec<u8>) -> Unitig {
+        Unitig {
+            seq,
+            cov_min: 10,
+            cov_mean: 10.0,
+            cov_max: 10,
+            n_kmers: 0,
+            lonely_left: false,
+            lonely_right: false,
+            bucket: 0,
+        }
+    }
+
+    /// 随机 sense codon 序列：无内部终止子，8-mer 复杂度高，适合测 novel 分组。
+    fn sense_cds(ncodons: usize, seed: u64) -> Vec<u8> {
+        let mut codons: Vec<[u8; 3]> = Vec::new();
+        for x in 0..64u8 {
+            let c = [
+                b"ACGT"[(x >> 4) as usize],
+                b"ACGT"[((x >> 2) & 3) as usize],
+                b"ACGT"[(x & 3) as usize],
+            ];
+            if !matches!(&c, b"TAA" | b"TAG" | b"TGA") {
+                codons.push(c);
+            }
+        }
+        let mut rng = lcg(seed);
+        let mut seq = Vec::with_capacity(ncodons * 3);
+        for _ in 0..ncodons {
+            seq.extend_from_slice(&codons[rng() as usize % codons.len()]);
+        }
+        seq
+    }
+
+    #[test]
+    fn gff_parse_and_region_merge() {
+        let dir = std::env::temp_dir().join(format!("reseq_target_gff_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gff = dir.join("a.gff3");
+        std::fs::write(
+            &gff,
+            concat!(
+                "##gff-version 3\n",
+                "chr1\tx\tgene\t1001\t2000\t.\t+\t.\tID=gene1;Name=G1\n",
+                "chr1\tx\tgene\t1500\t2500\t.\t-\t.\tID=gene2;Name=G2\n",
+                "chr1\tx\tgene\t9001\t9500\t.\t+\t.\tID=gene3;Name=G3\n",
+                "chrX\tx\tgene\t10\t100\t.\t+\t.\tID=geneX;Name=GX\n"
+            ),
+        )
+        .unwrap();
+        let genes = parse_gff(&gff).unwrap();
+        assert_eq!(genes.len(), 4);
+        assert_eq!(genes[0].start, 1000);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: vec![b'A'; 10_000],
+        }];
+        let (regions, skipped) = build_regions(&genes, &refs, 500);
+        assert_eq!(skipped, 1); // chrX 不在参考中
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].genes.len(), 2); // G1/G2 扩展后重叠合并
+        assert_eq!(regions[0].start, 500);
+        assert_eq!(regions[1].start, 8500);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn projection_recovers_region_and_flips() {
+        let refseq = rand_seq(6000, 21);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 1000,
+            end: 4000,
+            genes: vec![Gene {
+                seqid: "chr1".into(),
+                start: 1500,
+                end: 3500,
+                name: "G1".into(),
+                strand: '+',
+            }],
+        };
+        let contigs = vec![
+            mk(refseq[1000..2500].to_vec()),
+            mk(revcomp_seq(&refseq[2501..4000])),
+        ];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        let res = extract_targets(&contigs, &refs, vec![region], &p);
+        assert_eq!(res.regions.len(), 1);
+        let r = &res.regions[0];
+        assert_eq!(r.placements.len(), 2);
+        assert!(r.placements.iter().any(|x| x.flip));
+        assert!(r.covered > 2900, "covered={}", r.covered);
+        // 缺口 1 bp 为 N，其余与参考一致
+        let mut n = 0;
+        for (i, &b) in r.seq.iter().enumerate() {
+            if b == b'N' {
+                n += 1;
+            } else {
+                assert_eq!(b, refseq[1000 + i], "位置 {i}");
+            }
+        }
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn allelic_contigs_purged_to_primary() {
+        let refseq = rand_seq(6000, 23);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 1000,
+            end: 4000,
+            genes: vec![],
+        };
+        let mut hap_a = refseq[1000..4000].to_vec();
+        let mut hap_b = hap_a.clone();
+        hap_a[500] = if hap_a[500] == b'A' { b'C' } else { b'A' };
+        hap_b[1500] = if hap_b[1500] == b'A' { b'C' } else { b'A' };
+        let contigs = vec![mk(hap_a.clone()), mk(hap_b.clone())];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        let res = extract_targets(&contigs, &refs, vec![region], &p);
+
+        assert_eq!(res.stats.allele_groups, 1, "{:?}", res.stats);
+        assert_eq!(res.stats.purged_placements, 1);
+        assert_eq!(res.stats.het_sites, 2);
+        assert_eq!(res.purge.purged.len(), 1);
+        assert_eq!(res.regions[0].placements.len(), 1, "alt must be removed");
+        assert_eq!(res.regions[0].placements[0].contig, 0);
+        // primary 是 hap_a：仅它的 1 个 SNP 与参考不同，且该位点不再被 50/50 投票填 N
+        let diff = res.regions[0]
+            .seq
+            .iter()
+            .enumerate()
+            .filter(|(i, &b)| b != b'N' && b != refseq[1000 + i])
+            .count();
+        assert_eq!(diff, 1);
+        assert_eq!(res.regions[0].covered, 3000);
+    }
+
+    #[test]
+    fn divergent_contig_keeps_sample_bases() {
+        let refseq = rand_seq(4000, 22);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 500,
+            end: 3500,
+            genes: vec![],
+        };
+        let mut sample = refseq[500..3500].to_vec();
+        // 2% 替换，模拟近缘种
+        for i in (0..sample.len()).step_by(50) {
+            sample[i] = if sample[i] == b'A' { b'C' } else { b'A' };
+        }
+        let contigs = vec![mk(sample.clone())];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        let res = extract_targets(&contigs, &refs, vec![region], &p);
+        let r = &res.regions[0];
+        assert_eq!(r.placements.len(), 1);
+        let mut diff = 0;
+        for (i, &b) in r.seq.iter().enumerate() {
+            if b != b'N' && b != refseq[500 + i] {
+                diff += 1;
+            }
+        }
+        assert!(diff > 30, "diff={diff}");
+        assert_eq!(r.covered, sample.len() as u64);
+    }
+
+    #[test]
+    fn pseudo_chrom_and_region_layout() {
+        let refseq = rand_seq(6000, 71);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 1000,
+            end: 4000,
+            genes: vec![Gene {
+                seqid: "chr1".into(),
+                start: 1500,
+                end: 2500,
+                name: "G1".into(),
+                strand: '+',
+            }],
+        };
+        let contigs = vec![
+            mk(refseq[1000..2000].to_vec()),
+            mk(revcomp_seq(&refseq[2001..3500])),
+        ];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        let res = extract_targets(&contigs, &refs, vec![region], &p);
+
+        let dir = std::env::temp_dir().join(format!("reseq_pseudo_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // chrom 模式：坐标 = 参考坐标 + pad
+        let fa = dir.join("chrom.fa");
+        let gff = dir.join("chrom.gff3");
+        let st = write_pseudo(&fa, &gff, &res, &refs, &contigs, PseudoMode::Chrom, 50).unwrap();
+        assert_eq!(st.records, 1);
+        let text = std::fs::read_to_string(&fa).unwrap();
+        let seq: Vec<u8> = text
+            .lines()
+            .skip(1)
+            .flat_map(|l| l.trim().bytes())
+            .collect();
+        assert_eq!(seq.len(), 6000 + 100);
+        assert!(seq[..50].iter().all(|&b| b == b'N'));
+        assert!(seq[6050..].iter().all(|&b| b == b'N'));
+        assert_eq!(seq[50 + 1000], refseq[1000]);
+        let mut g = std::fs::read_to_string(&gff).unwrap();
+        assert_eq!(
+            g.matches("\tgene\t").count(),
+            1,
+            "gene feature expected: {g}"
+        );
+        assert!(g.contains("ID=G1"));
+        assert!(g.contains("\tgene\t1551\t2550\t"), "gene coords: {g}");
+        assert!(g.contains("status=full"), "{g}");
+        assert_eq!(g.matches("\tcontig\t").count(), 2);
+
+        // region 模式：坐标 = region 内坐标 + pad
+        let fa2 = dir.join("region.fa");
+        let gff2 = dir.join("region.gff3");
+        let st2 = write_pseudo(&fa2, &gff2, &res, &refs, &contigs, PseudoMode::Region, 50).unwrap();
+        assert_eq!(st2.records, 1);
+        let text2 = std::fs::read_to_string(&fa2).unwrap();
+        assert!(text2.starts_with(">PSEUDO_TARGET_1 "));
+        let seq2: Vec<u8> = text2
+            .lines()
+            .skip(1)
+            .flat_map(|l| l.trim().bytes())
+            .collect();
+        assert_eq!(seq2.len(), 3000 + 100);
+        assert_eq!(seq2[50], refseq[1000]);
+        g = std::fs::read_to_string(&gff2).unwrap();
+        assert!(g.contains("\tgene\t551\t1550\t"), "gene coords: {g}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ambiguous_repeat_is_rejected() {
+        let unit = rand_seq(300, 23);
+        let mut refseq = unit.clone();
+        refseq.extend(rand_seq(1000, 24));
+        refseq.extend_from_slice(&unit);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq,
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 0,
+            end: (300 + 1000 + 300) as i64,
+            genes: vec![],
+        };
+        let contigs = vec![mk(unit)];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        let res = extract_targets(&contigs, &refs, vec![region], &p);
+        assert_eq!(res.regions[0].placements.len(), 0, "重复拷贝应因歧义被拒绝");
+    }
+
+    fn rand_coding(n_codons: usize, seed: u64) -> Vec<u8> {
+        use crate::protein::codon_aa;
+        let mut rng = lcg(seed);
+        let mut out = Vec::with_capacity(n_codons * 3);
+        for _ in 0..n_codons {
+            loop {
+                let c = [
+                    b"ACGT"[rng() as usize % 4],
+                    b"ACGT"[rng() as usize % 4],
+                    b"ACGT"[rng() as usize % 4],
+                ];
+                if codon_aa(&c) < 20 {
+                    out.extend_from_slice(&c);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn protein_anchors_when_dna_index_fails() {
+        use crate::protein::codon_aa;
+        let mut refseq = rand_seq(800, 51);
+        let cds0 = refseq.len();
+        refseq.extend_from_slice(&rand_coding(150, 52));
+        let cds1 = refseq.len();
+        refseq.extend_from_slice(&rand_seq(800, 53));
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: (cds0 - 200) as i64,
+            end: (cds1 + 200) as i64,
+            genes: vec![],
+        };
+        // 每个密码子第三位换成同义碱基：DNA k-mer 全部失配，肽段不变
+        let mut sample = refseq[cds0..cds1].to_vec();
+        for i in (0..sample.len()).step_by(3) {
+            let orig = [sample[i], sample[i + 1], sample[i + 2]];
+            let aa = codon_aa(&orig);
+            for alt in b"ACGT" {
+                if *alt == orig[2] {
+                    continue;
+                }
+                let c = [orig[0], orig[1], *alt];
+                if codon_aa(&c) == aa {
+                    sample[i + 2] = *alt;
+                    break;
+                }
+            }
+        }
+        let cds = vec![Cds {
+            seqid: "chr1".into(),
+            start: cds0 as i64,
+            end: cds1 as i64,
+            minus: false,
+            phase: 0,
+            parent: "g1".into(),
+        }];
+        let contigs = vec![mk(sample)];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        let res = extract_targets_with_links(&contigs, &refs, vec![region], &cds, &[], &p);
+        let r = &res.regions[0];
+        assert_eq!(res.stats.dna_placements, 0, "DNA 锚定应失败");
+        assert_eq!(res.stats.protein_placements, 1);
+        assert_eq!(r.placements.len(), 1);
+        assert_eq!(r.placements[0].source, PlacementSource::Protein);
+        assert_eq!(r.placements[0].start, 200);
+        assert!(!r.placements[0].flip);
+        assert_eq!(r.covered, (cds1 - cds0) as u64);
+    }
+
+    #[test]
+    fn pe_link_recruits_unplaced_neighbour() {
+        // 结构: unique1(1000) + R(300) + unique2(1000) + R(300) + unique3(1000)
+        // a 覆盖第一个 unique1+部分 R（DNA 可锚定）；b 是纯 R（参考中有两份，
+        // 唯一 k-mer 全部失效，DNA 拒绝），只能靠 PE 链接 + 参考坐标校正招募。
+        let u1 = rand_seq(1000, 61);
+        let r = rand_seq(300, 62);
+        let u2 = rand_seq(1000, 63);
+        let u3 = rand_seq(1000, 64);
+        let mut refseq = u1.clone();
+        refseq.extend_from_slice(&r);
+        refseq.extend_from_slice(&u2);
+        refseq.extend_from_slice(&r);
+        refseq.extend_from_slice(&u3);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 0,
+            end: refseq.len() as i64,
+            genes: vec![],
+        };
+        let a = mk(refseq[..1400].to_vec());
+        let b = mk(r.clone());
+        // 真实 b 起点 = 1000+300+1000 = 2300；链接 gap 故意偏 37 bp
+        let links = vec![ScaffoldLink {
+            c1: 0,
+            flip1: false,
+            c2: 1,
+            flip2: false,
+            gap: 937,
+            support: 7,
+        }];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        let res = extract_targets_with_links(&[a, b.clone()], &refs, vec![region], &[], &links, &p);
+        let reg = &res.regions[0];
+        assert_eq!(res.stats.dna_placements, 1);
+        assert_eq!(res.stats.pe_placements, 1, "PE 招募应通过参考坐标校正");
+        let pe = reg
+            .placements
+            .iter()
+            .find(|x| x.source == PlacementSource::Pe)
+            .expect("PE 招募");
+        assert_eq!(pe.contig, 1);
+        assert_eq!(pe.start, 2300, "起点应被校正到第二份 R");
+        assert!(!pe.flip);
+        assert!(pe.anchors > 200);
+        // 招募段确实参与了投影（该区间非 N）
+        assert_eq!(reg.seq[2300 + 10], b.seq[10]);
+    }
+
+    #[test]
+    fn orf_length_counts_stop_free_stretch_both_strands() {
+        // 正向 ATG AAA TAA → 2 个密码子；反向互补 TTA TTT CAT → 3 个
+        assert_eq!(longest_orf_aa(b"ATGAAATAA"), 3);
+        assert_eq!(longest_orf_aa(&vec![b'A'; 300]), 100);
+        assert_eq!(longest_orf_aa(b"TAATAG"), 2);
+    }
+
+    #[test]
+    fn novel_pe_link_recruits_without_reference_homology() {
+        // a 可被 DNA 锚定；b 是参考里没有的 400 bp 片段，只能靠两条 PE 链接定位。
+        let refseq = rand_seq(2000, 71);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 0,
+            end: refseq.len() as i64,
+            genes: vec![],
+        };
+        let a = mk(refseq[..1000].to_vec());
+        let b = mk(rand_seq(400, 72));
+        let links = vec![
+            ScaffoldLink {
+                c1: 0,
+                flip1: false,
+                c2: 1,
+                flip2: false,
+                gap: 0,
+                support: 5,
+            },
+            ScaffoldLink {
+                c1: 0,
+                flip1: false,
+                c2: 1,
+                flip2: false,
+                gap: 0,
+                support: 4,
+            },
+        ];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        p.novel_min_len = 100;
+        p.novel_min_orf_aa = 0;
+        let res = extract_targets_with_links(&[a, b], &refs, vec![region], &[], &links, &p);
+        assert_eq!(res.stats.dna_placements, 1);
+        assert_eq!(res.stats.pe_placements, 0, "不应冒充参考同源 PE 招募");
+        assert_eq!(res.stats.novel_pe, 1);
+        assert_eq!(res.novel.len(), 1);
+        assert_eq!(res.novel[0].contig, 1);
+        assert_eq!(res.novel[0].region, Some(0));
+        assert_eq!(res.novel[0].source, PlacementSource::PeNovel);
+        // 主投影不包含该 contig
+        assert!(res.regions[0].placements.iter().all(|x| x.contig != 1));
+    }
+
+    #[test]
+    fn novel_orf_channel_outputs_unplaced_coding_contig() {
+        let refseq = rand_seq(2000, 81);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 0,
+            end: refseq.len() as i64,
+            genes: vec![],
+        };
+        // 300 bp 无终止密码子（AAA 串）→ 100 aa，且不是参考序列
+        let b = mk(vec![b'A'; 300]);
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        p.novel_min_len = 200;
+        p.novel_min_orf_aa = 90;
+        let res = extract_targets_with_links(&[b], &refs, vec![region], &[], &[], &p);
+        assert_eq!(res.stats.novel_orf, 1);
+        assert_eq!(res.novel[0].contig, 0);
+        assert_eq!(res.novel[0].region, None);
+        assert!(res.novel[0].orf_aa >= 90);
+    }
+
+    #[test]
+    fn novel_orf_alt_is_grouped_out_of_main_output() {
+        let refseq = rand_seq(2000, 83);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let region = RegionDef {
+            seqid_idx: 0,
+            start: 0,
+            end: refseq.len() as i64,
+            genes: vec![],
+        };
+        let a = sense_cds(300, 84);
+        let mut b = a.clone();
+        // 末位密码子改一个碱基，ORF 仍约 99 aa，序列一致性 >99%。
+        let last = b.len() - 3;
+        b[last] = if b[last] == b'A' { b'C' } else { b'A' };
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        p.novel_min_len = 200;
+        p.novel_min_orf_aa = 90;
+        let res = extract_targets_with_links(&[mk(a), mk(b)], &refs, vec![region], &[], &[], &p);
+        assert_eq!(res.stats.novel_orf, 1);
+        assert_eq!(res.novel.len(), 1, "main novel must keep primary only");
+        assert_eq!(res.novel_alt.len(), 1, "alt must be split out");
+        assert_eq!(res.stats.novel_groups, 1);
+        assert_eq!(res.stats.novel_alt_contigs, 1);
+        assert_eq!(res.novel[0].contig, 0);
+        assert_eq!(res.novel_alt[0].contig, 1);
+        let a = res.novel_alt[0].allele.as_ref().unwrap();
+        assert_eq!(a.group, 1);
+        assert_eq!(a.primary_contig, Some(0));
+        assert!(a.identity > 0.99);
+        assert!(!a.reverse);
+    }
+}

@@ -1,0 +1,746 @@
+//! 等位基因（haplotig）识别与 purge。
+//!
+//! 二倍体样本中，杂合位点会让 compacted de Bruijn 图产生两条几乎等长的分支，
+//! 两条等位 contig 都被保留（清理阶段不会像 tip 一样删除它们）。投影到参考
+//! 坐标后，它们落在同一 locus、区间高度重合、序列一致性很高，且各自的 k-mer
+//! 覆盖约为单倍型深度（λ/2）。本模块在每个 target region 内：
+//!
+//! 1. 用参考坐标区间重叠（默认短片段 80% 以上）+ 序列一致性（默认 ≥90%）建图；
+//! 2. 连通分量即候选等位组，按长度/来源可靠性/锚点数选 primary；
+//! 3. primary 与其余成员逐个复验（避免传递闭包把旁系同源混进来），通过的成员
+//!    从 placements 中移除，记录到 `PurgeResult`，供单独输出；
+//! 4. 对每个被 purge 的成员，逐个参考位点比较 primary/alt，输出候选杂合位点。
+//!
+//! 选择 primary（而不是做 consensus）保证了主输出是一条真实单倍型，不会在
+//! 杂合位点产生嵌合序列；被移除的等位完整保留在 `target_purged.fa` 中。
+
+use std::cmp::Ordering;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::target::{PlacementSource, TargetPlacement};
+use crate::types::Unitig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeClass {
+    /// 两个 contig 是同一 locus 的不同等位（区间高度重合但不完全包含）。
+    Allelic,
+    /// 一个 contig 被另一个完全包含，属于重复/冗余片段。
+    Contained,
+}
+
+impl PurgeClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PurgeClass::Allelic => "allelic",
+            PurgeClass::Contained => "contained",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PurgedPlacement {
+    pub region: usize,
+    pub placement: TargetPlacement,
+    /// 该组保留的 primary contig。
+    pub primary_contig: usize,
+    pub class: PurgeClass,
+    /// 与 primary 在重叠区的一致性（仅统计双方都是 A/C/G/T 的位点）。
+    pub identity: f64,
+    /// 参与一致性计算的位点数。
+    pub overlap_bp: usize,
+    /// 让一致性最大的坐标偏移（alt 起点 + shift 对齐 primary）。
+    pub shift: i64,
+    /// primary/alt 在同一位点都非 N 且碱基不同的位点数。
+    pub het_sites: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlleleGroup {
+    pub region: usize,
+    pub primary_contig: usize,
+    pub alt_contigs: Vec<usize>,
+    /// 组内所有 alt 与 primary 的最低一致性。
+    pub identity: f64,
+    pub overlap_bp: usize,
+    pub class: PurgeClass,
+    pub het_sites: usize,
+}
+
+/// 一个候选杂合位点（primary 与 alt 在同一参考位置的非 N 碱基不同）。
+#[derive(Debug, Clone, Copy)]
+pub struct HetSite {
+    pub region: usize,
+    /// region 坐标系中的 0-based 位置。
+    pub region_pos: i64,
+    pub primary_contig: usize,
+    pub alt_contig: usize,
+    pub primary: u8,
+    pub alt: u8,
+    pub shift: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PurgeStats {
+    pub groups: usize,
+    pub purged_placements: usize,
+    pub purged_contigs: usize,
+    pub purged_bp: u64,
+    pub het_sites: usize,
+    pub contained_placements: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PurgeResult {
+    pub purged: Vec<PurgedPlacement>,
+    pub groups: Vec<AlleleGroup>,
+    pub het: Vec<HetSite>,
+    pub stats: PurgeStats,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AlleleParams {
+    pub enabled: bool,
+    /// 判定等位所需的最低序列一致性。
+    pub min_identity: f64,
+    /// 重叠长度至少为较短 contig 的该比例。
+    pub min_overlap: f64,
+    /// 重叠的绝对长度下限（bp）；低覆盖组装里的几十 bp 碎片不足以判定等位。
+    pub min_overlap_bp: usize,
+    /// 重叠区 8-mer 多样性下限（distinct/possible）。卫星/低复杂度区低于该值。
+    pub min_complexity: f64,
+    /// 一致性比较时允许的坐标微调（bp），用于吸收蛋白/PE 放置的小偏移。
+    pub max_shift: i64,
+    /// 样本 k-mer 覆盖峰 λ（0 = 未知，跳过覆盖度门控）。
+    pub coverage_peak: f64,
+    /// 等位 contig 的覆盖度上限 = λ × 该比例。二倍体单条等位约为 λ/2，
+    /// 取 0.7 既容忍共享侧翼造成的抬高，又排除全深度的旁系同源/重复拷贝。
+    pub max_cov_frac: f64,
+}
+
+impl Default for AlleleParams {
+    fn default() -> Self {
+        AlleleParams {
+            enabled: true,
+            min_identity: 0.90,
+            min_overlap: 0.80,
+            min_overlap_bp: 60,
+            min_complexity: 0.50,
+            max_shift: 10,
+            coverage_peak: 0.0,
+            max_cov_frac: 0.70,
+        }
+    }
+}
+
+/// 只有 DNA 唯一 k-mer 锚定的坐标是逐碱基精确的；蛋白/PE 放置存在
+/// 密码子或间隙偏移，不能用来判定"同一位置的两个等位"。
+fn exact_anchor(pl: &TargetPlacement) -> bool {
+    matches!(pl.source, PlacementSource::Dna)
+}
+
+/// 等位对必须是"互为替代"的两条 contig，而不是一条长 contig 上的碎片：
+/// 非包含关系时要求长度接近；同时覆盖度应处于同一量级（排除多拷贝重复）。
+fn comparable_pair(
+    contigs: &[Unitig],
+    a: &TargetPlacement,
+    b: &TargetPlacement,
+    p: &AlleleParams,
+) -> bool {
+    if !exact_anchor(a) || !exact_anchor(b) {
+        return false;
+    }
+    if a.len.min(b.len) < p.min_overlap_bp {
+        return false;
+    }
+    let ca = contigs[a.contig].cov_mean;
+    let cb = contigs[b.contig].cov_mean;
+    if p.coverage_peak > 0.0 {
+        let lim = p.coverage_peak * p.max_cov_frac;
+        // 全深度 contig 是主干/旁系同源，不是单条等位。
+        if ca > lim || cb > lim {
+            return false;
+        }
+    }
+    if ca > 0.0 && cb > 0.0 {
+        let hi = ca.max(cb);
+        let lo = ca.min(cb);
+        if hi / lo > 3.0 {
+            return false;
+        }
+    }
+    let (end_a, end_b) = (a.start + a.len as i64, b.start + b.len as i64);
+    let tol = p.max_shift;
+    let contained = (a.start >= b.start - tol && end_a <= end_b + tol)
+        || (b.start >= a.start - tol && end_b <= end_a + tol);
+    if !contained {
+        let min_len = a.len.min(b.len) as f64;
+        let max_len = a.len.max(b.len) as f64;
+        if min_len / max_len < 0.80 {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn comp(b: u8) -> u8 {
+    match b {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        _ => b'N',
+    }
+}
+
+/// 取 contig 在自身坐标 i 处的碱基；flip 表示已相对参考反向。
+#[inline]
+fn base_at(u: &Unitig, flip: bool, i: i64) -> Option<u8> {
+    if i < 0 || i as usize >= u.seq.len() {
+        return None;
+    }
+    let b = if flip {
+        comp(u.seq[u.seq.len() - 1 - i as usize])
+    } else {
+        u.seq[i as usize]
+    };
+    matches!(b, b'A' | b'C' | b'G' | b'T').then_some(b)
+}
+
+/// 8-mer 多样性：distinct canonical 8-mer / 可能的 8-mer 数。
+/// 卫星重复（周期 ≤10）通常只有几个 distinct 8-mer，明显低于随机/编码序列；
+/// 用 8-mer 而不是 4-mer，避免长随机序列被 4^4=256 的空间上限压低比例。
+fn complexity(u: &Unitig, flip: bool, start: i64, end: i64) -> f64 {
+    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    let mut total = 0usize;
+    let mut code = 0u64;
+    let mut n = 0u8;
+    for i in start..end {
+        let Some(b) = base_at(u, flip, i) else {
+            code = 0;
+            n = 0;
+            continue;
+        };
+        let v = match b {
+            b'A' => 0u64,
+            b'C' => 1,
+            b'G' => 2,
+            _ => 3,
+        };
+        code = ((code << 2) | v) & 0xFFFF;
+        // 只需要知道"已累积 ≥8 个碱基"；u8 不封顶会在长序列上溢出。
+        if n < 8 {
+            n += 1;
+        }
+        if n >= 8 {
+            let mut x = code;
+            let mut rc = 0u64;
+            for _ in 0..8 {
+                rc = (rc << 2) | ((x & 3) ^ 3);
+                x >>= 2;
+            }
+            seen.insert(code.min(rc));
+            total += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        seen.len() as f64 / total as f64
+    }
+}
+
+/// 在允许的坐标偏移内，找使匹配碱基数最多的对齐；返回 (identity, 比较位点数, shift)。
+#[allow(clippy::too_many_arguments)]
+fn pair_identity(
+    a: &Unitig,
+    pa: &TargetPlacement,
+    b: &Unitig,
+    pb: &TargetPlacement,
+    min_overlap: f64,
+    min_overlap_bp: usize,
+    min_complexity: f64,
+    max_shift: i64,
+) -> Option<(f64, usize, i64)> {
+    let min_len = pa.len.min(pb.len) as i64;
+    let need = ((min_len as f64 * min_overlap).ceil() as i64).max(min_overlap_bp as i64);
+    if need <= 0 {
+        return None;
+    }
+    let mut best: Option<(usize, usize, i64)> = None; // (matches, valid, shift)
+    for d in -max_shift..=max_shift {
+        let bstart = pb.start + d;
+        let lo = pa.start.max(bstart);
+        let hi = (pa.start + pa.len as i64).min(bstart + pb.len as i64);
+        let ov = hi - lo;
+        if ov < need {
+            continue;
+        }
+        let mut valid = 0usize;
+        let mut matches = 0usize;
+        for t in 0..ov {
+            let ia = lo - pa.start + t;
+            let ib = lo - bstart + t;
+            if let (Some(x), Some(y)) = (base_at(a, pa.flip, ia), base_at(b, pb.flip, ib)) {
+                valid += 1;
+                if x == y {
+                    matches += 1;
+                }
+            }
+        }
+        if valid == 0 {
+            continue;
+        }
+        if best.is_none_or(|(bm, _, _)| matches > bm) {
+            best = Some((matches, valid, d));
+        }
+    }
+    let (m, v, d) = best?;
+    // 低复杂度重叠（卫星/串联重复）不参与等位判定：这里的"一致性"没有意义。
+    let bstart = pb.start + d;
+    let lo = pa.start.max(bstart);
+    let hi = (pa.start + pa.len as i64).min(bstart + pb.len as i64);
+    let ca = complexity(a, pa.flip, lo - pa.start, hi - pa.start);
+    let cb = complexity(b, pb.flip, lo - bstart, hi - bstart);
+    if ca.min(cb) < min_complexity {
+        return None;
+    }
+    Some((m as f64 / v as f64, v, d))
+}
+
+/// 收集 primary 与 alt 在同一坐标上的差异位点（使用 pair_identity 选出的 shift）。
+fn collect_het(
+    a: &Unitig,
+    pa: &TargetPlacement,
+    b: &Unitig,
+    pb: &TargetPlacement,
+    shift: i64,
+    region: usize,
+    out: &mut Vec<HetSite>,
+) -> usize {
+    let bstart = pb.start + shift;
+    let lo = pa.start.max(bstart);
+    let hi = (pa.start + pa.len as i64).min(bstart + pb.len as i64);
+    let mut n = 0usize;
+    for p in lo..hi {
+        if let (Some(x), Some(y)) = (
+            base_at(a, pa.flip, p - pa.start),
+            base_at(b, pb.flip, p - bstart),
+        ) {
+            if x != y {
+                out.push(HetSite {
+                    region,
+                    region_pos: p,
+                    primary_contig: pa.contig,
+                    alt_contig: pb.contig,
+                    primary: x,
+                    alt: y,
+                    shift,
+                });
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn source_rank(s: PlacementSource) -> u8 {
+    match s {
+        PlacementSource::Dna => 0,
+        PlacementSource::Protein => 1,
+        PlacementSource::Pe => 2,
+        PlacementSource::PeNovel => 3,
+        PlacementSource::Orf => 4,
+    }
+}
+
+fn find(uf: &mut [usize], mut x: usize) -> usize {
+    while uf[x] != x {
+        let p = uf[uf[x]];
+        uf[x] = p;
+        x = p;
+    }
+    x
+}
+
+/// 在每个 region 内识别等位组，移除 alt placements 并返回被清理的等位信息。
+///
+/// `placements` 会被原地过滤：只保留每个 locus 的 primary 及无法判定为等位的
+/// contig。参考坐标与序列本身没有被修改。
+pub fn purge_alleles(
+    contigs: &[Unitig],
+    placements: &mut [Vec<TargetPlacement>],
+    p: &AlleleParams,
+) -> PurgeResult {
+    let mut res = PurgeResult::default();
+    if !p.enabled || p.min_identity <= 0.0 || p.min_overlap <= 0.0 {
+        return res;
+    }
+
+    for ri in 0..placements.len() {
+        let n = placements[ri].len();
+        if n < 2 {
+            continue;
+        }
+
+        // ---- 1. 以"近同区间 + 高一致性"建并查集 ----
+        let mut uf: Vec<usize> = (0..n).collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by_key(|&i| placements[ri][i].start);
+        let mut active: Vec<usize> = Vec::new();
+
+        for &i in &order {
+            let (si, ei) = {
+                let pl = &placements[ri][i];
+                (pl.start, pl.start + pl.len as i64)
+            };
+            active.retain(|&j| {
+                let pj = &placements[ri][j];
+                pj.start + pj.len as i64 > si
+            });
+            for &j in &active {
+                let (sj, ej) = {
+                    let pj = &placements[ri][j];
+                    (pj.start, pj.start + pj.len as i64)
+                };
+                let ov = (ei.min(ej) - si.max(sj)).max(0);
+                let min_len = placements[ri][i].len.min(placements[ri][j].len) as i64;
+                let need =
+                    ((min_len as f64 * p.min_overlap).ceil() as i64).max(p.min_overlap_bp as i64);
+                // shift 最多会改变 2*max_shift 的重叠量，先做廉价拒绝
+                if ov + 2 * p.max_shift < need {
+                    continue;
+                }
+                let (a, pa) = (&contigs[placements[ri][i].contig], &placements[ri][i]);
+                let (b, pb) = (&contigs[placements[ri][j].contig], &placements[ri][j]);
+                if !comparable_pair(contigs, pa, pb, p) {
+                    continue;
+                }
+                let Some((ident, _, _)) = pair_identity(
+                    a,
+                    pa,
+                    b,
+                    pb,
+                    p.min_overlap,
+                    p.min_overlap_bp,
+                    p.min_complexity,
+                    p.max_shift,
+                ) else {
+                    continue;
+                };
+                if ident >= p.min_identity {
+                    let ra = find(&mut uf, i);
+                    let rb = find(&mut uf, j);
+                    if ra != rb {
+                        uf[ra] = rb;
+                    }
+                }
+            }
+            active.push(i);
+        }
+
+        // ---- 2. 连通分量 → 选 primary，逐成员复验后清理 ----
+        let mut comps: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for i in 0..n {
+            let r = find(&mut uf, i);
+            comps.entry(r).or_default().push(i);
+        }
+        let mut roots: Vec<usize> = comps.keys().copied().collect();
+        roots.sort_unstable();
+
+        let mut drop: FxHashSet<usize> = FxHashSet::default();
+
+        for root in roots {
+            let mut members = comps.remove(&root).unwrap_or_default();
+            if members.len() < 2 {
+                continue;
+            }
+            // primary：优先覆盖更长，其次来源可靠、锚点多、覆盖度高。
+            members.sort_by(|&x, &y| {
+                let a = &placements[ri][x];
+                let b = &placements[ri][y];
+                b.len
+                    .cmp(&a.len)
+                    .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
+                    .then_with(|| b.anchors.cmp(&a.anchors))
+                    .then_with(|| {
+                        contigs[b.contig]
+                            .cov_mean
+                            .partial_cmp(&contigs[a.contig].cov_mean)
+                            .unwrap_or(Ordering::Equal)
+                    })
+                    .then_with(|| a.contig.cmp(&b.contig))
+            });
+
+            let pi = members[0];
+            let pp = placements[ri][pi].clone();
+            let (pa_u, pa_pl) = (&contigs[pp.contig], &pp);
+            let mut alt_contigs: Vec<usize> = Vec::new();
+            let mut group_ident = 1.0f64;
+            let mut group_overlap = 0usize;
+            let mut group_het = 0usize;
+            let mut group_class = PurgeClass::Contained;
+
+            for &mi in &members[1..] {
+                let pm = placements[ri][mi].clone();
+                if !comparable_pair(contigs, pa_pl, &pm, p) {
+                    continue;
+                }
+                // 直接对 primary 复验：传递闭包可能把旁系同源/低一致性片段带进来。
+                let Some((ident, valid, shift)) = pair_identity(
+                    pa_u,
+                    pa_pl,
+                    &contigs[pm.contig],
+                    &pm,
+                    p.min_overlap,
+                    p.min_overlap_bp,
+                    p.min_complexity,
+                    p.max_shift,
+                ) else {
+                    continue;
+                };
+                if ident < p.min_identity {
+                    continue;
+                }
+
+                let tol = p.max_shift;
+                let contained = pm.len < pp.len
+                    && pm.start >= pp.start - tol
+                    && pm.start + pm.len as i64 <= pp.start + pp.len as i64 + tol;
+                let class = if contained {
+                    PurgeClass::Contained
+                } else {
+                    PurgeClass::Allelic
+                };
+                if class == PurgeClass::Allelic {
+                    group_class = PurgeClass::Allelic;
+                }
+
+                let mut het_rows = Vec::new();
+                let het = collect_het(
+                    pa_u,
+                    pa_pl,
+                    &contigs[pm.contig],
+                    &pm,
+                    shift,
+                    ri,
+                    &mut het_rows,
+                );
+                res.het.extend(het_rows);
+                group_het += het;
+                group_ident = group_ident.min(ident);
+                group_overlap += valid;
+
+                res.purged.push(PurgedPlacement {
+                    region: ri,
+                    placement: pm.clone(),
+                    primary_contig: pp.contig,
+                    class,
+                    identity: ident,
+                    overlap_bp: valid,
+                    shift,
+                    het_sites: het,
+                });
+                alt_contigs.push(pm.contig);
+                drop.insert(mi);
+            }
+
+            if alt_contigs.is_empty() {
+                continue;
+            }
+            res.groups.push(AlleleGroup {
+                region: ri,
+                primary_contig: pp.contig,
+                alt_contigs,
+                identity: group_ident,
+                overlap_bp: group_overlap,
+                class: group_class,
+                het_sites: group_het,
+            });
+        }
+
+        if !drop.is_empty() {
+            let mut kept = Vec::with_capacity(n.saturating_sub(drop.len()));
+            for (i, pl) in placements[ri].iter().enumerate() {
+                if !drop.contains(&i) {
+                    kept.push(pl.clone());
+                }
+            }
+            placements[ri] = kept;
+        }
+    }
+
+    // ---- 3. 汇总 ----
+    let unique: FxHashSet<usize> = res.purged.iter().map(|x| x.placement.contig).collect();
+    res.stats.groups = res.groups.len();
+    res.stats.purged_placements = res.purged.len();
+    res.stats.purged_contigs = unique.len();
+    res.stats.purged_bp = unique.iter().map(|&c| contigs[c].seq.len() as u64).sum();
+    res.stats.het_sites = res.het.len();
+    res.stats.contained_placements = res
+        .purged
+        .iter()
+        .filter(|x| x.class == PurgeClass::Contained)
+        .count();
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: u64) -> impl FnMut() -> u64 {
+        let mut x = seed;
+        move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            x >> 33
+        }
+    }
+
+    fn rand_seq(n: usize, seed: u64) -> Vec<u8> {
+        let mut rng = lcg(seed);
+        (0..n).map(|_| b"ACGT"[rng() as usize % 4]).collect()
+    }
+
+    fn unitig(seq: Vec<u8>) -> Unitig {
+        Unitig {
+            n_kmers: seq.len().saturating_sub(24),
+            seq,
+            cov_min: 5,
+            cov_mean: 7.5,
+            cov_max: 12,
+            lonely_left: false,
+            lonely_right: false,
+            bucket: 0,
+        }
+    }
+
+    fn dna(contig: usize, start: i64, len: usize) -> TargetPlacement {
+        TargetPlacement {
+            contig,
+            start,
+            len,
+            flip: false,
+            anchors: 100,
+            source: PlacementSource::Dna,
+        }
+    }
+
+    const OTHER: [u8; 4] = [b'C', b'G', b'T', b'A'];
+
+    fn mutate(seq: &mut [u8], pos: usize) {
+        seq[pos] = OTHER[b"ACGT".iter().position(|&b| b == seq[pos]).unwrap()];
+    }
+
+    #[test]
+    fn purges_allelic_pair_and_reports_het() {
+        let a = rand_seq(1500, 7);
+        let mut b = a.clone();
+        mutate(&mut b, 700);
+        mutate(&mut b, 900);
+        let contigs = vec![unitig(a), unitig(b)];
+        let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
+
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        assert_eq!(res.purged.len(), 1, "{:?}", res.stats);
+        assert_eq!(res.groups.len(), 1);
+        assert_eq!(res.het.len(), 2);
+        assert!(res.purged[0].identity > 0.99);
+        assert_eq!(res.purged[0].class, PurgeClass::Allelic);
+        assert_eq!(pls[0].len(), 1, "alt placement must be removed");
+        assert_eq!(pls[0][0].contig, 0, "longer/first contig should be primary");
+    }
+
+    #[test]
+    fn contained_fragment_is_purged_as_redundant() {
+        let a = rand_seq(1500, 11);
+        let b = a[400..1000].to_vec();
+        let contigs = vec![unitig(a), unitig(b)];
+        let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 650, 600)]];
+
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        assert_eq!(res.purged.len(), 1);
+        assert_eq!(res.purged[0].class, PurgeClass::Contained);
+        assert_eq!(res.purged[0].het_sites, 0);
+        assert_eq!(pls[0].len(), 1);
+    }
+
+    #[test]
+    fn divergent_overlap_is_not_purged() {
+        let a = rand_seq(1500, 13);
+        let mut b = a.clone();
+        // 20% divergence，应低于默认 0.90，不形成等位组
+        for i in (0..1500).step_by(5) {
+            mutate(&mut b, i);
+        }
+        let contigs = vec![unitig(a), unitig(b)];
+        let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
+
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        assert!(res.purged.is_empty(), "divergent paralog must be kept");
+        assert_eq!(pls[0].len(), 2);
+    }
+
+    #[test]
+    fn flip_is_handled() {
+        let a = rand_seq(1200, 17);
+        let b: Vec<u8> = a.iter().rev().map(|&x| comp(x)).collect();
+        let contigs = vec![unitig(a), unitig(b)];
+        let mut flipped = dna(1, 300, 1200);
+        flipped.flip = true;
+        let mut pls = vec![vec![dna(0, 300, 1200), flipped]];
+
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        assert_eq!(res.purged.len(), 1);
+        assert!(res.purged[0].identity > 0.999);
+        assert_eq!(res.het.len(), 0);
+    }
+
+    #[test]
+    fn coverage_gate_separates_alleles_from_full_depth_repeats() {
+        let a = rand_seq(1500, 31);
+        let mut b = a.clone();
+        mutate(&mut b, 700);
+
+        // 两个等位都在 λ/2 附近（λ=15）→ 成对
+        let mut ca = unitig(a.clone());
+        ca.cov_mean = 7.0;
+        let mut cb = unitig(b.clone());
+        cb.cov_mean = 8.0;
+        let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
+        let p = AlleleParams {
+            coverage_peak: 15.0,
+            ..AlleleParams::default()
+        };
+        let res = purge_alleles(&[ca, cb], &mut pls, &p);
+        assert_eq!(res.groups.len(), 1, "{:?}", res.stats);
+
+        // 同序列但覆盖度 ≈λ：纯合/重复，不应被当作等位
+        let mut ca = unitig(a);
+        ca.cov_mean = 15.0;
+        let mut cb = unitig(b);
+        cb.cov_mean = 14.0;
+        let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
+        let res = purge_alleles(&[ca, cb], &mut pls, &p);
+        assert!(res.groups.is_empty(), "{:?}", res.stats);
+        assert_eq!(pls[0].len(), 2, "full-depth pair must be kept");
+    }
+
+    #[test]
+    fn disabled_keeps_everything() {
+        let a = rand_seq(800, 19);
+        let b = a.clone();
+        let contigs = vec![unitig(a), unitig(b)];
+        let mut pls = vec![vec![dna(0, 0, 800), dna(1, 0, 800)]];
+        let p = AlleleParams {
+            enabled: false,
+            ..AlleleParams::default()
+        };
+        let res = purge_alleles(&contigs, &mut pls, &p);
+        assert!(res.purged.is_empty());
+        assert_eq!(pls[0].len(), 2);
+    }
+}

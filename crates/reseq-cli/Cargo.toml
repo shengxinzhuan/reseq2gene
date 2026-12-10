@@ -1,0 +1,14 @@
+[package]
+name = "reseq2gene"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "reseq2gene"
+path = "src/main.rs"
+
+[dependencies]
+reseq-common = { path = "../reseq-common" }
+reseq-kmer = { path = "../reseq-kmer" }
+reseq-graph = { path = "../reseq-graph" }
+rayon = { workspace = true }

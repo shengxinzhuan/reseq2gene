@@ -1,0 +1,10 @@
+[package]
+name = "reseq-graph"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+reseq-common = { path = "../reseq-common" }
+reseq-kmer = { path = "../reseq-kmer" }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }

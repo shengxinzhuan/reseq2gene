@@ -1,0 +1,861 @@
+//! reseq2gene 命令行入口：assembly（组装 + 基因区提取）/ predict（Augustus 预测）。
+
+mod args;
+mod predict;
+
+use std::error::Error;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use reseq_common::fasta::FastaReader;
+use reseq_common::io_util::open_maybe_gz;
+use reseq_common::timer::vm_field_kb;
+use reseq_graph::builder::{build_unitigs, SolidView};
+use reseq_graph::cleanup::{cleanup, CleanupParams};
+use reseq_graph::output;
+use reseq_graph::protein;
+use reseq_graph::scaffold::{
+    scaffold_contigs, scaffold_from_pair_chunks, ScaffoldLink, ScaffoldParams, ScaffoldStats,
+};
+use reseq_graph::stats;
+use reseq_graph::target::{self, TargetParams};
+use reseq_graph::types::Unitig;
+use reseq_kmer::counter::{count_inputs, count_pairs_cached, CountConfig, ShardedCounter};
+use reseq_kmer::hist;
+use reseq_kmer::SeqType;
+
+use crate::args::{parse_cli, Cli, Config, CountBackend};
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("reseq2gene: error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn mem_report() -> String {
+    let hwm = vm_field_kb("VmHWM:").map(|kb| kb as f64 / 1024.0 / 1024.0);
+    let rss = vm_field_kb("VmRSS:").map(|kb| kb as f64 / 1024.0 / 1024.0);
+    match (hwm, rss) {
+        (Some(h), Some(r)) => format!("HWM {h:.2} GB, RSS {r:.2} GB"),
+        (Some(h), None) => format!("HWM {h:.2} GB"),
+        _ => "n/a".to_string(),
+    }
+}
+
+fn log_stage(t: &mut Instant, name: &str) {
+    eprintln!(
+        "[reseq2gene] {name}: {:.2}s  ({})",
+        t.elapsed().as_secs_f64(),
+        mem_report()
+    );
+    *t = Instant::now();
+}
+
+/// 载入已有 contigs.fa：记录顺序必须与 target_placements 中的 NODE 序号一致
+/// （即组装时 sort_by_length_desc 后写出的顺序），因此这里不再重新排序。
+fn load_contigs(path: &Path, k: usize) -> Result<Vec<Unitig>, Box<dyn Error>> {
+    let mut r = FastaReader::new(open_maybe_gz(path)?);
+    let mut out = Vec::new();
+    while let Some(rec) = r.next_record()? {
+        let seq = rec.sequence.into_bytes();
+        let n_kmers = if seq.len() >= k { seq.len() - k + 1 } else { 0 };
+        // 保留组装时的覆盖度（等位清理用 cov 区分单倍型/重复）
+        let mut cov_mean = 0.0f64;
+        let mut cov_min = 0u16;
+        for tok in rec.header.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("cov=") {
+                cov_mean = v.parse().unwrap_or(0.0);
+            } else if let Some(v) = tok.strip_prefix("min_cov=") {
+                cov_min = v.parse().unwrap_or(0);
+            }
+        }
+        out.push(Unitig {
+            seq,
+            cov_min,
+            cov_mean,
+            cov_max: 0,
+            n_kmers,
+            lonely_left: false,
+            lonely_right: false,
+            bucket: 0,
+        });
+    }
+    Ok(out)
+}
+
+/// 从 scaffold_placements.tsv 重建相邻片段间的 PE 链接（support 未持久化，填 0）。
+fn read_scaffold_links(path: &Path) -> Result<Vec<ScaffoldLink>, Box<dyn Error>> {
+    let mut r = BufReader::new(File::open(path)?);
+    let mut line = String::new();
+    let mut out = Vec::new();
+    let mut prev: Option<(usize, bool)> = None;
+    let mut cur_scaf: Option<String> = None;
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 {
+            break;
+        }
+        let t = line.trim_end();
+        if t.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = t.split('\t').collect();
+        if f.len() < 7 || f[0] == "scaffold" {
+            continue;
+        }
+        let Some(contig) = f[2]
+            .strip_prefix("NODE_")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let c = contig.saturating_sub(1);
+        let flip = f[5] == "-";
+        let gap = f[6].parse::<i64>().unwrap_or(0);
+        let new_scaf = cur_scaf.as_deref() != Some(f[0]);
+        if new_scaf {
+            prev = Some((c, flip));
+            cur_scaf = Some(f[0].to_string());
+            continue;
+        }
+        if let Some((pc, pf)) = prev.replace((c, flip)) {
+            out.push(ScaffoldLink {
+                c1: pc,
+                flip1: pf,
+                c2: c,
+                flip2: flip,
+                gap,
+                support: 0,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 从 `X.contigs.fa` 同目录的 `X.assembly_stats.json` 读取覆盖峰 λ。
+fn read_coverage_peak(contigs: &Path) -> Option<f64> {
+    let s = contigs.to_string_lossy();
+    let base = s.strip_suffix(".contigs.fa")?;
+    let text = std::fs::read_to_string(format!("{base}.assembly_stats.json")).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("\"coverage_peak\":") {
+            return v.trim().trim_end_matches(',').parse().ok();
+        }
+    }
+    None
+}
+
+/// 计数 → unitig → 清理 → scaffolding 的结果（或 --contigs 直接载入的结果）。
+struct Assembly {
+    unitigs: Vec<Unitig>,
+    hs: Option<hist::HistStats>,
+    min_cov: u16,
+    coverage_peak: f64,
+    scaf_stats: Option<ScaffoldStats>,
+    scaf_lens: Vec<u64>,
+    scaf_links: Vec<ScaffoldLink>,
+    /// PE FASTQ 在计数阶段已解码的 reads；保留给 scaffolding 与 P0/P1 复用。
+    reads: Option<reseq_kmer::counter::CachedReads>,
+}
+
+/// 产物路径：OUT 若为目录（存在为目录或以 '/' 结尾）→ 目录内固定名；否则作为前缀。
+struct Artifacts {
+    fasta: PathBuf,
+    json: PathBuf,
+    gfa: PathBuf,
+    hist: PathBuf,
+    scaffolds: PathBuf,
+    placements: PathBuf,
+    target_regions: PathBuf,
+    target_genes: PathBuf,
+    target_placements: PathBuf,
+    target_summary: PathBuf,
+    target_pseudo: PathBuf,
+    target_pseudo_gff: PathBuf,
+    target_purged: PathBuf,
+    target_alleles: PathBuf,
+    target_het: PathBuf,
+    target_pseudo_alt: PathBuf,
+    target_pseudo_alt_gff: PathBuf,
+    target_novel: PathBuf,
+    target_novel_gff: PathBuf,
+    target_novel_alt: PathBuf,
+    target_novel_alt_gff: PathBuf,
+    target_novel_alleles: PathBuf,
+    target_gene_manifest: PathBuf,
+}
+
+fn artifact_paths(output: &Path) -> std::io::Result<Artifacts> {
+    let is_dir = output.is_dir() || output.to_string_lossy().ends_with('/');
+    if is_dir {
+        std::fs::create_dir_all(output)?;
+        let base = output.join("reseq");
+        Ok(Artifacts {
+            fasta: base.with_extension("contigs.fa"),
+            json: base.with_extension("assembly_stats.json"),
+            gfa: base.with_extension("gfa"),
+            hist: base.with_extension("kmer_hist.tsv"),
+            scaffolds: base.with_extension("scaffolds.fa"),
+            placements: base.with_extension("scaffold_placements.tsv"),
+            target_regions: PathBuf::from(format!("{}.target_regions.fa", base.display())),
+            target_genes: PathBuf::from(format!("{}.target_genes.fa", base.display())),
+            target_placements: PathBuf::from(format!("{}.target_placements.tsv", base.display())),
+            target_summary: PathBuf::from(format!("{}.target_summary.json", base.display())),
+            target_pseudo: PathBuf::from(format!("{}.target_pseudo.fa", base.display())),
+            target_pseudo_gff: PathBuf::from(format!("{}.target_pseudo.gff3", base.display())),
+            target_purged: PathBuf::from(format!("{}.target_purged.fa", base.display())),
+            target_alleles: PathBuf::from(format!("{}.target_alleles.tsv", base.display())),
+            target_het: PathBuf::from(format!("{}.target_het.tsv", base.display())),
+            target_pseudo_alt: PathBuf::from(format!("{}.target_pseudo_alt.fa", base.display())),
+            target_pseudo_alt_gff: PathBuf::from(format!(
+                "{}.target_pseudo_alt.gff3",
+                base.display()
+            )),
+            target_novel: PathBuf::from(format!("{}.target_novel.fa", base.display())),
+            target_novel_gff: PathBuf::from(format!("{}.target_novel.gff3", base.display())),
+            target_novel_alt: PathBuf::from(format!("{}.target_novel_alt.fa", base.display())),
+            target_novel_alt_gff: PathBuf::from(format!(
+                "{}.target_novel_alt.gff3",
+                base.display()
+            )),
+            target_novel_alleles: PathBuf::from(format!(
+                "{}.target_novel_alleles.tsv",
+                base.display()
+            )),
+            target_gene_manifest: PathBuf::from(format!(
+                "{}.target_gene_manifest.tsv",
+                base.display()
+            )),
+        })
+    } else {
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let s = output.to_string_lossy();
+        Ok(Artifacts {
+            fasta: PathBuf::from(format!("{s}.contigs.fa")),
+            json: PathBuf::from(format!("{s}.assembly_stats.json")),
+            gfa: PathBuf::from(format!("{s}.gfa")),
+            hist: PathBuf::from(format!("{s}.kmer_hist.tsv")),
+            scaffolds: PathBuf::from(format!("{s}.scaffolds.fa")),
+            placements: PathBuf::from(format!("{s}.scaffold_placements.tsv")),
+            target_regions: PathBuf::from(format!("{s}.target_regions.fa")),
+            target_genes: PathBuf::from(format!("{s}.target_genes.fa")),
+            target_placements: PathBuf::from(format!("{s}.target_placements.tsv")),
+            target_summary: PathBuf::from(format!("{s}.target_summary.json")),
+            target_pseudo: PathBuf::from(format!("{s}.target_pseudo.fa")),
+            target_pseudo_gff: PathBuf::from(format!("{s}.target_pseudo.gff3")),
+            target_purged: PathBuf::from(format!("{s}.target_purged.fa")),
+            target_alleles: PathBuf::from(format!("{s}.target_alleles.tsv")),
+            target_het: PathBuf::from(format!("{s}.target_het.tsv")),
+            target_pseudo_alt: PathBuf::from(format!("{s}.target_pseudo_alt.fa")),
+            target_pseudo_alt_gff: PathBuf::from(format!("{s}.target_pseudo_alt.gff3")),
+            target_novel: PathBuf::from(format!("{s}.target_novel.fa")),
+            target_novel_gff: PathBuf::from(format!("{s}.target_novel.gff3")),
+            target_novel_alt: PathBuf::from(format!("{s}.target_novel_alt.fa")),
+            target_novel_alt_gff: PathBuf::from(format!("{s}.target_novel_alt.gff3")),
+            target_novel_alleles: PathBuf::from(format!("{s}.target_novel_alleles.tsv")),
+            target_gene_manifest: PathBuf::from(format!("{s}.target_gene_manifest.tsv")),
+        })
+    }
+}
+
+fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, Box<dyn Error>> {
+    // ---- 重分析：直接载入 contigs（跳过计数/组装） ----
+    if let Some(cpath) = &cfg.contigs {
+        if !cpath.exists() {
+            return Err(format!("contigs 文件不存在: {}", cpath.display()).into());
+        }
+        let unitigs = load_contigs(cpath, cfg.k)?;
+        let total: u64 = unitigs.iter().map(|u| u.seq.len() as u64).sum();
+        eprintln!(
+            "[reseq2gene] 重分析模式: 载入 contigs {} 条 / {} bp（跳过计数与组装）",
+            unitigs.len(),
+            total
+        );
+        log_stage(t, "load-contigs");
+        let links = match &cfg.links {
+            Some(p) => {
+                if !p.exists() {
+                    return Err(format!("links 文件不存在: {}", p.display()).into());
+                }
+                let v = read_scaffold_links(p)?;
+                eprintln!("[reseq2gene] 恢复 PE 链接 {} 条 ← {}", v.len(), p.display());
+                v
+            }
+            None => Vec::new(),
+        };
+        let mut scaf_lens: Vec<u64> = unitigs.iter().map(|u| u.seq.len() as u64).collect();
+        scaf_lens.sort_unstable_by(|a, b| b.cmp(a));
+        let coverage_peak = cfg
+            .coverage_peak
+            .or_else(|| read_coverage_peak(cpath))
+            .unwrap_or(0.0);
+        if coverage_peak > 0.0 {
+            eprintln!("[reseq2gene] 覆盖峰 λ={coverage_peak:.1}（等位覆盖度门控）");
+        }
+        return Ok(Assembly {
+            unitigs,
+            hs: None,
+            min_cov: 0,
+            coverage_peak,
+            scaf_stats: None,
+            scaf_lens,
+            scaf_links: links,
+            reads: None,
+        });
+    }
+
+    // ---- 1. 输入 ----
+    let mut paths: Vec<PathBuf> = Vec::new();
+    paths.extend(cfg.left.iter().cloned());
+    paths.extend(cfg.right.iter().cloned());
+    paths.extend(cfg.single.iter().cloned());
+    for p in &paths {
+        if !p.exists() {
+            return Err(format!("输入文件不存在: {}", p.display()).into());
+        }
+    }
+    eprintln!("[reseq2gene] 输入文件 {} 个", paths.len());
+
+    // ---- 2. 计数 ----
+    // PE 输入且左右文件数一致时，成对读入并把解码后的 reads 缓存下来，
+    // scaffolding 直接复用 → 整份 FASTQ 只解压/解析一次。
+    let paired_cache = !cfg.no_read_cache
+        && matches!(cfg.seq_type, SeqType::Fq)
+        && !cfg.right.is_empty()
+        && cfg.right.len() == cfg.left.len();
+    let (counter, mut cached_reads): (ShardedCounter, Option<reseq_kmer::counter::CachedReads>) =
+        if paired_cache {
+            let (c, r) = count_pairs_cached(
+                &CountConfig {
+                    paths: &[],
+                    seq_type: cfg.seq_type,
+                    k: cfg.k,
+                    threads: cfg.cpu,
+                },
+                &cfg.left,
+                &cfg.right,
+            )?;
+            eprintln!("[reseq2gene] reads 缓存 {} 对（供 scaffolding 复用）", r.len());
+            (c, Some(r))
+        } else {
+            let counter: ShardedCounter = count_inputs(&CountConfig {
+                paths: &paths,
+                seq_type: cfg.seq_type,
+                k: cfg.k,
+                threads: cfg.cpu,
+            })?;
+            (counter, None)
+        };
+    log_stage(t, "count");
+    let table_gb = counter.slots() as f64 * 10.0 / 1e9;
+    eprintln!(
+        "[reseq2gene] distinct k-mers={} 计数表≈{:.2} GB ({} 槽)",
+        counter.len(),
+        table_gb,
+        counter.slots()
+    );
+    if let Some(limit) = cfg.max_mem_bytes {
+        if (table_gb * 1e9) as u64 > limit {
+            eprintln!(
+                "[reseq2gene] WARNING: 计数表超过 --max-mem（{:.2} GB > {:.2} GB）；P3 将提供分桶计数后端",
+                table_gb,
+                limit as f64 / 1e9
+            );
+        }
+    }
+
+    // ---- 3. 直方图 / 阈值 ----
+    let hs = hist::analyze(&counter);
+    log_stage(t, "histogram");
+    let min_cov: u16 = cfg
+        .min_cov
+        .unwrap_or(hs.cutoff.min(u16::MAX as u64) as u16)
+        .max(1);
+    eprintln!(
+        "[reseq2gene] lambda={} cutoff(auto)={} 采用 min_cov={} solid={} 基因组粗估={} bp",
+        hs.lambda, hs.cutoff, min_cov, hs.solid_kmers, hs.genome_size
+    );
+
+    if cfg.cov_hist {
+        hist::write_histogram_tsv(&art.hist, &hs.histogram, 4096)?;
+        eprintln!("[reseq2gene] 直方图 → {}", art.hist.display());
+    }
+
+    // ---- 4. unitig（direct 或分桶路径；两者输出严格等价） ----
+    let solid = SolidView {
+        inner: &counter,
+        min_cov,
+    };
+    let mut unitigs = match cfg.count_backend {
+        CountBackend::Memory | CountBackend::Auto => build_unitigs(&solid, cfg.k),
+        CountBackend::Bucket => {
+            let ml = cfg.bucket_bits.min(cfg.k as u32) as usize;
+            eprintln!(
+                "[reseq2gene] 分桶路径: minimizer ℓ={} (逻辑桶≈4^{}={})",
+                ml,
+                ml,
+                4u64.pow(ml as u32)
+            );
+            reseq_graph::bucket::build_unitigs_bucketed(
+                &counter,
+                &reseq_graph::bucket::BucketParams {
+                    k: cfg.k,
+                    minimizer_len: ml,
+                    min_cov,
+                },
+            )
+        }
+    };
+    log_stage(t, "unitig");
+    eprintln!("[reseq2gene] 原始 unitig={}", unitigs.len());
+    // 计数表只服务于 unitig 构建；后面 cleanup/scaffold/target 不再需要，
+    // 这里立即释放（实测数据约 21.5 GB），避免与后续阶段峰值叠加。
+    drop(counter);
+
+    // ---- 5. 清理 ----
+    if !cfg.no_cleanup {
+        let mut p = CleanupParams::defaults(cfg.k);
+        if let Some(v) = cfg.min_tip_len {
+            p.min_tip_len = v;
+        }
+        if let Some(v) = cfg.bubble_len {
+            p.bubble_len = v;
+        }
+        unitigs = cleanup(unitigs, &p);
+        log_stage(t, "cleanup");
+    }
+
+    // ---- 6. PE scaffolding ----
+    output::sort_by_length_desc(&mut unitigs);
+    let mut scaf_stats: Option<ScaffoldStats> = None;
+    let mut scaf_links: Vec<ScaffoldLink> = Vec::new();
+    let mut scaf_lens: Vec<u64> = Vec::new();
+    if !cfg.no_scaffold && !cfg.left.is_empty() {
+        let sp = ScaffoldParams {
+            k: cfg.k,
+            min_support: cfg.scaffold_min_support,
+            max_gap: cfg.scaffold_max_gap,
+            max_overlap: 1000,
+            insert_mean: cfg.insert,
+            insert_sd: cfg.insert_sd,
+            max_mismatch: 4,
+            max_insert: 100_000,
+            batch_size: 4096,
+        };
+        let res = if let Some(reads) = &cached_reads {
+            scaffold_from_pair_chunks(&unitigs, reads.chunks(), &sp)
+        } else {
+            scaffold_contigs(&unitigs, &cfg.left, &cfg.right, &sp)?
+        };
+        log_stage(t, "scaffold");
+        eprintln!(
+            "[reseq2gene] insert≈{:.1}±{:.1} bp (样本={} {})  候选链接={} 采用={} 放置 contig={}/{}",
+            res.stats.insert_mean,
+            res.stats.insert_sd,
+            res.stats.insert_samples,
+            if res.stats.insert_auto {
+                "自动估计"
+            } else {
+                "指定/回退"
+            },
+            res.stats.links_seen,
+            res.stats.links_used,
+            res.stats.placed_contigs,
+            unitigs.len()
+        );
+        output::write_scaffolds(&art.scaffolds, &res.scaffolds)?;
+        output::write_scaffold_placements(&art.placements, &res.scaffolds)?;
+        scaf_lens = res.scaffolds.iter().map(|s| s.seq.len() as u64).collect();
+        scaf_lens.sort_unstable_by(|a, b| b.cmp(a));
+        let (sn50, sl50) = stats::n50_l50(&scaf_lens);
+        eprintln!(
+            "[reseq2gene] scaffolds={} total={} bp N50={} L50={} max={} bp gap_bases={}",
+            res.scaffolds.len(),
+            scaf_lens.iter().sum::<u64>(),
+            sn50,
+            sl50,
+            scaf_lens.first().copied().unwrap_or(0),
+            res.stats.gap_bases
+        );
+        scaf_stats = Some(res.stats);
+        scaf_links = res.links;
+    } else if !cfg.no_scaffold {
+        eprintln!("[reseq2gene] 单端输入：跳过 PE scaffolding");
+    }
+
+    // 缓存只在后续还需要 reads 时保留到 target 阶段；否则立即释放。
+    if !cfg.fill_gaps && !cfg.local_assemble {
+        cached_reads = None;
+    }
+    let coverage_peak = hs.lambda as f64;
+    Ok(Assembly {
+        unitigs,
+        hs: Some(hs),
+        min_cov,
+        coverage_peak,
+        scaf_stats,
+        scaf_lens,
+        scaf_links,
+        reads: cached_reads,
+    })
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    match parse_cli(std::env::args())? {
+        Cli::Assembly(cfg) => run_assembly(*cfg),
+        Cli::Predict(p) => predict::run(*p),
+    }
+}
+
+fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
+    // 让 rayon 驱动的阶段（unitig / scaffold / target）也遵守 --cpu。
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.cpu.max(1))
+        .build_global();
+    let t_all = Instant::now();
+    let mut t = Instant::now();
+
+    eprintln!(
+        "[reseq2gene] v{} k={} cpu={} seq_type={:?} min_cov={:?} cleanup={}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.k,
+        cfg.cpu,
+        cfg.seq_type,
+        cfg.min_cov,
+        !cfg.no_cleanup
+    );
+
+    // ---- 1-6. 计数 → unitig → 清理 → scaffolding（或 --contigs 直接载入） ----
+    let art = artifact_paths(&cfg.output)?;
+    let Assembly {
+        unitigs,
+        hs,
+        min_cov,
+        coverage_peak,
+        scaf_stats,
+        scaf_lens,
+        scaf_links,
+        reads: cached_reads,
+    } = assemble(&cfg, &art, &mut t)?;
+
+    // 先落 contigs：即使后续基因区提取耗时很长或失败，组装结果也不会丢。
+    output::write_fasta(&art.fasta, &unitigs)?;
+
+    // ---- 7. 参考引导的基因区提取 ----
+    if let (Some(ref_path), Some(gff_path)) = (&cfg.reference, &cfg.gff) {
+        let refs = target::read_reference(ref_path)?;
+        let genes = target::parse_gff(gff_path)?;
+        eprintln!(
+            "[reseq2gene] 基因区提取: 参考 {} 条序列, 注释基因 {} 个 (flank ±{} bp)",
+            refs.len(),
+            genes.len(),
+            cfg.flank
+        );
+        let (regions, skipped) = target::build_regions(&genes, &refs, cfg.flank);
+        let cds = protein::parse_cds(gff_path)?;
+        eprintln!("[reseq2gene] CDS 记录 {} 条（蛋白招募）", cds.len());
+        let mut tp = TargetParams::defaults();
+        tp.seed_k = cfg.target_seed_k;
+        tp.flank = cfg.flank;
+        tp.min_anchors = cfg.target_min_anchors;
+        tp.min_majority = if cfg.max_recall && !cfg.min_majority_set {
+            0.34
+        } else {
+            cfg.target_min_majority
+        };
+        tp.protein_k = cfg.protein_k;
+        tp.purge_alleles = !cfg.no_purge_alleles;
+        tp.allele_min_identity = cfg.allele_min_identity;
+        tp.allele_min_overlap = cfg.allele_min_overlap;
+        tp.allele_min_bp = cfg.allele_min_bp;
+        tp.allele_min_complexity = cfg.allele_min_complexity;
+        tp.allele_max_shift = cfg.allele_max_shift;
+        tp.sample_coverage_peak = coverage_peak;
+        tp.allele_max_cov_frac = cfg.allele_max_cov_frac;
+        tp.novel_rescue = !cfg.no_novel;
+        tp.novel_min_len = cfg.novel_min_len;
+        tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
+        let mut res =
+            target::extract_targets_with_links(&unitigs, &refs, regions, &cds, &scaf_links, &tp);
+        res.stats.genes_skipped_unknown_seqid = skipped;
+        log_stage(&mut t, "target");
+        let (read_left, read_right): (&[std::path::PathBuf], &[std::path::PathBuf]) =
+            if !cfg.left.is_empty() {
+                (cfg.left.as_slice(), cfg.right.as_slice())
+            } else {
+                (cfg.single.as_slice(), &[])
+            };
+        if cfg.fill_gaps {
+            if read_left.is_empty() {
+                eprintln!("[reseq2gene] --fill-gaps 需要 reads 输入（--left/--single），已跳过");
+            } else {
+                let gp = reseq_graph::gapfill::GapFillParams {
+                    k: if cfg.fill_k == 0 {
+                        cfg.target_seed_k
+                    } else {
+                        cfg.fill_k
+                    },
+                    min_depth: cfg.fill_min_depth,
+                    min_frac: cfg.fill_min_frac,
+                    ..Default::default()
+                };
+                let gs = if let Some(cache) = &cached_reads {
+                    reseq_graph::gapfill::fill_region_gaps_cached(
+                        &mut res.regions,
+                        &refs,
+                        cache,
+                        &gp,
+                    )?
+                } else {
+                    reseq_graph::gapfill::fill_region_gaps(
+                        &mut res.regions,
+                        &refs,
+                        read_left,
+                        read_right,
+                        cfg.seq_type,
+                        &gp,
+                    )?
+                };
+                res.stats.gap_fill = true;
+                res.stats.gap_fill_reads = gs.reads;
+                res.stats.gap_fill_anchored = gs.anchored_reads;
+                res.stats.gap_fill_positions = gs.filled_positions;
+                res.stats.gap_fill_regions = gs.regions_touched;
+                res.stats.covered_bp = res.regions.iter().map(|r| r.covered).sum();
+                log_stage(&mut t, "gapfill");
+                eprintln!(
+                    "[reseq2gene] reads 补洞: reads={} 锚定={} 填补={} bp regions={}（只填 N，不改已有 contig 碱基）",
+                    gs.reads, gs.anchored_reads, gs.filled_positions, gs.regions_touched
+                );
+            }
+        }
+        if cfg.local_assemble {
+            if read_left.is_empty() {
+                eprintln!("[reseq2gene] --local-assemble 需要 reads 输入（--left/--single），已跳过");
+            } else {
+                let lp = reseq_graph::localasm::LocalAsmParams {
+                    k: cfg.local_k,
+                    min_cov: cfg.local_min_cov,
+                    min_reads: cfg.local_min_reads,
+                    min_contig_bp: cfg.local_min_contig,
+                    max_branch: cfg.local_max_branch,
+                    anchor_k: cfg.target_seed_k,
+                    ..Default::default()
+                };
+                let tmp = std::path::PathBuf::from(format!("{}.local_asm", cfg.output.display()));
+                let ls = if let Some(cache) = &cached_reads {
+                    reseq_graph::localasm::local_assemble_regions_cached(
+                        &mut res.regions,
+                        &refs,
+                        cache,
+                        &tmp,
+                        &lp,
+                    )?
+                } else {
+                    reseq_graph::localasm::local_assemble_regions(
+                        &mut res.regions,
+                        &refs,
+                        read_left,
+                        read_right,
+                        cfg.seq_type,
+                        &tmp,
+                        &lp,
+                    )?
+                };
+                res.stats.local_asm = true;
+                res.stats.local_asm_reads = ls.reads_binned;
+                res.stats.local_asm_contigs = ls.contigs;
+                res.stats.local_asm_contig_bp = ls.contig_bp;
+                res.stats.local_asm_positions = ls.filled_positions;
+                res.stats.local_asm_regions = ls.regions_filled;
+                res.stats.covered_bp = res.regions.iter().map(|r| r.covered).sum();
+                log_stage(&mut t, "local-asm");
+                eprintln!(
+                    "[reseq2gene] 局部组装: reads_seen={} 分箱={} pairs={} 尝试 regions={} 有 contig={} contigs={} bp={} 填补={} bp regions={}",
+                    ls.reads_seen,
+                    ls.reads_binned,
+                    ls.pairs_binned,
+                    ls.regions_attempted,
+                    ls.regions_with_contigs,
+                    ls.contigs,
+                    ls.contig_bp,
+                    ls.filled_positions,
+                    ls.regions_filled
+                );
+            }
+        }
+        let frac = if res.stats.total_region_bp == 0 {
+            0.0
+        } else {
+            res.stats.covered_bp as f64 / res.stats.total_region_bp as f64
+        };
+        eprintln!(
+            "[reseq2gene] 基因区: regions={} 有contig={} 缺失={} 覆盖={:.1}% 放置={} 锚定 contig={} (dna={} protein={} pe={}) 未知 seqid 跳过基因={}",
+            res.stats.num_regions,
+            res.stats.regions_with_contigs,
+            res.stats.missing_regions,
+            frac * 100.0,
+            res.stats.placements,
+            res.stats.contigs_placed,
+            res.stats.dna_placements,
+            res.stats.protein_placements,
+            res.stats.pe_placements,
+            skipped
+        );
+        target::write_region_fasta(&art.target_regions, &res, &refs)?;
+        target::write_gene_fasta(&art.target_genes, &res, &refs)?;
+        target::write_placements(&art.target_placements, &res, &refs)?;
+        target::write_purged_fasta(&art.target_purged, &res, &refs, &unitigs)?;
+        target::write_alleles_tsv(&art.target_alleles, &res, &refs, &unitigs)?;
+        target::write_het_tsv(&art.target_het, &res, &refs)?;
+        target::write_novel_fasta(&art.target_novel, &res, &refs, &unitigs, cfg.pseudo_pad)?;
+        target::write_novel_gff3(&art.target_novel_gff, &res, &refs, &unitigs, cfg.pseudo_pad)?;
+        target::write_novel_alt_fasta(
+            &art.target_novel_alt,
+            &res,
+            &refs,
+            &unitigs,
+            cfg.pseudo_pad,
+        )?;
+        target::write_novel_alt_gff3(
+            &art.target_novel_alt_gff,
+            &res,
+            &refs,
+            &unitigs,
+            cfg.pseudo_pad,
+        )?;
+        target::write_novel_alleles_tsv(&art.target_novel_alleles, &res, &unitigs)?;
+        target::write_gene_manifest(&art.target_gene_manifest, &res, &refs)?;
+        std::fs::write(&art.target_summary, target::summary_json(&res, &tp))?;
+        eprintln!(
+            "[reseq2gene] 等位清理: groups={} purged={} contig(s)={} bp={} 候选杂合位点={}",
+            res.stats.allele_groups,
+            res.stats.purged_placements,
+            res.stats.purged_contigs,
+            res.stats.purged_bp,
+            res.stats.het_sites
+        );
+        if cfg.verbose {
+            eprintln!(
+                "[reseq2gene] 候选补充(内部): pe_link={} orf={} bp={} groups={} alt={} alt_bp={}",
+                res.stats.novel_pe,
+                res.stats.novel_orf,
+                res.stats.novel_bp,
+                res.stats.novel_groups,
+                res.stats.novel_alt_contigs,
+                res.stats.novel_alt_bp
+            );
+        }
+        let ps = target::write_pseudo(
+            &art.target_pseudo,
+            &art.target_pseudo_gff,
+            &res,
+            &refs,
+            &unitigs,
+            cfg.pseudo_mode,
+            cfg.pseudo_pad,
+        )?;
+        eprintln!(
+            "[reseq2gene] 伪染色体: records={} total={} bp contig特征={} 基因={} (full={} partial={} missing={})",
+            ps.records,
+            ps.total_bp,
+            ps.contig_features,
+            ps.genes,
+            ps.genes_full,
+            ps.genes_partial,
+            ps.genes_missing
+        );
+        eprintln!("[reseq2gene] → {}", art.target_regions.display());
+        eprintln!("[reseq2gene] → {}", art.target_genes.display());
+        eprintln!("[reseq2gene] → {}", art.target_placements.display());
+        eprintln!("[reseq2gene] → {}", art.target_purged.display());
+        eprintln!("[reseq2gene] → {}", art.target_alleles.display());
+        eprintln!("[reseq2gene] → {}", art.target_het.display());
+        eprintln!("[reseq2gene] → {}", art.target_novel.display());
+        eprintln!("[reseq2gene] → {}", art.target_novel_gff.display());
+        eprintln!("[reseq2gene] → {}", art.target_novel_alt.display());
+        eprintln!("[reseq2gene] → {}", art.target_novel_alt_gff.display());
+        eprintln!("[reseq2gene] → {}", art.target_novel_alleles.display());
+        eprintln!("[reseq2gene] → {}", art.target_gene_manifest.display());
+        eprintln!("[reseq2gene] → {}", art.target_summary.display());
+        eprintln!("[reseq2gene] → {}", art.target_pseudo.display());
+        eprintln!("[reseq2gene] → {}", art.target_pseudo_gff.display());
+        if cfg.alt_pseudo {
+            let ps = target::write_pseudo_alt(
+                &art.target_pseudo_alt,
+                &art.target_pseudo_alt_gff,
+                &res,
+                &refs,
+                &unitigs,
+                cfg.pseudo_mode,
+                cfg.pseudo_pad,
+            )?;
+            eprintln!(
+                "[reseq2gene] 第二套等位伪染色体: records={} total={} bp contig特征={}",
+                ps.records, ps.total_bp, ps.contig_features
+            );
+            eprintln!("[reseq2gene] → {}", art.target_pseudo_alt.display());
+            eprintln!("[reseq2gene] → {}", art.target_pseudo_alt_gff.display());
+        }
+    }
+
+    // ---- 8. 输出 ----
+    if cfg.gfa {
+        output::write_gfa(&art.gfa, &unitigs, cfg.k)?;
+    }
+    let mut st = stats::compute(&unitigs, cfg.k);
+    if let Some(hs) = &hs {
+        st.solid_kmers = hs.solid_kmers;
+        st.genome_size_est = hs.genome_size;
+        st.coverage_peak = hs.lambda;
+        st.min_cov_used = min_cov as u64;
+    }
+    if let Some(s) = scaf_stats {
+        st.scaffolding = true;
+        st.num_scaffolds = scaf_lens.len();
+        st.scaffold_total_len = scaf_lens.iter().sum();
+        st.scaffold_max_len = scaf_lens.first().copied().unwrap_or(0);
+        let (n50, l50) = stats::n50_l50(&scaf_lens);
+        st.scaffold_n50 = n50;
+        st.scaffold_l50 = l50;
+        st.scaffold_gap_bases = s.gap_bases;
+        st.placed_contigs = s.placed_contigs;
+        st.links_used = s.links_used;
+        st.insert_mean = s.insert_mean;
+        st.insert_sd = s.insert_sd;
+        st.insert_samples = s.insert_samples;
+    }
+    std::fs::write(&art.json, stats::to_json(&st))?;
+
+    eprintln!(
+        "[reseq2gene] 完成: contigs={} total={} bp N50={} L50={} max={} bp GC={:.2}%",
+        st.num_contigs,
+        st.total_len,
+        st.n50,
+        st.l50,
+        st.max_len,
+        st.gc * 100.0
+    );
+    eprintln!("[reseq2gene] → {}", art.fasta.display());
+    eprintln!("[reseq2gene] → {}", art.json.display());
+    if st.scaffolding {
+        eprintln!("[reseq2gene] → {}", art.scaffolds.display());
+        eprintln!("[reseq2gene] → {}", art.placements.display());
+    }
+    if cfg.gfa {
+        eprintln!("[reseq2gene] → {}", art.gfa.display());
+    }
+    eprintln!(
+        "[reseq2gene] 总耗时 {:.2}s ({})",
+        t_all.elapsed().as_secs_f64(),
+        mem_report()
+    );
+    Ok(())
+}

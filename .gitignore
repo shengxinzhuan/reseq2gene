@@ -1,0 +1,8 @@
+/target
+/work
+**/*.rs.bk
+/busco_downloads
+__pycache__/
+*.pyc
+*.log
+nohup.out

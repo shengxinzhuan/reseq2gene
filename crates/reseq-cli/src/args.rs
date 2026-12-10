@@ -1,0 +1,1221 @@
+//! 命令行解析（零依赖手写）。
+
+use std::path::PathBuf;
+
+use reseq_graph::target::PseudoMode;
+use reseq_kmer::SeqType;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountBackend {
+    Auto,
+    Memory,
+    Bucket,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub left: Vec<PathBuf>,
+    pub right: Vec<PathBuf>,
+    pub single: Vec<PathBuf>,
+    pub seq_type: SeqType,
+    pub k: usize,
+    /// None = auto（直方图谷底）。
+    pub min_cov: Option<u16>,
+    pub cpu: usize,
+    pub max_mem_bytes: Option<u64>,
+    pub output: PathBuf,
+    pub gfa: bool,
+    pub cov_hist: bool,
+    pub no_cleanup: bool,
+    pub min_tip_len: Option<usize>,
+    pub bubble_len: Option<usize>,
+    pub bucket_bits: u32,
+    pub count_backend: CountBackend,
+    pub no_scaffold: bool,
+    /// 不缓存解码后的 PE reads：count/scaffold/补洞/局部组装各自流式重读，
+    /// 峰值内存少 ~11 GB（实测数据），代价是多次解压。
+    pub no_read_cache: bool,
+    pub insert: Option<f64>,
+    pub insert_sd: Option<f64>,
+    pub scaffold_min_support: u32,
+    pub scaffold_max_gap: Option<i64>,
+    /// 跳过组装，直接从已有 contigs.fa 重跑下游（目标提取/伪染色体）。
+    pub contigs: Option<PathBuf>,
+    /// 重分析模式下可选：读取已有 scaffold_placements.tsv 恢复 PE 链接。
+    pub links: Option<PathBuf>,
+    // ---- 参考引导的基因区提取 ----
+    pub reference: Option<PathBuf>,
+    pub gff: Option<PathBuf>,
+    pub flank: i64,
+    pub target_seed_k: usize,
+    pub target_min_anchors: usize,
+    pub target_min_majority: f64,
+    /// 用户是否显式指定过 --target-min-majority（--max-recall 不覆盖它）。
+    pub min_majority_set: bool,
+    /// recall-first：多数阈值降到 0.34，有覆盖就尽量输出碱基。
+    pub max_recall: bool,
+    /// 关闭候选补充通道（内部参数，不在公开帮助中展示）。
+    pub no_novel: bool,
+    pub novel_min_len: usize,
+    pub novel_min_orf_aa: usize,
+    /// 用 reads 共识填补 region 内的 N 缺口（需要 --left 输入）。
+    pub fill_gaps: bool,
+    /// 补洞锚定 k-mer；0 = 使用 target_seed_k。
+    pub fill_k: usize,
+    /// 补洞最低深度与主碱基占比。
+    pub fill_min_depth: u32,
+    pub fill_min_frac: f64,
+    /// 区域局部组装（用招募 reads 建小图，填长缺口）。
+    pub local_assemble: bool,
+    pub local_k: usize,
+    pub local_min_cov: u16,
+    pub local_min_reads: usize,
+    pub local_min_contig: usize,
+    pub local_max_branch: usize,
+    pub protein_k: usize,
+    pub pseudo_mode: PseudoMode,
+    pub pseudo_pad: usize,
+    /// 关闭等位识别/purge（默认开启）。
+    pub no_purge_alleles: bool,
+    pub allele_min_identity: f64,
+    pub allele_min_overlap: f64,
+    pub allele_min_bp: usize,
+    pub allele_min_complexity: f64,
+    pub allele_max_shift: i64,
+    /// 样本 k-mer 覆盖峰 λ；None 时从 assembly_stats.json 自动读取。
+    pub coverage_peak: Option<f64>,
+    pub allele_max_cov_frac: f64,
+    /// 额外输出第二套等位伪染色体。
+    pub alt_pseudo: bool,
+    pub verbose: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            left: Vec::new(),
+            right: Vec::new(),
+            single: Vec::new(),
+            seq_type: SeqType::Fq,
+            k: 25,
+            min_cov: None,
+            cpu: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            max_mem_bytes: None,
+            output: PathBuf::from("reseq_out"),
+            gfa: false,
+            cov_hist: false,
+            no_cleanup: false,
+            min_tip_len: None,
+            bubble_len: None,
+            bucket_bits: 8,
+            count_backend: CountBackend::Auto,
+            no_scaffold: false,
+            no_read_cache: false,
+            insert: None,
+            insert_sd: None,
+            scaffold_min_support: 3,
+            scaffold_max_gap: None,
+            contigs: None,
+            links: None,
+            reference: None,
+            gff: None,
+            flank: 5000,
+            target_seed_k: 21,
+            target_min_anchors: 2,
+            target_min_majority: 0.6,
+            min_majority_set: false,
+            max_recall: false,
+            no_novel: false,
+            novel_min_len: 200,
+            novel_min_orf_aa: 90,
+            fill_gaps: false,
+            fill_k: 0,
+            fill_min_depth: 3,
+            fill_min_frac: 0.5,
+            local_assemble: false,
+            local_k: 31,
+            local_min_cov: 2,
+            local_min_reads: 20,
+            local_min_contig: 100,
+            local_max_branch: 2,
+            protein_k: 5,
+            pseudo_mode: PseudoMode::Chrom,
+            pseudo_pad: 1000,
+            no_purge_alleles: false,
+            allele_min_identity: 0.90,
+            allele_min_overlap: 0.80,
+            allele_min_bp: 60,
+            allele_min_complexity: 0.50,
+            allele_max_shift: 10,
+            coverage_peak: None,
+            allele_max_cov_frac: 0.70,
+            alt_pseudo: false,
+            verbose: false,
+        }
+    }
+}
+
+/// 第二步 `predict` 的参数。真正的工作由内置的 `scripts/predict_genes.py` 完成，
+/// 这里只做参数整理与输入路径解析。
+#[derive(Debug, Clone)]
+pub struct PredictConfig {
+    /// assembly 步骤的 `-o` 前缀或输出目录。
+    pub assembly: Option<PathBuf>,
+    /// 显式覆盖伪基因组 / manifest。
+    pub pseudo: Option<PathBuf>,
+    pub manifest: Option<PathBuf>,
+    pub ref_gff: Option<PathBuf>,
+    pub outdir: Option<PathBuf>,
+    pub species: String,
+    pub threads: usize,
+    pub max_genes: usize,
+    pub min_covered: f64,
+    pub min_identity: f64,
+    pub min_gene_len: usize,
+    pub min_placements: usize,
+    pub allow_pe_only: bool,
+    pub pad: usize,
+    pub min_protein_aa: usize,
+    pub no_orf_filter: bool,
+    pub force: bool,
+    pub skip_train: bool,
+    pub skip_predict: bool,
+    pub python: Option<PathBuf>,
+}
+
+impl Default for PredictConfig {
+    fn default() -> Self {
+        Self {
+            assembly: None,
+            pseudo: None,
+            manifest: None,
+            ref_gff: None,
+            outdir: None,
+            species: "reseq_predict".to_string(),
+            threads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            max_genes: 2000,
+            min_covered: 0.95,
+            min_identity: 0.97,
+            min_gene_len: 300,
+            min_placements: 2,
+            allow_pe_only: false,
+            pad: 1000,
+            min_protein_aa: 50,
+            no_orf_filter: false,
+            force: false,
+            skip_train: false,
+            skip_predict: false,
+            python: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Cli {
+    Assembly(Box<Config>),
+    Predict(Box<PredictConfig>),
+}
+pub const TOP_HELP: &str = "\
+reseq2gene — 近缘种引导的编码区招募 + 基因预测
+
+用法:
+  reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] --ref REF.fa --gff REF.gff3 [选项] -o OUT
+  reseq2gene predict  <assembly_out> --ref-gff REF.gff3 [选项]
+
+步骤:
+  assembly   用 reads 构建 contig，并通过近缘种参考的唯一 k-mer / 蛋白锚点
+             定位到参考基因区，输出样本编码区序列与伪染色体（target_pseudo.fa）
+  predict    用保守参考基因训练样本特异 Augustus 模型，再预测整条伪染色体，
+             输出基因结构的 GFF3/GTF（可选；无 GPU 时的默认 CPU 流程）
+
+输入约定:
+  assembly 需要同时提供近缘种基因组（--ref）与注释（--gff）；
+  位置参数为样本 reads：1 个 = 单端，2 个 = 双端 R1/R2。
+  也兼容 --left/--right/--single 显式写法。
+
+运行 `reseq2gene assembly --help` 或 `reseq2gene predict --help` 查看详细选项。
+";
+
+pub const ASSEMBLY_HELP: &str = "\
+reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪基因组
+
+用法:
+  reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] \
+      --ref REF.fa --gff REF.gff3 [选项] -o OUT
+  reseq2gene assembly --left R1.fq.gz[,R1b.fq.gz...] [--right R2.fq.gz...] \
+      --ref REF.fa --gff REF.gff3 -o OUT
+  reseq2gene assembly --single R.fq.gz --ref REF.fa --gff REF.gff3 -o OUT
+
+输入:
+  <reads>          1 个位置参数 = 单端；2 个 = 双端 R1 R2
+  --ref FASTA      近缘种参考基因组（必需）
+  --gff FILE       近缘种 GFF3/GTF 注释（必需）
+  --left  LIST     PE 左端读段（逗号分隔多文件；.gz 自动解压）
+  --right LIST     PE 右端读段
+  --single LIST    单端读段
+  --seq-type fq|fa 输入格式（默认 fq；fa 为 FASTA）
+  --k INT          contig 构建 k-mer（1..=31，默认 25）
+
+阈值/资源:
+  --min-cov auto|INT solid k-mer 最低计数（默认 auto=直方图谷底）
+  --cpu INT          线程数（默认全部可用核）
+  --max-mem SIZE     内存护栏，如 24G / 8000M（默认不限制）
+  --no-read-cache    不缓存解码 reads（省 ~11 GB 峰值；scaffold/补洞/局部组装
+                     各自重读 FASTQ，速度变慢）
+  --bucket-bits INT  minimizer 长度 ℓ（默认 8；桶数 ~4^ℓ）
+  --count-backend auto|memory|bucket
+                     auto: 内存表；bucket: 分桶路径（大规模数据）
+
+清理/输出:
+  --min-tip-len INT  tip 长度阈值（默认 max(2k+1,51)）
+  --bubble-len INT   bubble 分支长度差阈值（默认 max(3k,100)）
+  --no-cleanup       跳过 tip/bubble 清理
+  --no-scaffold      跳过 PE scaffolding（默认有 PE 输入时启用）
+  --insert FLOAT     指定 insert 均值（默认从同 contig pair 自动估计）
+  --insert-sd FLOAT  指定 insert 标准差（默认自动）
+  --scaffold-min-support INT  链接最少支持 pair 数（默认 3）
+  --scaffold-max-gap INT      允许的最大正间隙（默认由 insert 分布推导）
+  --gfa              额外输出 GFA1 图
+  --cov-hist         输出 k-mer 计数直方图 TSV
+  --contigs FASTA    跳过计数/组装，直接载入已有 contigs.fa 重跑下游
+                     （用于快速调 --flank/--protein-k 或补出伪染色体；
+                     配合 --fill-gaps/--local-assemble 时允许同时提供 reads）
+  --links TSV        --contigs 模式下读取 scaffold_placements.tsv 恢复 PE 链接
+  -o, --output PATH  输出前缀（默认 reseq_out）；产物 OUT.contigs.fa 等
+
+编码区招募与投影:
+  --ref FASTA        近缘种参考基因组（必需，与 --gff 同时提供）
+  --gff FILE         GFF3/GTF 注释（必需；优先 gene，回退 mRNA/transcript/CDS）
+  --flank INT        基因体两侧保留长度（默认 5000）
+  --target-seed-k INT  锚定 k-mer（默认 21；近缘种分歧高可下调）
+  --target-min-anchors INT  接受一个 contig 所需最少唯一锚点（默认 2）
+  --target-min-majority F  投票多数阈值，低于该值填 N（默认 0.6）
+  --max-recall       recall-first：多数阈值降到 0.34（未显式指定 majority 时），
+                     有覆盖就尽量输出碱基
+  --protein-k INT    蛋白招募的氨基酸 k-mer（默认 5；0 关闭蛋白锚定）
+  --fill-gaps       用 reads 共识填补 region 内的 N 缺口（需 reads 输入；
+                     只填 N、不覆盖已有 contig 碱基，默认关闭）
+  --fill-k INT      补洞锚定 k-mer（默认 0 = 使用 --target-seed-k）
+  --fill-min-depth INT  补洞最低深度（默认 3）
+  --fill-min-frac F     补洞主碱基最低占比（默认 0.5；平票优先参考碱基）
+  --local-assemble  区域局部组装：把招募到每个 region 的 reads 做成小图，
+                     unitig 链化后投影回 region，填补 P0 剩余长缺口（默认关闭；
+                     建议与 --fill-gaps 一起用）
+  --local-k INT     局部组装 k（默认 31）
+  --local-min-cov INT  建图最低 k-mer 覆盖（默认 2）
+  --local-min-reads INT  一个 region 至少多少 reads 才组装（默认 20）
+  --local-min-contig INT  输出 contig 最短长度（默认 100）
+  --local-max-branch INT  链化最多允许分支数，超过即停止（默认 2）
+  --pseudo-mode chrom|region  伪染色体组织方式（默认 chrom：每条参考序列一条，
+                     坐标=参考坐标+pad；region：每个基因区一条）
+  --pseudo-pad INT   伪染色体首尾 N 长度（默认 1000）
+  --no-purge-alleles 关闭等位识别/清理（默认开启：每个 locus 保留一条 primary，
+                     其余写入 target_purged.fa）
+  --allele-min-identity F  判定等位的最低序列一致性（默认 0.90）
+  --allele-min-overlap F   重叠至少占较短 contig 的比例（默认 0.80）
+  --allele-min-bp INT      重叠绝对长度下限，默认 60
+  --allele-min-complexity F  重叠区 8-mer 多样性下限，默认 0.50（过滤卫星重复）
+  --allele-max-shift INT   一致性比较允许的坐标微调 bp（默认 10）
+  --coverage-peak FLOAT    样本 k-mer 覆盖峰 λ；默认自动读取 assembly_stats.json
+  --allele-max-cov-frac F  等位 contig 覆盖度上限占 λ 的比例（默认 0.70）
+  --alt-pseudo       额外输出第二套等位伪染色体（target_pseudo_alt.*）
+  产物: OUT.target_regions.fa / OUT.target_genes.fa /
+        OUT.target_placements.tsv / OUT.target_summary.json /
+        OUT.target_gene_manifest.tsv（每基因状态/覆盖/一致性）
+        OUT.target_purged.fa / OUT.target_alleles.tsv / OUT.target_het.tsv
+        OUT.target_pseudo.fa / OUT.target_pseudo.gff3
+
+其它:
+  -h, --help         显示帮助
+  --version          显示版本
+  -v, --verbose      详细日志
+";
+
+pub const PREDICT_HELP: &str = "\
+reseq2gene predict — 训练样本特异 Augustus 模型并预测伪基因组（可选，CPU 流程）
+
+用法:
+  reseq2gene predict <assembly_out> --ref-gff FILE [选项]
+
+  第二步不是必须的：target_pseudo.fa 可直接交给 ANNEVO / Tiberius / Helixer /
+  miniprot。本流程面向无 GPU、需要较高基因结构准确度的场景。
+
+  <assembly_out> 为 assembly 步骤的 -o 前缀或输出目录（含 reseq.* 文件）。
+  需要先在含 augustus、gffread 的 conda 环境里运行：
+    conda activate reseq2gene
+
+输入/输出:
+  <assembly_out>            读取 <prefix>.target_pseudo.fa 与
+                            <prefix>.target_gene_manifest.tsv
+  --pseudo FILE             显式指定伪基因组 FASTA（覆盖 <assembly_out>）
+  --manifest FILE           显式指定 target_gene_manifest.tsv
+  --ref-gff FILE            近缘种参考 GFF3/GTF（必填）
+  --outdir DIR              预测工作目录（默认 <prefix>_predict）
+  --species NAME            Augustus species 名（默认 reseq_predict）
+
+训练集:
+  --max-genes INT           最多使用的保守训练基因数（默认 2000；0=全部）
+  --min-covered F           基因区最低覆盖比例（默认 0.95）
+  --min-identity F          与参考的最高一致性下限（默认 0.97）
+  --min-gene-len INT        训练基因最短长度（默认 300）
+  --min-placements INT      最少独立放置数（默认 2）
+  --allow-pe-only           允许仅 PE 招募的基因进入训练集
+  --min-protein-aa INT      训练蛋白最短长度（默认 50）
+  --no-orf-filter           关闭训练 CDS 的蛋白完整性过滤
+  --pad INT                 伪基因组 pad（header 缺失时，默认 1000）
+
+运行:
+  --threads INT             并行 augustus 进程数（默认可用核数）
+  --skip-train              复用已有 species 模型，只预测
+  --skip-predict            只准备训练集并训练，不预测
+  --force                   覆盖已有模型与工作目录
+  --python PATH             指定 Python 解释器（默认 $RESEQ2GENE_PYTHON 或 python3）
+
+产物（--outdir 下）:
+  training.gff / training_genes.tsv / training_proteins.fa
+  augustus_config/species/<species>/
+  predictions.gff3 / predictions.gtf / predict_summary.json
+  parts/（按 pseudo record 切分）与 predictions_parts/（单条预测）
+";
+
+#[derive(Debug)]
+pub struct ParseError(pub String);
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+fn split_list(s: &str) -> Vec<PathBuf> {
+    s.split(',')
+        .map(|x| x.trim())
+        .filter(|x| !x.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// 解析大小：123 / 123M / 2G（十进制，G=1e9）。
+pub fn parse_size(s: &str) -> Result<u64, ParseError> {
+    let t = s.trim();
+    let (num, mult) = if let Some(x) = t.strip_suffix(['G', 'g']) {
+        (x, 1_000_000_000u64)
+    } else if let Some(x) = t.strip_suffix(['M', 'm']) {
+        (x, 1_000_000u64)
+    } else {
+        (t, 1u64)
+    };
+    let n: u64 = num
+        .parse()
+        .map_err(|_| ParseError(format!("无法解析大小: {s}")))?;
+    Ok(n * mult)
+}
+
+pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, ParseError> {
+    let mut cfg = Config::default();
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut it = args.into_iter().peekable();
+
+    // 跳过 argv[0]
+    let _ = it.next();
+
+    while let Some(arg) = it.next() {
+        let (key, inline_val) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let mut next_val = |what: &str| -> Result<String, ParseError> {
+            if let Some(v) = inline_val.clone() {
+                return Ok(v);
+            }
+            it.next()
+                .ok_or_else(|| ParseError(format!("{what} 缺少取值")))
+        };
+        match key.as_str() {
+            "-h" | "--help" => {
+                print!("{ASSEMBLY_HELP}");
+                std::process::exit(0);
+            }
+            "--version" => {
+                println!("reseq2gene {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-v" | "--verbose" => cfg.verbose = true,
+            "--left" => cfg.left.extend(split_list(&next_val("--left")?)),
+            "--right" => cfg.right.extend(split_list(&next_val("--right")?)),
+            "--single" => cfg.single.extend(split_list(&next_val("--single")?)),
+            "--seq-type" | "--seqType" => {
+                let v = next_val("--seq-type")?;
+                cfg.seq_type = match v.as_str() {
+                    "fq" | "fastq" => SeqType::Fq,
+                    "fa" | "fasta" => SeqType::Fa,
+                    _ => return Err(ParseError(format!("未知 --seq-type: {v}"))),
+                };
+            }
+            "--k" | "-k" => {
+                let v = next_val("--k")?;
+                cfg.k = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--k 需要整数: {v}")))?;
+            }
+            "--min-cov" | "--min-kmer-cov" => {
+                let v = next_val("--min-cov")?;
+                cfg.min_cov = if v == "auto" {
+                    None
+                } else {
+                    Some(
+                        v.parse()
+                            .map_err(|_| ParseError(format!("--min-cov 需要 auto 或整数: {v}")))?,
+                    )
+                };
+            }
+            "--cpu" => {
+                let v = next_val("--cpu")?;
+                cfg.cpu = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--cpu 需要整数: {v}")))?;
+            }
+            "--max-mem" => {
+                cfg.max_mem_bytes = Some(parse_size(&next_val("--max-mem")?)?);
+            }
+            "-o" | "--output" => cfg.output = PathBuf::from(next_val("--output")?),
+            "--gfa" => cfg.gfa = true,
+            "--cov-hist" => cfg.cov_hist = true,
+            "--no-cleanup" => cfg.no_cleanup = true,
+            "--min-tip-len" => {
+                let v = next_val("--min-tip-len")?;
+                cfg.min_tip_len = Some(
+                    v.parse()
+                        .map_err(|_| ParseError(format!("--min-tip-len 需要整数: {v}")))?,
+                );
+            }
+            "--bubble-len" => {
+                let v = next_val("--bubble-len")?;
+                cfg.bubble_len = Some(
+                    v.parse()
+                        .map_err(|_| ParseError(format!("--bubble-len 需要整数: {v}")))?,
+                );
+            }
+            "--bucket-bits" => {
+                let v = next_val("--bucket-bits")?;
+                cfg.bucket_bits = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--bucket-bits 需要整数: {v}")))?;
+            }
+            "--no-scaffold" => cfg.no_scaffold = true,
+            "--no-read-cache" => cfg.no_read_cache = true,
+            "--contigs" => cfg.contigs = Some(PathBuf::from(next_val("--contigs")?)),
+            "--links" => cfg.links = Some(PathBuf::from(next_val("--links")?)),
+            "--insert" => {
+                let v = next_val("--insert")?;
+                cfg.insert = Some(
+                    v.parse()
+                        .map_err(|_| ParseError(format!("--insert 需要数值: {v}")))?,
+                );
+            }
+            "--insert-sd" => {
+                let v = next_val("--insert-sd")?;
+                cfg.insert_sd = Some(
+                    v.parse()
+                        .map_err(|_| ParseError(format!("--insert-sd 需要数值: {v}")))?,
+                );
+            }
+            "--scaffold-min-support" => {
+                let v = next_val("--scaffold-min-support")?;
+                cfg.scaffold_min_support = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--scaffold-min-support 需要整数: {v}")))?;
+            }
+            "--scaffold-max-gap" => {
+                let v = next_val("--scaffold-max-gap")?;
+                cfg.scaffold_max_gap = Some(
+                    v.parse()
+                        .map_err(|_| ParseError(format!("--scaffold-max-gap 需要整数: {v}")))?,
+                );
+            }
+            "--ref" => cfg.reference = Some(PathBuf::from(next_val("--ref")?)),
+            "--gff" => cfg.gff = Some(PathBuf::from(next_val("--gff")?)),
+            "--flank" => {
+                let v = next_val("--flank")?;
+                cfg.flank = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--flank 需要整数: {v}")))?;
+            }
+            "--target-seed-k" => {
+                let v = next_val("--target-seed-k")?;
+                cfg.target_seed_k = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--target-seed-k 需要整数: {v}")))?;
+            }
+            "--target-min-anchors" => {
+                let v = next_val("--target-min-anchors")?;
+                cfg.target_min_anchors = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--target-min-anchors 需要整数: {v}")))?;
+            }
+            "--target-min-majority" => {
+                let v = next_val("--target-min-majority")?;
+                cfg.target_min_majority = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--target-min-majority 需要数值: {v}")))?;
+                cfg.min_majority_set = true;
+            }
+            "--max-recall" => cfg.max_recall = true,
+            "--no-novel" => cfg.no_novel = true,
+            "--novel-min-len" => {
+                let v = next_val("--novel-min-len")?;
+                cfg.novel_min_len = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--novel-min-len 需要整数: {v}")))?;
+            }
+            "--novel-min-orf" => {
+                let v = next_val("--novel-min-orf")?;
+                cfg.novel_min_orf_aa = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--novel-min-orf 需要整数: {v}")))?;
+            }
+            "--fill-gaps" => cfg.fill_gaps = true,
+            "--fill-k" => {
+                let v = next_val("--fill-k")?;
+                cfg.fill_k = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--fill-k 需要整数: {v}")))?;
+            }
+            "--fill-min-depth" => {
+                let v = next_val("--fill-min-depth")?;
+                cfg.fill_min_depth = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--fill-min-depth 需要整数: {v}")))?;
+            }
+            "--fill-min-frac" => {
+                let v = next_val("--fill-min-frac")?;
+                cfg.fill_min_frac = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--fill-min-frac 需要数值: {v}")))?;
+            }
+            "--local-assemble" => cfg.local_assemble = true,
+            "--local-k" => {
+                let v = next_val("--local-k")?;
+                cfg.local_k = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--local-k 需要整数: {v}")))?;
+            }
+            "--local-min-cov" => {
+                let v = next_val("--local-min-cov")?;
+                cfg.local_min_cov = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--local-min-cov 需要整数: {v}")))?;
+            }
+            "--local-min-reads" => {
+                let v = next_val("--local-min-reads")?;
+                cfg.local_min_reads = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--local-min-reads 需要整数: {v}")))?;
+            }
+            "--local-min-contig" => {
+                let v = next_val("--local-min-contig")?;
+                cfg.local_min_contig = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--local-min-contig 需要整数: {v}")))?;
+            }
+            "--local-max-branch" => {
+                let v = next_val("--local-max-branch")?;
+                cfg.local_max_branch = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--local-max-branch 需要整数: {v}")))?;
+            }
+            "--protein-k" => {
+                let v = next_val("--protein-k")?;
+                cfg.protein_k = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--protein-k 需要整数: {v}")))?;
+            }
+            "--pseudo-mode" => {
+                let v = next_val("--pseudo-mode")?;
+                cfg.pseudo_mode = match v.as_str() {
+                    "chrom" => PseudoMode::Chrom,
+                    "region" => PseudoMode::Region,
+                    _ => return Err(ParseError(format!("未知 --pseudo-mode: {v}"))),
+                };
+            }
+            "--pseudo-pad" => {
+                let v = next_val("--pseudo-pad")?;
+                cfg.pseudo_pad = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--pseudo-pad 需要整数: {v}")))?;
+            }
+            "--no-purge-alleles" => cfg.no_purge_alleles = true,
+            "--allele-min-identity" => {
+                let v = next_val("--allele-min-identity")?;
+                cfg.allele_min_identity = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--allele-min-identity 需要数值: {v}")))?;
+            }
+            "--allele-min-overlap" => {
+                let v = next_val("--allele-min-overlap")?;
+                cfg.allele_min_overlap = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--allele-min-overlap 需要数值: {v}")))?;
+            }
+            "--allele-min-bp" => {
+                let v = next_val("--allele-min-bp")?;
+                cfg.allele_min_bp = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--allele-min-bp 需要整数: {v}")))?;
+            }
+            "--allele-min-complexity" => {
+                let v = next_val("--allele-min-complexity")?;
+                cfg.allele_min_complexity = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--allele-min-complexity 需要数值: {v}")))?;
+            }
+            "--allele-max-shift" => {
+                let v = next_val("--allele-max-shift")?;
+                cfg.allele_max_shift = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--allele-max-shift 需要整数: {v}")))?;
+            }
+            "--coverage-peak" => {
+                let v = next_val("--coverage-peak")?;
+                cfg.coverage_peak = Some(
+                    v.parse()
+                        .map_err(|_| ParseError(format!("--coverage-peak 需要数值: {v}")))?,
+                );
+            }
+            "--allele-max-cov-frac" => {
+                let v = next_val("--allele-max-cov-frac")?;
+                cfg.allele_max_cov_frac = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--allele-max-cov-frac 需要数值: {v}")))?;
+            }
+            "--alt-pseudo" => cfg.alt_pseudo = true,
+            "--count-backend" => {
+                let v = next_val("--count-backend")?;
+                cfg.count_backend = match v.as_str() {
+                    "auto" => CountBackend::Auto,
+                    "memory" => CountBackend::Memory,
+                    "bucket" => CountBackend::Bucket,
+                    _ => return Err(ParseError(format!("未知 --count-backend: {v}"))),
+                };
+            }
+            other if other.starts_with('-') && other != "-" => {
+                return Err(ParseError(format!("未知参数: {other}（--help 查看用法）")));
+            }
+            pos => positional.push(PathBuf::from(pos)),
+        }
+    }
+
+    // 位置参数：1 个 = 单端；2 个 = 双端 R1 R2。显式 --left/--right/--single
+    // 或 --contigs 时不再接受位置参数，避免两种写法混用。
+    if !positional.is_empty() {
+        if !cfg.left.is_empty()
+            || !cfg.right.is_empty()
+            || !cfg.single.is_empty()
+            || cfg.contigs.is_some()
+        {
+            return Err(ParseError(
+                "位置参数输入不能与 --left/--right/--single/--contigs 同时使用".into(),
+            ));
+        }
+        match positional.len() {
+            1 => cfg.single.push(positional.remove(0)),
+            2 => {
+                let right = positional.pop().unwrap();
+                let left = positional.pop().unwrap();
+                cfg.left.push(left);
+                cfg.right.push(right);
+            }
+            n => {
+                return Err(ParseError(format!(
+                    "assembly 最多接受 2 个输入文件（R1 R2），收到 {n} 个"
+                )))
+            }
+        }
+    }
+
+    validate(&cfg)?;
+
+    let _ = &mut it;
+    Ok(cfg)
+}
+
+/// 解析 `reseq2gene <assembly|predict> ...`。
+///
+/// 为兼容旧版单命令用法，若第一个 token 是选项（以 `-` 开头），按 `assembly`
+/// 处理。
+pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseError> {
+    let mut it = args.into_iter();
+    let _ = it.next(); // argv[0]
+
+    let Some(first) = it.next() else {
+        print!("{TOP_HELP}");
+        std::process::exit(0);
+    };
+
+    match first.as_str() {
+        "-h" | "--help" => {
+            print!("{TOP_HELP}");
+            std::process::exit(0);
+        }
+        "--version" => {
+            println!("reseq2gene {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        "assembly" => {
+            let rest: Vec<String> = it.collect();
+            let cfg = parse_args(
+                std::iter::once("reseq2gene".to_string()).chain(rest),
+            )?;
+            if cfg.reference.is_none() || cfg.gff.is_none() {
+                return Err(ParseError(
+                    "assembly 需要同时提供近缘种参考基因组 --ref 与注释 --gff".into(),
+                ));
+            }
+            Ok(Cli::Assembly(Box::new(cfg)))
+        }
+        "predict" => Ok(Cli::Predict(Box::new(parse_predict_args(it)?))),
+        other if other.starts_with('-') => {
+            // 旧用法：reseq2gene --left ... / reseq2gene --single ...
+            let rest: Vec<String> = std::iter::once(other.to_string()).chain(it).collect();
+            let cfg = parse_args(
+                std::iter::once("reseq2gene".to_string()).chain(rest),
+            )?;
+            Ok(Cli::Assembly(Box::new(cfg)))
+        }
+        other => Err(ParseError(format!(
+            "未知子命令: {other}（可用: assembly, predict；--help 查看用法）"
+        ))),
+    }
+}
+
+fn parse_predict_args<I: IntoIterator<Item = String>>(args: I) -> Result<PredictConfig, ParseError> {
+    let mut cfg = PredictConfig::default();
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut it = args.into_iter().peekable();
+
+    while let Some(arg) = it.next() {
+        let (key, inline_val) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let mut next_val = |what: &str| -> Result<String, ParseError> {
+            if let Some(v) = inline_val.clone() {
+                return Ok(v);
+            }
+            it.next()
+                .ok_or_else(|| ParseError(format!("{what} 缺少取值")))
+        };
+        match key.as_str() {
+            "-h" | "--help" => {
+                print!("{PREDICT_HELP}");
+                std::process::exit(0);
+            }
+            "--version" => {
+                println!("reseq2gene {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--pseudo" => cfg.pseudo = Some(PathBuf::from(next_val("--pseudo")?)),
+            "--manifest" => cfg.manifest = Some(PathBuf::from(next_val("--manifest")?)),
+            "--ref-gff" | "--gff" => {
+                cfg.ref_gff = Some(PathBuf::from(next_val("--ref-gff")?))
+            }
+            "--outdir" | "-o" => cfg.outdir = Some(PathBuf::from(next_val("--outdir")?)),
+            "--species" => cfg.species = next_val("--species")?,
+            "--threads" | "--cpu" => {
+                let v = next_val("--threads")?;
+                cfg.threads = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--threads 需要整数: {v}")))?;
+            }
+            "--max-genes" => {
+                let v = next_val("--max-genes")?;
+                cfg.max_genes = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--max-genes 需要整数: {v}")))?;
+            }
+            "--min-covered" => {
+                let v = next_val("--min-covered")?;
+                cfg.min_covered = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--min-covered 需要数值: {v}")))?;
+            }
+            "--min-identity" => {
+                let v = next_val("--min-identity")?;
+                cfg.min_identity = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--min-identity 需要数值: {v}")))?;
+            }
+            "--min-gene-len" => {
+                let v = next_val("--min-gene-len")?;
+                cfg.min_gene_len = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--min-gene-len 需要整数: {v}")))?;
+            }
+            "--min-placements" => {
+                let v = next_val("--min-placements")?;
+                cfg.min_placements = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--min-placements 需要整数: {v}")))?;
+            }
+            "--allow-pe-only" => cfg.allow_pe_only = true,
+            "--pad" => {
+                let v = next_val("--pad")?;
+                cfg.pad = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--pad 需要整数: {v}")))?;
+            }
+            "--min-protein-aa" => {
+                let v = next_val("--min-protein-aa")?;
+                cfg.min_protein_aa = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--min-protein-aa 需要整数: {v}")))?;
+            }
+            "--no-orf-filter" => cfg.no_orf_filter = true,
+            "--force" => cfg.force = true,
+            "--skip-train" => cfg.skip_train = true,
+            "--skip-predict" => cfg.skip_predict = true,
+            "--python" => cfg.python = Some(PathBuf::from(next_val("--python")?)),
+            other if other.starts_with('-') && other != "-" => {
+                return Err(ParseError(format!(
+                    "predict 未知参数: {other}（--help 查看用法）"
+                )));
+            }
+            pos => positional.push(PathBuf::from(pos)),
+        }
+    }
+
+    if positional.len() > 1 {
+        return Err(ParseError(format!(
+            "predict 只接受 1 个位置参数（assembly 输出），收到 {} 个",
+            positional.len()
+        )));
+    }
+    cfg.assembly = positional.into_iter().next();
+
+    if cfg.ref_gff.is_none() {
+        return Err(ParseError("predict 需要 --ref-gff（参考 GFF3/GTF）".into()));
+    }
+    if cfg.assembly.is_none() && cfg.pseudo.is_none() {
+        return Err(ParseError(
+            "predict 需要 assembly 输出路径，或用 --pseudo/--manifest 显式指定输入".into(),
+        ));
+    }
+    if cfg.assembly.is_none() && cfg.pseudo.is_some() && cfg.manifest.is_none() {
+        return Err(ParseError(
+            "只用 --pseudo 时需要同时提供 --manifest".into(),
+        ));
+    }
+    if cfg.threads == 0 {
+        return Err(ParseError("--threads 必须 ≥1".into()));
+    }
+    if cfg.max_genes > 100_000 {
+        return Err(ParseError("--max-genes 过大（上限 100000）".into()));
+    }
+    if !(cfg.min_covered >= 0.0 && cfg.min_covered <= 1.0) {
+        return Err(ParseError("--min-covered 必须在 [0,1]".into()));
+    }
+    if !(cfg.min_identity >= 0.0 && cfg.min_identity <= 1.0) {
+        return Err(ParseError("--min-identity 必须在 [0,1]".into()));
+    }
+    if cfg.pad > 1_000_000 {
+        return Err(ParseError("--pad 不能超过 1,000,000".into()));
+    }
+    if cfg.force && cfg.skip_train {
+        return Err(ParseError(
+            "--force 与 --skip-train 不能同时使用（--force 会重建模型）".into(),
+        ));
+    }
+    Ok(cfg)
+}
+
+fn validate(cfg: &Config) -> Result<(), ParseError> {
+    if cfg.k < 1 || cfg.k > 31 {
+        return Err(ParseError(format!("k 必须在 [1,31]: {}", cfg.k)));
+    }
+    if cfg.bucket_bits < 2 || cfg.bucket_bits > 12 {
+        return Err(ParseError(format!(
+            "--bucket-bits 必须在 [2,12]: {}",
+            cfg.bucket_bits
+        )));
+    }
+    if cfg.cpu == 0 {
+        return Err(ParseError("--cpu 必须 ≥1".into()));
+    }
+    if let Some(m) = cfg.insert {
+        if !m.is_finite() || m <= 0.0 {
+            return Err(ParseError("--insert 必须 > 0".into()));
+        }
+    }
+    if let Some(sd) = cfg.insert_sd {
+        if !sd.is_finite() || sd < 0.0 {
+            return Err(ParseError("--insert-sd 必须 ≥0".into()));
+        }
+    }
+    if cfg.scaffold_min_support == 0 {
+        return Err(ParseError("--scaffold-min-support 必须 ≥1".into()));
+    }
+    if let Some(g) = cfg.scaffold_max_gap {
+        if g < 0 {
+            return Err(ParseError("--scaffold-max-gap 必须 ≥0".into()));
+        }
+    }
+    if cfg.reference.is_some() != cfg.gff.is_some() {
+        return Err(ParseError("基因区提取需要同时提供 --ref 与 --gff".into()));
+    }
+    if cfg.flank < 0 {
+        return Err(ParseError("--flank 必须 ≥0".into()));
+    }
+    if cfg.target_seed_k < 1 || cfg.target_seed_k > 31 {
+        return Err(ParseError("--target-seed-k 必须在 [1,31]".into()));
+    }
+    if cfg.target_min_anchors == 0 {
+        return Err(ParseError("--target-min-anchors 必须 ≥1".into()));
+    }
+    if !(cfg.target_min_majority > 0.0 && cfg.target_min_majority <= 1.0) {
+        return Err(ParseError("--target-min-majority 必须在 (0,1]".into()));
+    }
+    if cfg.protein_k != 0 && !(2..=12).contains(&cfg.protein_k) {
+        return Err(ParseError("--protein-k 必须为 0（关闭）或 [2,12]".into()));
+    }
+    if cfg.fill_k != 0 && !(1..=31).contains(&cfg.fill_k) {
+        return Err(ParseError(
+            "--fill-k 必须为 0（跟随 target-seed-k）或 [1,31]".into(),
+        ));
+    }
+    if cfg.fill_min_depth == 0 {
+        return Err(ParseError("--fill-min-depth 必须 ≥1".into()));
+    }
+    if !(cfg.fill_min_frac > 0.0 && cfg.fill_min_frac <= 1.0) {
+        return Err(ParseError("--fill-min-frac 必须在 (0,1]".into()));
+    }
+    if cfg.local_k < 1 || cfg.local_k > 31 {
+        return Err(ParseError("--local-k 必须在 [1,31]".into()));
+    }
+    if cfg.local_min_cov == 0 {
+        return Err(ParseError("--local-min-cov 必须 ≥1".into()));
+    }
+    if cfg.local_min_reads == 0 {
+        return Err(ParseError("--local-min-reads 必须 ≥1".into()));
+    }
+    if cfg.local_min_contig < 1 {
+        return Err(ParseError("--local-min-contig 必须 ≥1".into()));
+    }
+    if cfg.local_max_branch == 0 {
+        return Err(ParseError("--local-max-branch 必须 ≥1".into()));
+    }
+    if cfg.pseudo_pad > 1_000_000 {
+        return Err(ParseError("--pseudo-pad 不能超过 1,000,000".into()));
+    }
+    if !(cfg.allele_min_identity > 0.0 && cfg.allele_min_identity <= 1.0) {
+        return Err(ParseError("--allele-min-identity 必须在 (0,1]".into()));
+    }
+    if !(cfg.allele_min_overlap > 0.0 && cfg.allele_min_overlap <= 1.0) {
+        return Err(ParseError("--allele-min-overlap 必须在 (0,1]".into()));
+    }
+    if cfg.allele_min_bp == 0 {
+        return Err(ParseError("--allele-min-bp 必须 ≥1".into()));
+    }
+    if !(cfg.allele_min_complexity >= 0.0 && cfg.allele_min_complexity <= 1.0) {
+        return Err(ParseError("--allele-min-complexity 必须在 [0,1]".into()));
+    }
+    if cfg.allele_max_shift < 0 || cfg.allele_max_shift > 10_000 {
+        return Err(ParseError("--allele-max-shift 必须在 [0,10000]".into()));
+    }
+    if let Some(p) = cfg.coverage_peak {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(ParseError("--coverage-peak 必须 > 0".into()));
+        }
+    }
+    if !(cfg.allele_max_cov_frac > 0.0 && cfg.allele_max_cov_frac <= 1.0) {
+        return Err(ParseError("--allele-max-cov-frac 必须在 (0,1]".into()));
+    }
+    if cfg.left.is_empty() && cfg.single.is_empty() && cfg.contigs.is_none() {
+        return Err(ParseError(
+            "至少需要 --left、--single 或 --contigs 输入".into(),
+        ));
+    }
+    if cfg.contigs.is_some()
+        && !(cfg.left.is_empty() && cfg.right.is_empty() && cfg.single.is_empty())
+        && !(cfg.fill_gaps || cfg.local_assemble)
+    {
+        return Err(ParseError(
+            "--contigs 不能与 --left/--right/--single 同时使用（--fill-gaps/--local-assemble 补洞除外）"
+                .into(),
+        ));
+    }
+    if cfg.links.is_some() && cfg.contigs.is_none() {
+        return Err(ParseError("--links 仅在 --contigs 模式下使用".into()));
+    }
+    if cfg.contigs.is_none() && cfg.left.is_empty() && !cfg.right.is_empty() {
+        return Err(ParseError("--right 必须与 --left 配对使用".into()));
+    }
+    if cfg.contigs.is_none() && !cfg.left.is_empty() && cfg.right.is_empty() {
+        return Err(ParseError(
+            "PE 输入缺少 --right（如确为单端请用 --single）".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(v: &[&str]) -> Result<Config, ParseError> {
+        parse_args(std::iter::once("reseq".to_string()).chain(v.iter().map(|s| s.to_string())))
+    }
+
+    #[test]
+    fn basic_pe() {
+        let c = parse(&[
+            "--left",
+            "a.fq.gz,b.fq.gz",
+            "--right",
+            "c.fq.gz,d.fq.gz",
+            "-o",
+            "out",
+        ])
+        .unwrap();
+        assert_eq!(c.left.len(), 2);
+        assert_eq!(c.right.len(), 2);
+        assert_eq!(c.output, PathBuf::from("out"));
+        assert_eq!(c.k, 25);
+    }
+
+    #[test]
+    fn rejects_unpaired_pe() {
+        assert!(parse(&["--left", "a.fq"]).is_err());
+        assert!(parse(&["--right", "b.fq"]).is_err());
+        assert!(parse(&["--left", "a.fq", "--right", "b.fq"]).is_ok());
+    }
+
+    #[test]
+    fn parses_min_cov_and_size() {
+        let c = parse(&["--single", "x.fq", "--min-cov", "5"]).unwrap();
+        assert_eq!(c.min_cov, Some(5));
+        let c = parse(&["--single", "x.fq", "--min-cov", "auto"]).unwrap();
+        assert_eq!(c.min_cov, None);
+        assert_eq!(parse_size("24G").unwrap(), 24_000_000_000);
+        assert_eq!(parse_size("800M").unwrap(), 800_000_000);
+    }
+
+    #[test]
+    fn k_bounds() {
+        assert!(parse(&["--single", "x.fq", "--k", "31"]).is_ok());
+        assert!(parse(&["--single", "x.fq", "--k", "32"]).is_err());
+        assert!(parse(&["--single", "x.fq", "--k", "0"]).is_err());
+    }
+
+    #[test]
+    fn inline_values() {
+        let c = parse(&["--single=x.fq", "--k=21"]).unwrap();
+        assert_eq!(c.single[0], PathBuf::from("x.fq"));
+        assert_eq!(c.k, 21);
+    }
+
+    #[test]
+    fn contigs_mode_excludes_reads() {
+        let c = parse(&["--contigs", "old.contigs.fa", "--links", "p.tsv"]).unwrap();
+        assert_eq!(
+            c.contigs.as_deref(),
+            Some(std::path::Path::new("old.contigs.fa"))
+        );
+        assert_eq!(c.links.as_deref(), Some(std::path::Path::new("p.tsv")));
+        assert!(parse(&["--contigs", "x.fa", "--left", "a.fq"]).is_err());
+        assert!(parse(&["--links", "p.tsv"]).is_err());
+    }
+
+    fn cli(v: &[&str]) -> Result<Cli, ParseError> {
+        parse_cli(
+            std::iter::once("reseq2gene".to_string()).chain(v.iter().map(|s| s.to_string())),
+        )
+    }
+
+    #[test]
+    fn assembly_positional_inputs() {
+        let Cli::Assembly(c) = cli(&[
+            "assembly",
+            "r.fq.gz",
+            "-o",
+            "out",
+            "--ref",
+            "r.fa",
+            "--gff",
+            "r.gff3",
+        ])
+        .unwrap() else {
+            panic!("expected assembly");
+        };
+        assert_eq!(c.single, vec![PathBuf::from("r.fq.gz")]);
+
+        let Cli::Assembly(c) = cli(&[
+            "assembly",
+            "r1.fq.gz",
+            "r2.fq.gz",
+            "--ref",
+            "r.fa",
+            "--gff",
+            "r.gff3",
+        ])
+        .unwrap() else {
+            panic!("expected assembly");
+        };
+        assert_eq!(c.left, vec![PathBuf::from("r1.fq.gz")]);
+        assert_eq!(c.right, vec![PathBuf::from("r2.fq.gz")]);
+
+        assert!(cli(&["assembly", "a", "b", "c"]).is_err());
+        assert!(cli(&["assembly", "a", "--left", "b", "--right", "c"]).is_err());
+        // 对外子命令要求参考 + 注释
+        assert!(cli(&["assembly", "r.fq.gz"]).is_err());
+    }
+
+    #[test]
+    fn legacy_assembly_without_subcommand() {
+        let Cli::Assembly(c) = cli(&["--single", "x.fq", "--k", "21"]).unwrap() else {
+            panic!("expected assembly");
+        };
+        assert_eq!(c.k, 21);
+    }
+
+    #[test]
+    fn predict_args() {
+        let Cli::Predict(p) = cli(&[
+            "predict",
+            "run/out",
+            "--ref-gff",
+            "ref.gff3",
+            "--threads",
+            "16",
+            "--skip-train",
+        ])
+        .unwrap() else {
+            panic!("expected predict");
+        };
+        assert_eq!(p.assembly, Some(PathBuf::from("run/out")));
+        assert_eq!(p.ref_gff, Some(PathBuf::from("ref.gff3")));
+        assert_eq!(p.threads, 16);
+        assert!(p.skip_train);
+        assert_eq!(p.species, "reseq_predict");
+    }
+
+    #[test]
+    fn predict_requires_ref_gff_and_input() {
+        assert!(cli(&["predict", "out"]).is_err());
+        assert!(cli(&["predict", "--ref-gff", "ref.gff3"]).is_err());
+        assert!(cli(&["predict", "out", "--ref-gff", "ref.gff3"]).is_ok());
+        assert!(cli(&[
+            "predict",
+            "--pseudo",
+            "p.fa",
+            "--ref-gff",
+            "ref.gff3"
+        ])
+        .is_err());
+    }
+}

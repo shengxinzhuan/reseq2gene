@@ -1,0 +1,337 @@
+# reseq2gene — 近缘种引导的编码区招募与基因预测
+
+> 🌐 **本文件为优先版本（中文）** · English translation: [README.en.md](README.en.md)
+
+`reseq2gene` 面向重测序 DNA 数据。给定**近缘种基因组 FASTA + GFF/GTF 注释**，
+它先用样本 Illumina reads **全局 de novo 组装**出 contig（组装阶段参考完全
+不参与），再按参考坐标把序列定位、放置回注释的基因窗口，构建样本伪基因组
+（`target_pseudo.fa`）；基因结构预测则独立解耦（可选）。
+
+它不是全基因组 de novo 组装工具：参考基因组和注释是必需输入，输出坐标与参考
+基因组一致，只覆盖参考能够引导到的编码区。
+
+![reseq2gene 原理图](docs/architecture.svg)
+
+## 优势，以及与 Easy353 的差异
+
+常拿来对照的是 **Easy353**（Zhang et al., *Mol Biol Evol* 2022,
+doi:[10.1093/molbev/msac261](https://doi.org/10.1093/molbev/msac261),
+[github.com/plant720/Easy353](https://github.com/plant720/Easy353)）：它也用
+近缘种参考从重测序 reads 里招募序列，但定位不同轨——它只回收 Angiosperms353
+的 353 个低拷贝核标记用于系统发育，我们做全注释的编码区、坐标对齐参考、并可
+进一步给出样本特异的基因结构。核心优势：
+
+- **全局 de novo 在前，参考只"定位"不"塑形"**：contig 只由 reads 证据连出，
+  参考不参与组装、也无法把不该连的连上；`target_placements.tsv` /
+  `target_alleles.tsv` 逐条记录每个 contig 的锚点、朝向与投票数——哪些是图
+  上真实跑通的路径、哪些只是被参考引导拼出来的，一目了然，不用替组装"圆谎"；
+- **全注释范围**：按用户 GFF/GTF 逐基因招募（实测 27,381 个基因、482 条伪染
+  色体记录 / 356 MB），不受固定标记集限制；
+- **蛋白锚点 ≈ 结构域识别，压低亲缘偏差**：第二通道用参考 CDS 翻译产物建
+  aa k-mer 索引（默认 5 aa，单条 contig 至少 2 个锚点才接受）。同义替换不改
+  变肽段，DNA 层面已经"全沉默"的位点仍能在肽段层挂住，效果类似只认保守结构
+  域而不比对整条序列——招募成功率对"样本与参考的亲缘距离"远不如 DNA k-mer
+  敏感，把"近缘全收、远缘全漏"的系统性偏差压到尽可能小；
+- **坐标系 = 参考坐标**：伪基因组继承参考染色体框架，预测结果可直接与参考注
+  释比较、回溯、合并；
+- **预测解耦**：同一份 `target_pseudo.fa` 交给内置 CPU Augustus 自训练，或
+  ANNEVO / Helixer / Tiberius（GPU）、miniprot / exonerate（投影）均可；
+- **二倍体感知**：等位分组与冗余清理，`--alt-pseudo` 输出第二套等位伪染色体；
+- **工程化**：Rust 单二进制、全核并行，conda 固定全部依赖版本。
+
+共享步骤（近缘种引导 → 招募 reads → 目标序列）上的差异一览：
+
+| 维度 | Easy353 | reseq2gene |
+|---|---|---|
+| 目标 | 353 个核标记（系统发育） | 全注释编码区 + 可选基因结构 |
+| 参考形式 | 基因级正形 CDS（Kew ToL 抓取或自备），无基因组/注释 | 参考基因组 FASTA + GFF/GTF（必需） |
+| 招募机制 | exact 31-mer 哈希过滤 reads → 位点级贪心组装（41-mer，按参考位置加权，非标准加权 dBG） | 全局 cDBG 组装 → DNA 唯一 k-mer + 蛋白锚点双通道定位投影 |
+| 分歧容忍 | 依赖 k-mer 完全匹配，分歧增大时灵敏度先掉 | 肽段层"结构域式"识别，DNA 分歧大仍可落位 |
+| 输出 | 每基因序列 | 参考坐标伪基因组 + manifest（+ 可选 GFF3/GTF） |
+| 二倍体/等位 | 无（单一共识） | 等位分组 / 清理 / 第二套等位伪染色体 |
+| 实现与性能 | Python 多线程（作者报告每物种 <30 min、<10 GB） | Rust 单二进制，计数/分桶/组装/放置全并行 |
+
+只要"353 个标记做系统发育"，Easy353 更轻更专；要"参考坐标下的样本特异基因
+结构"，是本工具解决的问题。
+
+软件分两步，其中第二步是**可选**的：
+
+1. **assembly** — 用 reads 构建 contig，并通过参考唯一 k-mer / 蛋白锚点把
+   contig 定位到参考基因区，输出基因区序列与伪染色体；
+2. **predict（可选，不默认推荐）** — 用参考中保守且在样本中完整的基因座训练
+   样本特异 Augustus 模型，再预测整条伪基因组，得到 `predictions.gff3` /
+   `.gtf`。这是**无 GPU、又需要较准基因结构**时的取道；有 GPU 请直接把
+   `target_pseudo.fa` 交给 ANNEVO / Helixer / Tiberius 等深度学习方法，只求
+   快、不要求精确结构则用 miniprot / exonerate 把参考蛋白投影过来即可。
+
+```bash
+reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] \
+    --ref near_species.fa --gff near_species.gff3 -o out
+reseq2gene predict out --ref-gff near_species.gff3   # 可选
+```
+
+## 安装
+
+推荐全部依赖（包括 Rust 工具链）都由 conda 环境提供，版本由
+`environment.yml` 固定：
+
+```bash
+./scripts/install.sh
+# 等价于：
+#   conda env create -f environment.yml
+#   conda activate reseq2gene
+#   cargo build --release --locked
+#   install -m 0755 target/release/reseq2gene "$CONDA_PREFIX/bin/"
+```
+
+下文命令默认使用环境里的 `reseq2gene`；如果只是本地构建、没有安装，把
+`reseq2gene` 换成 `./target/release/reseq2gene` 即可。
+
+`environment.yml` 固定 `rust=1.96.0`、`python=3.11`、`augustus=3.5.0`、
+`gffread=0.12.9`、`gffcompare=0.12.10`；`Cargo.lock` 固定 crate 版本。构建完成后
+`reseq2gene` 就在该环境的 `bin/` 下：
+
+```bash
+conda activate reseq2gene
+reseq2gene --help
+```
+
+如果已经有可用的 Rust 工具链，也可以不用 conda 构建：
+
+```bash
+cargo build --release --locked
+# 可执行文件：target/release/reseq2gene
+```
+
+## 第一步：assembly
+
+```bash
+# 双端重测序 reads（.gz 自动解压）
+reseq2gene assembly \
+    reads_R1.fq.gz reads_R2.fq.gz \
+    --ref near_species.fa --gff near_species.gff3 \
+    --flank 5000 --k 25 --cpu 32 \
+    -o out
+
+# 单端 reads
+reseq2gene assembly \
+    reads.fq.gz \
+    --ref near_species.fa --gff near_species.gff3 \
+    -o out
+```
+
+输入约定：
+
+- 1 个位置参数 = 单端 reads；2 个 = 双端 R1/R2；
+- `--ref` 与 `--gff` 必须同时提供；
+- `-o` 是输出前缀时产物为 `out.*`；是目录（或以 `/` 结尾）时写入该目录，
+  固定名 `reseq.*`。
+
+主要产物：
+
+```text
+out.target_regions.fa           每个基因区（基因体 ±flank）的样本序列
+out.target_genes.fa             每个基因体的样本序列（按参考基因名）
+out.target_placements.tsv       contig → region 的放置/朝向/锚点数/来源
+out.target_summary.json         区域数、覆盖、dna/protein 来源统计
+out.target_pseudo.fa            伪染色体：按参考坐标填入样本序列，其余 N，前后各 1000 N
+out.target_pseudo.gff3          参考基因在伪染色体上的坐标与状态
+out.target_gene_manifest.tsv    每基因一行：status/covered/identity/来源
+out.target_purged.fa            被清理的等位/冗余 contig（每个 locus 的 alt）
+out.target_alleles.tsv          等位组明细（primary/alt、一致性、重叠）
+out.target_het.tsv              primary vs alt 的位点差异
+out.target_pseudo_alt.*         可选（--alt-pseudo）：按 alt 等位构建的第二套伪染色体
+out.contigs.fa                  招募所用的 contig
+out.scaffolds.fa                scaffold（有 PE 输入时）
+out.assembly_stats.json         contig/scaffold 统计
+```
+
+常用参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--ref FASTA`, `--gff FILE` | 近缘种参考基因组与注释（必需） |
+| `--flank INT` | 基因体两侧保留长度，默认 5000 |
+| `--k INT` | contig 构建 k-mer，默认 25 |
+| `--cpu INT` | 线程数，默认全部可用核 |
+| `--target-seed-k INT` | 参考锚定 k-mer，默认 21 |
+| `--target-min-anchors INT` | 接受一个 contig 所需最少唯一锚点，默认 2 |
+| `--target-min-majority F` | 投影多数阈值，低于该值填 N，默认 0.6 |
+| `--max-recall` | recall-first：多数阈值降到 0.34，有覆盖就输出碱基 |
+| `--protein-k INT` | 蛋白招募的氨基酸 k-mer，默认 5；0 关闭 |
+| `--fill-gaps` | 用 reads 共识填补 region 内仍为 N 的位置（默认关闭） |
+| `--local-assemble` | 区域局部组装，填补剩余长缺口（默认关闭） |
+| `--pseudo-mode chrom\|region` | 伪染色体组织方式（默认 chrom，坐标=参考坐标+pad） |
+| `--pseudo-pad INT` | 伪染色体首尾 N 长度，默认 1000 |
+| `--alt-pseudo` | 额外输出第二套等位伪染色体 |
+
+`--contigs FASTA` 可跳过重新构建 contig，直接载入已有 `out.contigs.fa` 重跑
+基因区提取；`--links TSV` 用于恢复 PE 连接。
+
+## 第二步：predict（可选）
+
+第二步不是必须做的。`assembly` 产出的 `target_pseudo.fa` 是标准 FASTA，可以
+直接交给其他基因预测工具；`reseq2gene predict` 只是给没有 GPU 的用户提供的
+一条本地取道。
+
+选择建议（按推荐顺序）：
+
+| 条件 | 建议 |
+|---|---|
+| 有 GPU | 首选 **ANNEVO / Helixer / Tiberius** 直接预测 `target_pseudo.fa`，又快又准 |
+| 不要求精确基因结构，只求快 | 用 **miniprot / exonerate** 把参考蛋白比对投影到伪基因组 |
+| 没有 GPU，但对基因结构精度要求高 | 用本节的 Augustus 训练 + 预测流程（即 `reseq2gene predict`） |
+| 只需要编码区序列，不需要基因结构 | 跳过 `predict`，直接用 assembly 产物 |
+
+本节的 Augustus 流程面向**没有 GPU、又需要样本特异基因结构**的场景：它用
+样本自身保守基因训练一个样本特异的剪接模型，全程 CPU 可跑，且模型随数据
+自训练、不依赖预训练权重；代价是逐条记录预测、速度明显慢于 GPU 方法。
+miniprot / exonerate 最轻量、几分钟到几十分钟可完成，但只给出投影式的基因
+边界，剪接结构精度低于深度学习方法与自训练模型。
+
+### 环境
+
+```bash
+conda activate reseq2gene
+
+# 如果只需要预测运行时（不含 Rust），可用精简环境：
+# conda env create -f environment.predict.yml
+# conda activate reseq-predict
+```
+
+`predict` 需要当前环境中有 `augustus`、`autoAugTrain.pl`、`gffread`，以及
+`$CONDA_PREFIX/config`（或显式设置的 `AUGUSTUS_CONFIG_PATH`）。
+
+### 运行
+
+```bash
+# assembly 输出为前缀 out.*
+reseq2gene predict out \
+    --ref-gff near_species.gff3 \
+    --threads 32
+
+# assembly 输出为目录 out/（含 out/reseq.target_pseudo.fa）
+reseq2gene predict out/ \
+    --ref-gff near_species.gff3 \
+    --threads 32
+
+# 复用已有模型，只重新预测
+reseq2gene predict out --ref-gff near_species.gff3 --skip-train
+
+# 只准备训练集并训练，不预测
+reseq2gene predict out --ref-gff near_species.gff3 --skip-predict
+```
+
+默认预测目录：前缀 → `out_predict/`，目录 → `out/predict/`。可用 `--outdir`
+覆盖，或用 `--pseudo` / `--manifest` 显式指定输入。
+
+训练集策略（默认值均可调）：
+
+- 只取参考中 `status=full`、覆盖充分、与参考一致性高的基因座；
+- 至少 2 个独立 placement，来源包含 DNA 或蛋白锚点；
+- 按基因组顺序均匀抽取最多 `--max-genes` 个，去掉重叠 locus；
+- 把参考 CDS 平移到伪坐标后用 `gffread` 翻译，只保留起始 M、无内部终止/N/
+  移码、长度 ≥50 aa 的基因。
+
+模型训练用 `autoAugTrain.pl --optrounds=0`；预测按伪基因组每条记录拆成独立
+任务并行跑 `augustus`，最后合并、统一 gene/transcript ID 并补
+`##sequence-region`。
+
+主要产物：
+
+```text
+out_predict/
+├── training.gff              # 保守 locus 的 CDS-only 训练 GFF（伪坐标）
+├── training_genes.tsv        # 被选中的参考基因/坐标/CDS 数/一致性
+├── training_proteins.fa      # gffread 翻译出的训练蛋白
+├── augustus_config/          # 独立的 Augustus config + 训练出的 species
+├── predictions.gff3          # 最终样本基因结构（gene/transcript/exon/CDS）
+├── predictions.gtf           # gffread 转出的 GTF
+├── predict_summary.json      # 训练/预测计数
+├── parts/                    # 按伪记录拆分的 FASTA
+└── logs/                     # autoAugTrain / augustus / gffread 日志
+```
+
+`predictions.gff3` 的 `seqid` 与 `target_pseudo.fa` 一致，坐标已包含
+`--pseudo-pad`。
+
+### 评估
+
+```bash
+# 与参考注释比较（gffcompare；--coding-only 只比 CDS exon）
+python3 scripts/eval_prediction.py \
+    --pseudo out.target_pseudo.fa --ref-gff near_species.gff3 \
+    --query out_predict/predictions.gff3 \
+    --out-prefix out_predict/eval --coding-only \
+    --gffcompare "$(command -v gffcompare)"
+
+# BUSCO（蛋白模式）
+conda activate busco
+gffread -g out.target_pseudo.fa -y out_predict/proteins.faa out_predict/predictions.gff3
+busco -i out_predict/proteins.faa -m proteins \
+    -l /path/to/embryophyta_odb10 -c 32 --offline --force \
+    --out_path out_predict --out busco
+```
+
+`eval_prediction.py` 把参考 GFF 平移到 pseudo 坐标，只保留跨度 N 比例 <5% 的
+基因作为真值，输出 gffcompare 的 base/exon/intron/locus 指标和基因级 CDS
+覆盖率。
+
+## 实测
+
+某植物基因组 + 近缘种重测序数据（PE 150 bp，约 19×）：
+
+- 参考 386 Mb，27,381 个基因；伪基因组 356 MB，482 条记录；
+- 2,000 个候选保守基因 → ORF 过滤后 1,805 个（8,219 CDS，2.24 Mb）；
+- 训练集自评估 accuracy ≈ 0.606；
+- 全伪基因组预测（Augustus）输出 `predictions.gff3` / `.gtf`。
+
+同一伪基因组上的外部对照（ANNEVO，13 分钟，20,824 基因 / 25.96 Mb CDS），
+按 CDS 与参考注释比较（只统计非 N 区域的 19,552 个参考基因）：
+
+| 层级 | Sn | Pr | F1 |
+|---|---:|---:|---:|
+| Base | 86.40 | 81.30 | 83.77 |
+| Exon | 74.40 | 71.90 | 73.13 |
+| Locus | 46.40 | 45.10 | 45.74 |
+
+基因级 CDS 覆盖：≥50% 78.6%，≥95% 66.7%，中位数 100%。BUSCO
+（embryophyta_odb10，蛋白模式）C 86.2% [S 84.6%, D 1.6%]，参考注释本身为
+C 82.2%。
+
+## 已知限制
+
+- **依赖近缘种参考与注释**：参考缺失、注释错误或样本与参考分歧过大时，
+  招募和训练集都会有偏。
+- 只覆盖参考能够引导到的编码区；参考外的区域不在输出中。
+- 伪基因组中未被 reads 覆盖的位置仍是 N，对应基因可能只有部分序列。
+- 只训练/预测 CDS，不预测 UTR；没有 RNA-seq，剪接位点由训练集和序列决定。
+- 低复杂度/串联重复区缺少区内唯一 k-mer，可能无法锚定或被保守地跳过。
+- 参考与样本间的大片段重排/倒位不建模，contig 只会放到参考对应位置。
+
+## 目录
+
+```text
+crates/reseq-common   FASTA/FASTQ、gzip 嗅探、计时/内存统计
+crates/reseq-kmer     k-mer 编码、canonical、minimizer、计数器、直方图
+crates/reseq-graph    contig 构建、清理、scaffolding、参考引导基因区提取、
+                      蛋白招募（protein）、等位处理、输出
+crates/reseq-cli      reseq2gene CLI：assembly 流水线 + predict 调度
+scripts/              读段模拟、contig/scaffold/target 评估
+scripts/predict_genes.py   Augustus 保守训练集筛选、训练、全伪基因组预测
+scripts/eval_prediction.py 预测 GFF 与参考注释的 gffcompare 评估
+environment.yml            完整环境（Rust 1.96 + Python + Augustus + gffread + gffcompare）
+environment.predict.yml    精简预测环境（不含 Rust）
+scripts/install.sh         conda 环境创建 + cargo build --locked + 安装到环境 bin/
+docs/references.md         方法学文献与取舍说明
+docs/architecture.svg      原理图（嵌于 README 开头）
+README.en.md               英文译文（本文件为优先版本）
+work/                      基准数据与产物（不入库）
+```
+
+## 开发
+
+```bash
+cargo test --release
+cargo clippy --release
+```

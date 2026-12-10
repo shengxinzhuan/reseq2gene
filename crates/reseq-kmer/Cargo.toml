@@ -1,0 +1,9 @@
+[package]
+name = "reseq-kmer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+reseq-common = { path = "../reseq-common" }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }

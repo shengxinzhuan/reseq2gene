@@ -1,0 +1,857 @@
+//! 区域局部组装（`--local-assemble`）：用招募到每个 target region 的 reads
+//! 做小型 de Bruijn 图 → unitig → 贪心链化，再把组装 contig 按唯一 k-mer
+//! 分段投影回 region 坐标，填补 P0（读段共识）仍然留下的长缺口。
+//!
+//! 与全局组装的区别：
+//! - 输入只有落在一个 region（及其 PE mate）的 reads，图规模从 7 亿 k-mer
+//!   降到单区域几十万，重复/远端分支大幅减少；
+//! - k 更大（默认 31），且只保留 coverage ≥ min_cov 的 k-mer，错误分支少；
+//! - unitig 之间用 (k-1) 精确重叠贪心连接，遇到 >max_branch 个后继就停止，
+//!   杂合 SNP 的两个等价分支按覆盖度/编号确定性地选一条（得到单条 haplotype
+//!   路径，足够基因预测）；
+//! - contig 投影按 k-mer offset 分段：indel 处 offset 跳变，不要求全局仿射
+//!   对齐，避免 1–2 bp indel 导致整条 contig 错位。
+//!
+//! 读段分箱：第一遍流式读 FASTQ，按锚定 region 写入 work 目录下的 64 个
+//! 二进制 bin（不写 /tmp）；第二遍逐 bin 载入、按 region 分组并行组装，内存
+//! 有界。默认关闭，不改变旧输出。
+
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+
+use reseq_common::error::CommonError;
+use reseq_kmer::counter::{for_each_read, CachedReads, CompactCounter, ReadPair};
+use reseq_kmer::{kmer, SeqType};
+
+use crate::builder::{build_unitigs_for_bucket, revcomp_seq, SolidView};
+use crate::target::{pack_loc, unpack_loc, RefRecord, TargetRegion};
+use crate::ukindex::UniqueIndex;
+
+const NBINS: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct LocalAsmParams {
+    /// 局部组装的 k（默认 31）。
+    pub k: usize,
+    /// 建图保留的最低 k-mer 覆盖度（默认 2）。
+    pub min_cov: u16,
+    /// 一个 region 至少多少条 reads 才尝试组装。
+    pub min_reads: usize,
+    /// 输出 contig 最短长度（默认 100）。
+    pub min_contig_bp: usize,
+    /// 链化时最多允许的分支数；超过即停止（默认 2）。
+    pub max_branch: usize,
+    /// 每个 region 参与组装的 reads 上限（防止超大区域爆内存）。
+    pub max_reads: usize,
+    /// 投影 contig 时的锚定 k 与采样步长。
+    pub anchor_k: usize,
+    pub stride: usize,
+    /// 填洞门槛。
+    pub min_depth: u32,
+    pub min_frac: f64,
+}
+
+impl Default for LocalAsmParams {
+    fn default() -> Self {
+        Self {
+            k: 31,
+            min_cov: 2,
+            min_reads: 20,
+            min_contig_bp: 100,
+            max_branch: 2,
+            max_reads: 2_000_000,
+            anchor_k: 21,
+            stride: 4,
+            min_depth: 1,
+            min_frac: 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalAsmStats {
+    pub reads_seen: u64,
+    pub reads_binned: u64,
+    pub pairs_binned: u64,
+    pub regions_attempted: usize,
+    pub regions_with_contigs: usize,
+    pub contigs: usize,
+    pub contig_bp: u64,
+    pub filled_positions: u64,
+    pub regions_filled: usize,
+    pub skipped_big: usize,
+}
+
+#[inline]
+fn base_idx(b: u8) -> Option<usize> {
+    match b {
+        b'A' => Some(0),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
+    }
+}
+
+#[inline]
+fn base_of(i: usize) -> u8 {
+    b"ACGT"[i]
+}
+
+#[inline]
+fn comp(b: u8) -> u8 {
+    match b {
+        b'A' => b'T',
+        b'T' => b'A',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'N',
+    }
+}
+
+/// 全局 region 唯一 k-mer 索引：只用来判断一条 read/read pair 属于哪个 region。
+struct RegionAnchorIndex {
+    k: usize,
+    locs: UniqueIndex,
+}
+
+impl RegionAnchorIndex {
+    fn build(refs: &[RefRecord], regions: &[TargetRegion], k: usize) -> Self {
+        let seqs: Vec<&[u8]> = regions
+            .iter()
+            .map(|r| {
+                let seq = &refs[r.def.seqid_idx].seq;
+                let s = r.def.start.max(0) as usize;
+                let e = (r.def.end.max(0) as usize).min(seq.len());
+                if e.saturating_sub(s) >= k {
+                    &seq[s..e]
+                } else {
+                    &[]
+                }
+            })
+            .collect();
+        let locs = UniqueIndex::build(&seqs, k, |ri, pos, rev| {
+            pack_loc(ri as u32, pos as u32, rev)
+        });
+        Self { k, locs }
+    }
+
+    /// 只回答"属于哪个 region"：按命中总数选最优 region，要求 ≥2× 次优。
+    /// 不要求 offset 同簇，因此含 indel 的 read 也能被招募（供局部组装）。
+    fn anchor_region(
+        &self,
+        seq: &[u8],
+        stride: usize,
+        rid_hits: &mut Vec<u32>,
+        groups: &mut Vec<(u32, usize)>,
+    ) -> Option<u32> {
+        if seq.len() < self.k {
+            return None;
+        }
+        rid_hits.clear();
+        kmer::for_each_kmer_pos(seq, self.k, |off, canon, _rev| {
+            if off % stride != 0 {
+                return;
+            }
+            if let Some(packed) = self.locs.get(canon) {
+                let (rid, _, _) = unpack_loc(packed);
+                rid_hits.push(rid);
+            }
+        });
+        if rid_hits.len() < 2 {
+            return None;
+        }
+        // read 命中的 region 通常只有 1–3 个；用线性小表代替逐 read 排序，
+        // 避免 6千万条 read × 排序/分配的开销。
+        groups.clear();
+        for &rid in rid_hits.iter() {
+            if let Some(g) = groups.iter_mut().find(|g| g.0 == rid) {
+                g.1 += 1;
+            } else {
+                groups.push((rid, 1));
+            }
+        }
+        let mut best_rid = 0u32;
+        let mut best = 0usize;
+        let mut second = 0usize;
+        for &(rid, c) in groups.iter() {
+            if c > best || (c == best && rid < best_rid) {
+                second = second.max(best);
+                best = c;
+                best_rid = rid;
+            } else {
+                second = second.max(c);
+            }
+        }
+        if best < 2 || (second > 0 && best < 2 * second) {
+            return None;
+        }
+        Some(best_rid)
+    }
+}
+
+/// 单 region 的参考唯一 k-mer 表（用于把组装 contig 投影回坐标）。
+struct LocalRefIndex {
+    k: usize,
+    map: FxHashMap<u64, (u32, bool)>,
+}
+
+impl LocalRefIndex {
+    fn build(refs: &[RefRecord], r: &TargetRegion, k: usize) -> Self {
+        let seq = &refs[r.def.seqid_idx].seq;
+        let s = r.def.start.max(0) as usize;
+        let e = (r.def.end.max(0) as usize).min(seq.len());
+        let mut map: FxHashMap<u64, (u32, bool)> =
+            FxHashMap::with_capacity_and_hasher(e.saturating_sub(s), Default::default());
+        if e.saturating_sub(s) >= k {
+            kmer::for_each_kmer_pos(&seq[s..e], k, |pos, canon, rev| {
+                match map.entry(canon) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((pos as u32, rev));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        // 重复 k-mer 不是唯一锚点。
+                        o.insert((u32::MAX, false));
+                    }
+                }
+            });
+        }
+        Self { k, map }
+    }
+
+    #[inline]
+    fn get(&self, canon: u64) -> Option<(u32, bool)> {
+        match self.map.get(&canon) {
+            Some(&(pos, rev)) if pos != u32::MAX => Some((pos, rev)),
+            _ => None,
+        }
+    }
+}
+
+/// 把 unitig 链化成最长路径。分支 > max_branch 时停止；等价分支按覆盖度选择。
+fn chain_unitigs(
+    unitigs: &[crate::types::Unitig],
+    k: usize,
+    min_contig_bp: usize,
+    max_branch: usize,
+) -> Vec<Vec<u8>> {
+    let n = unitigs.len();
+    if n == 0 || k < 2 {
+        return Vec::new();
+    }
+    let kk = k - 1;
+    let mut valid = vec![true; n];
+    let mut pref = vec![0u64; 2 * n];
+    let mut suff = vec![0u64; 2 * n];
+    let mut cov = vec![0f64; 2 * n];
+    for i in 0..n {
+        let s = &unitigs[i].seq;
+        if s.len() < k {
+            valid[i] = false;
+            continue;
+        }
+        let pf = match kmer::encode(&s[..kk]) {
+            Some(v) => v,
+            None => {
+                valid[i] = false;
+                continue;
+            }
+        };
+        let sf = match kmer::encode(&s[s.len() - kk..]) {
+            Some(v) => v,
+            None => {
+                valid[i] = false;
+                continue;
+            }
+        };
+        pref[2 * i] = pf;
+        suff[2 * i] = sf;
+        // 反向朝向：prefix(rc) = rc(suffix), suffix(rc) = rc(prefix)。
+        pref[2 * i + 1] = kmer::revcomp(sf, kk);
+        suff[2 * i + 1] = kmer::revcomp(pf, kk);
+        cov[2 * i] = unitigs[i].cov_mean;
+        cov[2 * i + 1] = unitigs[i].cov_mean;
+    }
+
+    let mut succ: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+    let mut pred: FxHashMap<u64, usize> = FxHashMap::default();
+    for oid in 0..2 * n {
+        if !valid[oid / 2] {
+            continue;
+        }
+        succ.entry(pref[oid]).or_default().push(oid);
+        *pred.entry(suff[oid]).or_insert(0) += 1;
+    }
+    // 一个朝向上游数量 = 以该朝向 prefix 为 suffix 的其它 unitig 数。
+    let pred_count = |oid: usize| -> usize { pred.get(&pref[oid]).copied().unwrap_or(0) };
+
+    let oriented_seq = |oid: usize| -> Vec<u8> {
+        let s = &unitigs[oid / 2].seq;
+        if oid % 2 == 0 {
+            s.clone()
+        } else {
+            revcomp_seq(s)
+        }
+    };
+
+    let mut used = vec![false; n];
+    let mut out: Vec<Vec<u8>> = Vec::new();
+
+    let mut starts: Vec<usize> = (0..2 * n)
+        .filter(|&oid| valid[oid / 2] && !used[oid / 2] && pred_count(oid) == 0)
+        .collect();
+    starts.sort_unstable();
+
+    let walk = |start: usize, used: &mut [bool], out: &mut Vec<Vec<u8>>| {
+        if used[start / 2] {
+            return;
+        }
+        let mut seq = oriented_seq(start);
+        used[start / 2] = true;
+        let mut cur = start;
+        let mut steps = 0usize;
+        while steps < n + 1 {
+            steps += 1;
+            let Some(cands) = succ.get(&suff[cur]) else {
+                break;
+            };
+            let mut choices: Vec<usize> = cands
+                .iter()
+                .copied()
+                .filter(|&c| !used[c / 2] && c / 2 != cur / 2)
+                .collect();
+            if choices.is_empty() || choices.len() > max_branch {
+                break;
+            }
+            choices.sort_unstable_by(|&a, &b| {
+                cov[b]
+                    .partial_cmp(&cov[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            let nxt = choices[0];
+            let s = oriented_seq(nxt);
+            seq.extend_from_slice(&s[k - 1..]);
+            used[nxt / 2] = true;
+            cur = nxt;
+        }
+        if seq.len() >= min_contig_bp {
+            out.push(seq);
+        }
+    };
+
+    for st in starts {
+        walk(st, &mut used, &mut out);
+    }
+    // 没有起点的环：从任一未用节点走一圈。
+    for i in 0..n {
+        if valid[i] && !used[i] {
+            walk(2 * i, &mut used, &mut out);
+        }
+    }
+    out
+}
+
+/// 把一个 contig 按唯一 k-mer offset 分段投影到 region 的 N 位置计数。
+fn project_contig(
+    contig: &[u8],
+    r: &TargetRegion,
+    idx: &LocalRefIndex,
+    counts: &mut [[u32; 4]],
+    p: &LocalAsmParams,
+) -> u64 {
+    let l = contig.len() as i64;
+    if l < idx.k as i64 {
+        return 0;
+    }
+    let rlen = r.seq.len() as i64;
+    let k = idx.k;
+    let mut hits = 0u64;
+    kmer::for_each_kmer_pos(contig, k, |off, canon, read_rev| {
+        if off % p.stride != 0 {
+            return;
+        }
+        let Some((pos, ref_rev)) = idx.get(canon) else {
+            return;
+        };
+        hits += 1;
+        let plus = read_rev == ref_rev;
+        let offset = if plus {
+            pos as i64 - off as i64
+        } else {
+            pos as i64 - (l - k as i64 - off as i64)
+        };
+        for j in off..off + k {
+            let rp = if plus {
+                offset + j as i64
+            } else {
+                offset + l - 1 - j as i64
+            };
+            if rp < 0 || rp >= rlen {
+                continue;
+            }
+            let b = if plus { contig[j] } else { comp(contig[j]) };
+            if let Some(bi) = base_idx(b) {
+                counts[rp as usize][bi] += 1;
+            }
+        }
+    });
+    hits
+}
+
+fn assemble_region(
+    r: &TargetRegion,
+    refs: &[RefRecord],
+    reads: &[Vec<u8>],
+    p: &LocalAsmParams,
+) -> (usize, u64, Vec<(usize, u8)>) {
+    let mut counter = CompactCounter::new();
+    for s in reads {
+        kmer::for_each_kmer(s, p.k, |x| counter.add(x));
+    }
+    let view = SolidView {
+        inner: &counter,
+        min_cov: p.min_cov,
+    };
+    let unitigs = build_unitigs_for_bucket(&view, p.k);
+    let contigs = chain_unitigs(&unitigs, p.k, p.min_contig_bp, p.max_branch);
+    if contigs.is_empty() {
+        return (0, 0, Vec::new());
+    }
+    let idx = LocalRefIndex::build(refs, r, p.anchor_k);
+    let mut counts: Vec<[u32; 4]> = vec![[0u32; 4]; r.seq.len()];
+    let mut contig_bp = 0u64;
+    let mut mapped = 0usize;
+    for c in &contigs {
+        contig_bp += c.len() as u64;
+        if project_contig(c, r, &idx, &mut counts, p) > 0 {
+            mapped += 1;
+        }
+    }
+    if mapped == 0 {
+        return (0, contig_bp, Vec::new());
+    }
+    let refseq = &refs[r.def.seqid_idx].seq;
+    let rstart = r.def.start.max(0) as usize;
+    let mut fills: Vec<(usize, u8)> = Vec::new();
+    for (off, c) in counts.iter().enumerate() {
+        if r.seq[off] != b'N' {
+            continue;
+        }
+        let total: u32 = c.iter().sum();
+        if total < p.min_depth {
+            continue;
+        }
+        let max = *c.iter().max().unwrap();
+        if (max as f64) < p.min_frac * total as f64 {
+            continue;
+        }
+        let mut chosen = 0usize;
+        let mut best = 0u32;
+        for (i, &v) in c.iter().enumerate() {
+            if v > best {
+                best = v;
+                chosen = i;
+            }
+        }
+        if let Some(rb) = refseq.get(rstart + off).copied().and_then(base_idx) {
+            if c[rb] == max {
+                chosen = rb;
+            }
+        }
+        fills.push((off, base_of(chosen)));
+    }
+    (contigs.len(), contig_bp, fills)
+}
+
+fn bin_path(dir: &Path, b: usize) -> PathBuf {
+    dir.join(format!("bin_{b:02}.dat"))
+}
+
+fn write_read(w: &mut BufWriter<File>, rid: u32, seq: &[u8]) -> std::io::Result<()> {
+    w.write_all(&rid.to_le_bytes())?;
+    w.write_all(&(seq.len() as u32).to_le_bytes())?;
+    w.write_all(seq)
+}
+
+fn write_pair(
+    writers: &mut [BufWriter<File>],
+    st: &mut LocalAsmStats,
+    rid: u32,
+    a: &[u8],
+    b: &[u8],
+    k: usize,
+) -> std::io::Result<()> {
+    let bin = rid as usize % NBINS;
+    if a.len() >= k {
+        write_read(&mut writers[bin], rid, a)?;
+        st.reads_binned += 1;
+    }
+    if b.len() >= k {
+        write_read(&mut writers[bin], rid, b)?;
+        st.reads_binned += 1;
+    }
+    st.pairs_binned += 1;
+    Ok(())
+}
+
+/// 对每个 region 做局部组装并填补剩余 N。返回统计。
+pub fn local_assemble_regions(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    left: &[PathBuf],
+    right: &[PathBuf],
+    seq_type: SeqType,
+    tmp_dir: &Path,
+    p: &LocalAsmParams,
+) -> Result<LocalAsmStats, CommonError> {
+    if regions.is_empty() || left.is_empty() {
+        return Ok(LocalAsmStats::default());
+    }
+    const BIN_BATCH: usize = 8192;
+    let mut batch: Vec<ReadPair> = Vec::with_capacity(BIN_BATCH);
+    local_assemble_core(regions, refs, tmp_dir, p, |cb| {
+        for_each_read(left, right, seq_type, |a, b| {
+            batch.push((a.to_vec().into_boxed_slice(), b.to_vec().into_boxed_slice()));
+            if batch.len() >= BIN_BATCH {
+                cb(&batch);
+                batch.clear();
+            }
+        })?;
+        if !batch.is_empty() {
+            cb(&batch);
+        }
+        Ok(())
+    })
+}
+
+/// 复用计数阶段缓存 reads 的局部组装入口，避免再次解压/解析 FASTQ。
+pub fn local_assemble_regions_cached(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    cache: &CachedReads,
+    tmp_dir: &Path,
+    p: &LocalAsmParams,
+) -> Result<LocalAsmStats, CommonError> {
+    if regions.is_empty() || cache.is_empty() {
+        return Ok(LocalAsmStats::default());
+    }
+    local_assemble_core(regions, refs, tmp_dir, p, |cb| {
+        for chunk in cache.chunks() {
+            cb(chunk.as_slice());
+        }
+        Ok(())
+    })
+}
+
+fn local_assemble_core(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    tmp_dir: &Path,
+    p: &LocalAsmParams,
+    mut feed: impl FnMut(&mut dyn FnMut(&[ReadPair])) -> Result<(), CommonError>,
+) -> Result<LocalAsmStats, CommonError> {
+    let mut st = LocalAsmStats::default();
+    if regions.is_empty() {
+        return Ok(st);
+    }
+    let _ = fs::remove_dir_all(tmp_dir);
+    fs::create_dir_all(tmp_dir)?;
+    let index = RegionAnchorIndex::build(refs, regions, p.anchor_k);
+
+    // ---- 1) 分箱：按锚定 region 写二进制 ----
+    // 锚定是纯函数且是主要 CPU 开销；按批并行计算归属，写盘仍串行（顺序确定）。
+    let mut writers: Vec<BufWriter<File>> = (0..NBINS)
+        .map(|b| {
+            File::create(bin_path(tmp_dir, b))
+                .map(|f| BufWriter::with_capacity(1 << 20, f))
+                .map_err(CommonError::Io)
+        })
+        .collect::<Result<_, _>>()?;
+    let flush_batch = |batch: &[ReadPair],
+                       writers: &mut [BufWriter<File>],
+                       st: &mut LocalAsmStats|
+     -> std::io::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        for (_a, b) in batch {
+            st.reads_seen += 1;
+            if !b.is_empty() {
+                st.reads_seen += 1;
+            }
+        }
+        let chunk = (batch.len() / rayon::current_num_threads().max(1)).max(128);
+        let parts: Vec<Vec<(Option<u32>, Option<u32>)>> = batch
+            .par_chunks(chunk)
+            .map(|chunk| {
+                let mut hits: Vec<u32> = Vec::with_capacity(32);
+                let mut groups: Vec<(u32, usize)> = Vec::with_capacity(8);
+                let mut out: Vec<(Option<u32>, Option<u32>)> = Vec::with_capacity(chunk.len());
+                for (a, b) in chunk {
+                    let ra = index.anchor_region(a.as_ref(), p.stride, &mut hits, &mut groups);
+                    let rb = if b.is_empty() {
+                        None
+                    } else {
+                        index.anchor_region(b.as_ref(), p.stride, &mut hits, &mut groups)
+                    };
+                    out.push((ra, rb));
+                }
+                out
+            })
+            .collect();
+        let mut k = 0usize;
+        for part in parts {
+            for (ra, rb) in part {
+                let (a, b) = &batch[k];
+                k += 1;
+                match (ra, rb) {
+                    (Some(x), Some(y)) if x == y => {
+                        write_pair(writers, st, x, a.as_ref(), b.as_ref(), p.k)?;
+                    }
+                    (Some(x), Some(y)) => {
+                        // 两端落到不同 region（罕见）：各写一份，保证局部组装有 mate。
+                        write_pair(writers, st, x, a.as_ref(), b.as_ref(), p.k)?;
+                        write_pair(writers, st, y, b.as_ref(), a.as_ref(), p.k)?;
+                    }
+                    (Some(x), None) => write_pair(writers, st, x, a.as_ref(), b.as_ref(), p.k)?,
+                    (None, Some(y)) => write_pair(writers, st, y, b.as_ref(), a.as_ref(), p.k)?,
+                    (None, None) => {}
+                }
+            }
+        }
+        Ok(())
+    };
+    let mut werr: Option<std::io::Error> = None;
+    feed(&mut |batch| {
+        if werr.is_none() {
+            if let Err(e) = flush_batch(batch, &mut writers, &mut st) {
+                werr = Some(e);
+            }
+        }
+    })?;
+    if let Some(e) = werr {
+        return Err(e.into());
+    }
+    for w in &mut writers {
+        w.flush()?;
+    }
+    drop(writers);
+
+    // ---- 2) 逐 bin 组装 ----
+    for b in 0..NBINS {
+        let path = bin_path(tmp_dir, b);
+        let data = fs::read(&path)?;
+        let _ = fs::remove_file(&path);
+        let mut groups: FxHashMap<u32, Vec<Vec<u8>>> = FxHashMap::default();
+        let mut i = 0usize;
+        while i + 8 <= data.len() {
+            let rid = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+            let len =
+                u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]) as usize;
+            i += 8;
+            if i + len > data.len() {
+                break;
+            }
+            groups
+                .entry(rid)
+                .or_default()
+                .push(data[i..i + len].to_vec());
+            i += len;
+        }
+        drop(data);
+
+        let mut items: Vec<(u32, Vec<Vec<u8>>)> = groups
+            .into_iter()
+            .filter(|(rid, reads)| {
+                let r = &regions[*rid as usize];
+                reads.len() >= p.min_reads && r.seq.contains(&b'N')
+            })
+            .collect();
+        items.sort_unstable_by_key(|(rid, _)| *rid);
+        if items.is_empty() {
+            continue;
+        }
+        st.regions_attempted += items.len();
+        let results: Vec<(u32, usize, u64, Vec<(usize, u8)>, bool)> = items
+            .into_par_iter()
+            .map(|(rid, reads)| {
+                let rid = rid as usize;
+                let mut reads = reads;
+                let skipped = if reads.len() > p.max_reads {
+                    let step = reads.len().div_ceil(p.max_reads).max(1);
+                    reads = reads.into_iter().step_by(step).collect();
+                    true
+                } else {
+                    false
+                };
+                let r = &regions[rid];
+                let (ncontig, cbp, fills) = assemble_region(r, refs, &reads, p);
+                (rid as u32, ncontig, cbp, fills, skipped)
+            })
+            .collect();
+        for (rid, ncontig, cbp, fills, skipped) in results {
+            let rid = rid as usize;
+            if skipped {
+                st.skipped_big += 1;
+            }
+            if ncontig > 0 {
+                st.regions_with_contigs += 1;
+                st.contigs += ncontig;
+                st.contig_bp += cbp;
+            }
+            if !fills.is_empty() {
+                st.regions_filled += 1;
+                st.filled_positions += fills.len() as u64;
+                let r = &mut regions[rid];
+                for (off, base) in fills {
+                    r.seq[off] = base;
+                }
+                r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(tmp_dir);
+    Ok(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::target::RegionDef;
+
+    fn rand_seq(n: usize, mut seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            out.push(b"ACGT"[((seed >> 33) & 3) as usize]);
+        }
+        out
+    }
+
+    fn write_fastq(path: &Path, reads: &[Vec<u8>]) {
+        let mut s = String::new();
+        for (i, r) in reads.iter().enumerate() {
+            s.push_str(&format!("@r{i}\n"));
+            s.push_str(std::str::from_utf8(r).unwrap());
+            s.push_str("\n+\n");
+            s.push_str(&"I".repeat(r.len()));
+            s.push('\n');
+        }
+        fs::write(path, s).unwrap();
+    }
+
+    fn region(refseq: &[u8], seq: Vec<u8>) -> TargetRegion {
+        TargetRegion {
+            def: RegionDef {
+                seqid_idx: 0,
+                start: 0,
+                end: refseq.len() as i64,
+                genes: Vec::new(),
+            },
+            covered: seq.iter().filter(|&&b| b != b'N').count() as u64,
+            seq,
+            depth_sum: 0,
+            placements: Vec::new(),
+        }
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("reseq-localasm-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn assembles_long_gap_from_local_reads() {
+        let refseq = rand_seq(1000, 5);
+        let mut rseq = refseq.clone();
+        for b in &mut rseq[400..700] {
+            *b = b'N';
+        }
+        // 150 bp reads，每 10 bp 一条，覆盖整个区间（~15x）。
+        let reads: Vec<Vec<u8>> = (0..=refseq.len() - 150)
+            .step_by(10)
+            .map(|s| refseq[s..s + 150].to_vec())
+            .collect();
+
+        let dir = test_dir("gap");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("r.fq");
+        write_fastq(&fq, &reads);
+
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let mut regions = vec![region(&refseq, rseq)];
+        let p = LocalAsmParams {
+            min_reads: 10,
+            ..Default::default()
+        };
+        let st = local_assemble_regions(
+            &mut regions,
+            &refs,
+            &[fq],
+            &[],
+            SeqType::Fq,
+            &dir.join("bins"),
+            &p,
+        )
+        .unwrap();
+
+        assert_eq!(regions[0].seq[400..700], refseq[400..700]);
+        assert!(st.filled_positions >= 300, "stats={st:?}");
+        assert!(st.contigs > 0 && st.contig_bp >= 900, "stats={st:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaves_gap_untouched_without_reads() {
+        let refseq = rand_seq(600, 9);
+        let mut rseq = refseq.clone();
+        for b in &mut rseq[250..350] {
+            *b = b'N';
+        }
+        // reads 只覆盖前 200 bp，缺口处无任何 read。
+        let reads: Vec<Vec<u8>> = (0..50)
+            .step_by(10)
+            .map(|s| refseq[s..s + 150].to_vec())
+            .collect();
+
+        let dir = test_dir("noreads");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("r.fq");
+        write_fastq(&fq, &reads);
+
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let mut regions = vec![region(&refseq, rseq)];
+        let p = LocalAsmParams {
+            min_reads: 5,
+            ..Default::default()
+        };
+        let st = local_assemble_regions(
+            &mut regions,
+            &refs,
+            &[fq],
+            &[],
+            SeqType::Fq,
+            &dir.join("bins"),
+            &p,
+        )
+        .unwrap();
+
+        assert!(regions[0].seq[250..350].iter().all(|&b| b == b'N'));
+        assert_eq!(st.filled_positions, 0, "stats={st:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
