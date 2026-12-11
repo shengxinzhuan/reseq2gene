@@ -157,6 +157,16 @@ impl CompactCounter {
         self.keys.len()
     }
 
+    /// 键的表内槽号；与 `probe` 同一次寻址，键存在即唯一。
+    #[inline]
+    pub fn probe_slot(&self, key: u64) -> Option<usize> {
+        Some(self.probe(key)?.0)
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.keys.len()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (u64, u16)> + '_ {
         self.keys
             .iter()
@@ -208,19 +218,34 @@ pub fn shard_of(key: u64, shift: u32, mask: usize) -> usize {
 /// 按 k-mer hash 分片的计数表：`get` 按同一 hash 路由到唯一 shard。
 ///
 /// 各 shard 的键集互不相交，因此不需要合并；`histogram`/`iter` 只是逐片拼接。
+/// `slot_base` 是各 shard `slots()` 的前缀和：构造后 shard 不再增删，
+/// `probe_slot` 把分片内槽号映射为全表唯一的全局槽号（供位图 visited 用）。
 #[derive(Clone)]
 pub struct ShardedCounter {
     shards: Vec<CompactCounter>,
     shift: u32,
     mask: usize,
+    slot_base: Vec<usize>,
+}
+
+fn slot_bases(shards: &[CompactCounter]) -> Vec<usize> {
+    let mut base = Vec::with_capacity(shards.len());
+    let mut acc = 0usize;
+    for c in shards {
+        base.push(acc);
+        acc += c.slots();
+    }
+    base
 }
 
 impl ShardedCounter {
     fn from_single(c: CompactCounter) -> Self {
+        let slot_base = vec![0];
         Self {
             shards: vec![c],
             shift: 0,
             mask: 0,
+            slot_base,
         }
     }
 
@@ -239,6 +264,19 @@ impl ShardedCounter {
 
     pub fn slots(&self) -> usize {
         self.shards.iter().map(|c| c.slots()).sum()
+    }
+
+    /// 键的全局槽号（先路由 shard，再表内探测）。开放寻址保证同键唯一槽号，
+    /// 可直接做位图集合；键不存在返回 `None`。
+    #[inline]
+    pub fn probe_slot(&self, key: u64) -> Option<usize> {
+        let si = shard_of(key, self.shift, self.mask);
+        let (local, _) = self.shards[si].probe(key)?;
+        Some(self.slot_base[si] + local)
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slots()
     }
 
     pub fn shards(&self) -> &[CompactCounter] {
@@ -541,13 +579,16 @@ impl ShardWorkers {
         for h in self.handles {
             let _ = h.join();
         }
+        let shards: Vec<CompactCounter> = shards
+            .into_iter()
+            .map(|c| c.unwrap_or_else(CompactCounter::new))
+            .collect();
+        let slot_base = slot_bases(&shards);
         ShardedCounter {
-            shards: shards
-                .into_iter()
-                .map(|c| c.unwrap_or_else(CompactCounter::new))
-                .collect(),
+            shards,
             shift: self.shift,
             mask: self.mask,
+            slot_base,
         }
     }
 }

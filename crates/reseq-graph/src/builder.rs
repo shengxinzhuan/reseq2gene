@@ -32,6 +32,16 @@ pub trait KmerLookup {
         out.extend(self.iter_counts().map(|(k, _)| k));
         out
     }
+    /// 表后端（开放寻址哈希）的槽号探测：键存在时返回全表唯一槽号，供
+    /// visited 用位图/u32 集合表达；非表后端（分桶内部 HashMap 等）返回
+    /// `None`，builder 自动退回键集合模式。
+    fn probe_slot(&self, _key: u64) -> Option<usize> {
+        None
+    }
+    /// 槽位总数；0 表示无槽位空间（走键集合模式）。
+    fn slot_count(&self) -> usize {
+        0
+    }
 }
 
 impl KmerLookup for CompactCounter {
@@ -45,6 +55,13 @@ impl KmerLookup for CompactCounter {
     fn iter_counts(&self) -> Box<dyn Iterator<Item = (u64, u16)> + '_> {
         Box::new(self.iter())
     }
+    #[inline]
+    fn probe_slot(&self, key: u64) -> Option<usize> {
+        CompactCounter::probe_slot(self, key)
+    }
+    fn slot_count(&self) -> usize {
+        CompactCounter::slot_count(self)
+    }
 }
 
 impl KmerLookup for ShardedCounter {
@@ -57,6 +74,13 @@ impl KmerLookup for ShardedCounter {
     }
     fn iter_counts(&self) -> Box<dyn Iterator<Item = (u64, u16)> + '_> {
         Box::new(self.iter())
+    }
+    #[inline]
+    fn probe_slot(&self, key: u64) -> Option<usize> {
+        ShardedCounter::probe_slot(self, key)
+    }
+    fn slot_count(&self) -> usize {
+        ShardedCounter::slot_count(self)
     }
 }
 
@@ -95,6 +119,18 @@ impl<C: KmerLookup> KmerLookup for SolidView<'_, C> {
     fn iter_counts(&self) -> Box<dyn Iterator<Item = (u64, u16)> + '_> {
         Box::new(self.inner.iter_counts().filter(|(_, c)| *c >= self.min_cov))
     }
+    #[inline]
+    fn probe_slot(&self, key: u64) -> Option<usize> {
+        // 先过覆盖度门槛再取槽号，保证"有槽号 ⇔ solid"与 get 一致
+        if self.get(key).is_some() {
+            self.inner.probe_slot(key)
+        } else {
+            None
+        }
+    }
+    fn slot_count(&self) -> usize {
+        self.inner.slot_count()
+    }
 }
 
 #[inline]
@@ -127,31 +163,188 @@ fn shard_index(key: u64, shift: u32, mask: usize) -> usize {
     ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize) & mask
 }
 
-/// canonical k-mer 访问集，按 hash 高位分片。
+/// 统一的访问集合接口：表后端按槽位（u32/位）判存，键后端按 canonical u64。
+pub(crate) trait Visit {
+    fn has<L: KmerLookup>(&self, lookup: &L, canon: u64) -> bool;
+    fn put<L: KmerLookup>(&mut self, lookup: &L, canon: u64);
+}
+
+/// 分块局部（单 worker 内）的 canonical k-mer 访问集。
 ///
-/// 单表在 3.7 亿节点时会膨胀到数 GB，随机 `contains` 的 TLB/cache 开销很
-/// 大；分片后每片只有几十 MB。合并时各块先按分片拆开，再各片并行插入，
-/// 避免一次数亿条目的串行插入。`shards.len() == 1` 时退化为普通集合，
-/// 供分块内的局部访问集使用。
-struct VisitedSet {
+/// 表后端存**全局槽号**（u32）：FxHashSet 开放寻址下 8B 键缩到 4B，且合并
+/// 阶段直接按槽号置位、无需把上亿键重插进新哈希表（旧 split+重插实测瞬时
+/// ~8 GB / 分钟级，见 `merge_visited`）；分块内的可见性范围保持"本地集合"
+/// 语义不变——walk 标记不因跨块而提前吞掉对向副本，输出字节与旧实现一致。
+/// 非表后端（分桶路径的桶内 map、fixture 小表）退回 u64 键集合。
+enum VisitedSet {
+    Slots(FxHashSet<u32>),
+    Keys(FxHashSet<u64>),
+}
+
+impl VisitedSet {
+    /// 与 `merge_visited` 同一判别：表后端且总槽数可由 u32 表达 → 槽号模式。
+    fn new_for<L: KmerLookup>(lookup: &L, capacity: usize) -> Self {
+        if slot_mode(lookup) {
+            Self::Slots(FxHashSet::with_capacity_and_hasher(capacity, Default::default()))
+        } else {
+            Self::Keys(FxHashSet::with_capacity_and_hasher(capacity, Default::default()))
+        }
+    }
+}
+
+impl Visit for VisitedSet {
+    #[inline]
+    fn has<L: KmerLookup>(&self, lookup: &L, canon: u64) -> bool {
+        match (self, lookup.probe_slot(canon)) {
+            (Self::Slots(s), Some(sl)) => s.contains(&(sl as u32)),
+            (Self::Slots(_), None) => false, // 槽模式：不在表内必然未访问
+            (Self::Keys(s), _) => s.contains(&canon),
+        }
+    }
+
+    #[inline]
+    fn put<L: KmerLookup>(&mut self, lookup: &L, canon: u64) {
+        match self {
+            Self::Slots(s) => {
+                // 被标记节点总是 walk 已验证存在的 solid 键；探测失败是编程错误
+                match lookup.probe_slot(canon) {
+                    Some(sl) => {
+                        s.insert(sl as u32);
+                    }
+                    None => debug_assert!(false, "slot 模式标记了不在表内的键 {canon:x}"),
+                }
+            }
+            Self::Keys(s) => {
+                s.insert(canon);
+            }
+        }
+    }
+}
+
+#[inline]
+fn slot_mode<L: KmerLookup>(lookup: &L) -> bool {
+    (1..=(u32::MAX as usize)).contains(&lookup.slot_count())
+}
+
+/// 槽号位图：原子 OR / 普通读。构造期各块并行置位（OR 满足交换律），
+/// 查询期与串行集合语义一致。
+struct Bitset {
+    words: Vec<std::sync::atomic::AtomicU64>,
+}
+
+impl Bitset {
+    fn new(nbits: usize) -> Self {
+        Self {
+            words: (0..nbits.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+        }
+    }
+    #[inline]
+    fn set(&self, i: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.words[i >> 6].fetch_or(1u64 << (i & 63), Relaxed);
+    }
+    #[inline]
+    fn get(&self, i: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.words[i >> 6].load(Relaxed) >> (i & 63)) & 1 == 1
+    }
+}
+
+/// 合并后的全局 visited：槽号模式下是一个位图（1 bit/槽，GB 级集合缩到
+/// ~0.03–0.25 GB）；键模式保留旧的 64 分片哈希集合（只出现在小数据/测试）。
+enum MergedVisited {
+    Bits(Bitset),
+    Keys(ShardedSets),
+}
+
+impl Visit for MergedVisited {
+    #[inline]
+    fn has<L: KmerLookup>(&self, lookup: &L, canon: u64) -> bool {
+        match (self, lookup.probe_slot(canon)) {
+            (Self::Bits(b), Some(sl)) => b.get(sl),
+            (Self::Bits(_), None) => false,
+            (Self::Keys(s), _) => s.contains(canon),
+        }
+    }
+
+    #[inline]
+    fn put<L: KmerLookup>(&mut self, lookup: &L, canon: u64) {
+        match self {
+            Self::Bits(b) => {
+                if let Some(sl) = lookup.probe_slot(canon) {
+                    b.set(sl);
+                }
+            }
+            Self::Keys(s) => s.insert(canon),
+        }
+    }
+}
+
+/// 把各块本地 visited 并进全局视图。并行置位/分片插入，避免串行重插大表。
+fn merge_visited<L: KmerLookup + Sync>(
+    lookup: &L,
+    parts: &[(Vec<Unitig>, VisitedSet)],
+) -> MergedVisited {
+    if slot_mode(lookup) {
+        let bits = Bitset::new(lookup.slot_count());
+        parts
+            .par_iter()
+            .for_each(|(_, v)| {
+                if let VisitedSet::Slots(s) = v {
+                    for &sl in s {
+                        bits.set(sl as usize);
+                    }
+                }
+            });
+        return MergedVisited::Bits(bits);
+    }
+    // ---- 键模式回退：分片并行插入（语义与旧实现一致） ----
+    const NSHARD: usize = 64;
+    let merge_shift = 64 - NSHARD.trailing_zeros();
+    let merge_mask = NSHARD - 1;
+    let split: Vec<Vec<Vec<u64>>> = parts
+        .par_iter()
+        .map(|(_, set)| {
+            let mut v: Vec<Vec<u64>> = (0..NSHARD).map(|_| Vec::new()).collect();
+            if let VisitedSet::Keys(s) = set {
+                for &k in s {
+                    v[shard_index(k, merge_shift, merge_mask)].push(k);
+                }
+            }
+            v
+        })
+        .collect();
+    let total: usize = parts.iter().map(|(_, v)| match v {
+        VisitedSet::Keys(s) => s.len(),
+        VisitedSet::Slots(_) => 0,
+    }).sum();
+    let shards: Vec<FxHashSet<u64>> = (0..NSHARD)
+        .into_par_iter()
+        .map(|s| {
+            let mut set = FxHashSet::with_capacity_and_hasher(total / NSHARD + 1024, Default::default());
+            for part in &split {
+                for &k in &part[s] {
+                    set.insert(k);
+                }
+            }
+            set
+        })
+        .collect();
+    MergedVisited::Keys(ShardedSets {
+        shards,
+        shift: merge_shift,
+    })
+}
+
+/// canonical k-mer 访问集，按 hash 高位分片（仅键模式的合并视图使用）。
+struct ShardedSets {
     shards: Vec<FxHashSet<u64>>,
     shift: u32,
 }
 
-impl VisitedSet {
-    fn new(nshard: usize, capacity: usize) -> Self {
-        let n = nshard.next_power_of_two().max(1);
-        let per = capacity.div_ceil(n);
-        let tz = n.trailing_zeros();
-        Self {
-            shards: (0..n)
-                .map(|_| FxHashSet::with_capacity_and_hasher(per, Default::default()))
-                .collect(),
-            // n == 1 时 shift 取 0；mask 为 0，结果恒落到第 0 片。
-            shift: if tz == 0 { 0 } else { 64 - tz },
-        }
-    }
-
+impl ShardedSets {
     #[inline]
     fn contains(&self, key: u64) -> bool {
         let i = shard_index(key, self.shift, self.shards.len() - 1);
@@ -378,7 +571,7 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
         .map(|chunk_keys| {
             // 只记 canonical k-mer（一个节点一个 bit 语义）；正/反两个朝向
             // 共享同一条目，内存和后续合并量都减半。
-            let mut visited = VisitedSet::new(1, chunk_keys.len());
+            let mut visited = VisitedSet::new_for(lookup, chunk_keys.len());
             let mut local: Vec<Unitig> = Vec::new();
             for &c in chunk_keys {
                 let rc = revcomp_key(c, k);
@@ -387,7 +580,7 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
                         v,
                         rc: if v == c { rc } else { c },
                     };
-                    if visited.contains(o.canon()) {
+                    if visited.has(lookup, o.canon()) {
                         continue;
                     }
                     let indeg = ctx.in_degree(lookup, o);
@@ -407,57 +600,17 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
         })
         .collect();
 
-    // 合并各块的 visited；块顺序与串行遍历键表的顺序一致，去重时保留首次
-    // 出现即可复现串行版本的输出顺序。
-    //
-    // 串行合并 3.7 亿 key 在真实数据上要数分钟（随机插入 GB 级哈希表）。
-    // 这里先把每块的 key 按 shard 拆开，再按 shard 并行插入：各片只有几十
-    // MB，合并延迟从分钟级降到秒级，后续 contains 的局部性也更好。
-    const NSHARD: usize = 64;
-    let merge_shift = 64 - NSHARD.trailing_zeros();
-    let merge_mask = NSHARD - 1;
-
     // 不要把容量按 k-mer 全表来估：Unitig 结构约 56 B，按全表容量会瞬间
     // 申请几十 GB 地址空间。实测 solid 3.7 亿 k-mer → 1826 万 unitig。
     let mut out: Vec<Unitig> = Vec::with_capacity(nkeys / 20 + 1024);
-    let mut sets: Vec<VisitedSet> = Vec::with_capacity(parts.len());
-    for (local, set) in parts {
+
+    // 合并各块 visited：块顺序与串行遍历键表的顺序一致，去重保留首次出现
+    // 即可复现串行版本输出顺序。槽号模式下一张位图直接承接（1 bit/槽），
+    // 旧"先拆 shard 再重插 64 片哈希集合"的 ~8 GB 瞬态被消掉。
+    let mut visited = merge_visited(lookup, &parts);
+    for (local, _) in parts {
         out.extend(local);
-        sets.push(set);
     }
-
-    let split: Vec<Vec<Vec<u64>>> = sets
-        .par_iter()
-        .map(|set| {
-            let mut v: Vec<Vec<u64>> = (0..NSHARD).map(|_| Vec::new()).collect();
-            for shard in &set.shards {
-                for &k in shard {
-                    v[shard_index(k, merge_shift, merge_mask)].push(k);
-                }
-            }
-            v
-        })
-        .collect();
-    drop(sets);
-
-    let shards: Vec<FxHashSet<u64>> = (0..NSHARD)
-        .into_par_iter()
-        .map(|s| {
-            let mut set =
-                FxHashSet::with_capacity_and_hasher(nkeys / NSHARD + 1024, Default::default());
-            for part in &split {
-                for &k in &part[s] {
-                    set.insert(k);
-                }
-            }
-            set
-        })
-        .collect();
-    drop(split);
-    let mut visited = VisitedSet {
-        shards,
-        shift: merge_shift,
-    };
 
     // ---- 环（无起点连通分量）：数量少，串行收尾 ----
     // 先用并行扫描找出未被 step1 覆盖的节点（正常就是环上的节点），再串行
@@ -467,7 +620,7 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
         .par_chunks(chunk)
         .map(|ks| {
             ks.iter()
-                .filter(|&&c| !visited.contains(c))
+                .filter(|&&c| !visited.has(lookup, c))
                 .copied()
                 .collect::<Vec<u64>>()
         })
@@ -483,7 +636,7 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
                 v,
                 rc: if v == c { rc } else { c },
             };
-            if visited.contains(o.canon()) {
+            if visited.has(lookup, o.canon()) {
                 continue;
             }
             if let Some(u) = walk_cycle(lookup, &ctx, o, &mut visited, true) {
@@ -508,7 +661,7 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
 pub(crate) fn build_unitigs_for_bucket<L: KmerLookup>(lookup: &L, k: usize) -> Vec<Unitig> {
     let ctx = Ctx::new(k);
     let keys = lookup.keys();
-    let mut visited = VisitedSet::new(1, keys.len());
+    let mut visited = VisitedSet::new_for(lookup, keys.len());
     let mut out: Vec<Unitig> = Vec::new();
     for &c in &keys {
         let rc = revcomp_key(c, k);
@@ -517,7 +670,7 @@ pub(crate) fn build_unitigs_for_bucket<L: KmerLookup>(lookup: &L, k: usize) -> V
                 v,
                 rc: if v == c { rc } else { c },
             };
-            if visited.contains(o.canon()) {
+            if visited.has(lookup, o.canon()) {
                 continue;
             }
             let indeg = ctx.in_degree(lookup, o);
@@ -540,7 +693,7 @@ pub(crate) fn build_unitigs_for_bucket<L: KmerLookup>(lookup: &L, k: usize) -> V
                 v,
                 rc: if v == c { rc } else { c },
             };
-            if visited.contains(o.canon()) {
+            if visited.has(lookup, o.canon()) {
                 continue;
             }
             if let Some(u) = walk_cycle(lookup, &ctx, o, &mut visited, false) {
@@ -552,11 +705,11 @@ pub(crate) fn build_unitigs_for_bucket<L: KmerLookup>(lookup: &L, k: usize) -> V
 }
 
 /// 从起点向右走到底；节点覆盖数/统计随路累积。
-fn walk_forward<L: KmerLookup>(
+fn walk_forward<L: KmerLookup, V: Visit>(
     lookup: &L,
     ctx: &Ctx,
     start: Oriented,
-    visited: &mut VisitedSet,
+    visited: &mut V,
 ) -> Unitig {
     let k = ctx.k;
     let mut o = start;
@@ -565,7 +718,7 @@ fn walk_forward<L: KmerLookup>(
     let mut cov_max = 0u16;
     let mut cov_sum: u64 = 0;
     let mut n_kmers: usize = 0;
-    mark_node(visited, o);
+    mark_node(visited, lookup, o);
     accumulate(
         lookup,
         o,
@@ -583,12 +736,12 @@ fn walk_forward<L: KmerLookup>(
         if ctx.in_degree(lookup, t) != 1 {
             break;
         }
-        if visited.contains(t.canon()) {
+        if visited.has(lookup, t.canon()) {
             break;
         }
         vseq.push(kmer::int_to_base(b));
         o = t;
-        mark_node(visited, o);
+        mark_node(visited, lookup, o);
         accumulate(
             lookup,
             o,
@@ -602,11 +755,11 @@ fn walk_forward<L: KmerLookup>(
     finalize(vseq, cov_min, cov_max, cov_sum, n_kmers, false, false, 0)
 }
 
-fn walk_cycle<L: KmerLookup>(
+fn walk_cycle<L: KmerLookup, V: Visit>(
     lookup: &L,
     ctx: &Ctx,
     start: Oriented,
-    visited: &mut VisitedSet,
+    visited: &mut V,
     require_closed: bool,
 ) -> Option<Unitig> {
     let k = ctx.k;
@@ -618,7 +771,7 @@ fn walk_cycle<L: KmerLookup>(
     let mut cov_sum: u64 = 0;
     let mut n_kmers: usize = 0;
     let mut closed = false;
-    mark_node(visited, o);
+    mark_node(visited, lookup, o);
     accumulate(
         lookup,
         o,
@@ -637,12 +790,12 @@ fn walk_cycle<L: KmerLookup>(
             closed = true;
             break; // 回到起点，环提取完毕
         }
-        if visited.contains(t.canon()) {
+        if visited.has(lookup, t.canon()) {
             break;
         }
         vseq.push(kmer::int_to_base(b));
         o = t;
-        mark_node(visited, o);
+        mark_node(visited, lookup, o);
         accumulate(
             lookup,
             o,
@@ -658,8 +811,8 @@ fn walk_cycle<L: KmerLookup>(
 }
 
 #[inline]
-fn mark_node(visited: &mut VisitedSet, o: Oriented) {
-    visited.insert(o.canon());
+fn mark_node<V: Visit + ?Sized, L: KmerLookup>(visited: &mut V, lookup: &L, o: Oriented) {
+    visited.put(lookup, o.canon());
 }
 
 #[inline]
