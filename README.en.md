@@ -345,11 +345,20 @@ Same dataset (PE 150, 31.34 M read pairs; reference 386 Mb / 27,381 genes),
 `--cpu 64 --k 25`, with all optional features enabled (`--max-recall
 --fill-gaps --local-assemble --alt-pseudo`):
 
-| Metric | Measured |
-|---|---|
-| Total wall clock | **19 min 43 s** (mean CPU utilization ≈ 26 cores, user CPU 29,853 s) |
-| Peak memory (VmHWM) | **55.3 GB**, reached during unitig construction; 32.0 GB at the end of k-mer counting (the k=25 count table ≈ 21.5 GB is the dominant resident cost) |
-| Stage breakdown (s) | count 281 → unitig 206 → cleanup 54 → scaffold 152 → recruitment/placement 151 → read gap-fill 110 → local assembly 188 |
+| Mode | Total wall clock | Peak memory (VmHWM) | Output equivalence |
+|---|---|---|---|
+| Baseline (v0.1, pre-read-cache) | 19 min 43 s | **55.3 GB** (during unitigs; 32.0 GB after counting) | — |
+| Default (`--read-cache ram`) | **15 min 57 s** | **43.5 GB** | all 12 frozen md5s identical ✓ |
+| Low-residency (`--read-cache disk`) | **14 min 37 s** | **34.2 GB** | all 12 frozen md5s identical ✓ |
+| Low-memory approximate (`--count-backend sketch --read-cache disk --max-mem 16G`) | 15 min 18 s | **20.4 GB** | approximate (~fp false solids, rare ±1 counts), no byte check |
+
+The counting path (exact table → Bloom-gated solid-only) and the read-cache
+form (resident → disk-streamed) are orthogonal switches; the default path
+stays **byte-reproducible**, and disk caching is actually faster (it removes
+the 11 GB buffer's allocation and first-touch cost). With the S3
+parallelization the default path re-measured 15 min 17 s / 43.4 GB; stages
+(s): count 247 → unitig 232 → cleanup 34 → scaffold 90 → target 73 → gapfill
+84 → local-asm 131 (count varies ±20% with shared-disk IO).
 
 For reference: Easy353's authors report <30 min / <10 GB per sample, but it
 processes only the 353 loci and defines the task differently, so that figure

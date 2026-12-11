@@ -305,11 +305,18 @@ C 82.2%。
 --k 25`，且开启全部可选功能（`--max-recall --fill-gaps --local-assemble
 --alt-pseudo`）：
 
-| 指标 | 实测 |
-|---|---|
-| 总墙钟 | **19 min 43 s**（平均 CPU 利用率 ≈ 26 核，user CPU 29,853 s） |
-| 峰值内存（VmHWM） | **55.3 GB**，出现在 unitig 阶段；k-mer 计数结束时为 32.0 GB（k=25 计数表 ≈ 21.5 GB 是主要常驻） |
-| 阶段拆分（s） | count 281 → unitig 206 → cleanup 54 → scaffold 152 → 招募定位 151 → reads 补洞 110 → 局部组装 188 |
+| 模式 | 总墙钟 | 峰值内存（VmHWM） | 产物一致性 |
+|---|---|---|---|
+| 基线（v0.1，read-cache 前版本） | 19 min 43 s | **55.3 GB**（unitig 期；计数结束 32.0 GB） | — |
+| 默认（`--read-cache ram`） | **15 min 57 s** | **43.5 GB** | 12 项冻结 md5 全同 ✓ |
+| 低驻留（`--read-cache disk`） | **14 min 37 s** | **34.2 GB** | 12 项冻结 md5 全同 ✓ |
+| 低内存近似（`--count-backend sketch --read-cache disk --max-mem 16G`） | 15 min 18 s | **20.4 GB** | 近似模式（solid 集合含 ≈fp 假阳性、极少数计数 ±1），不做字节对拍 |
+
+计数路径（精确表 → Bloom 门控 solid-only）与 reads 缓存形态（常驻 → 磁盘
+流式）是两组正交开关；默认路径保持**字节级可复现**，磁盘缓存反而更快（省去
+11 GB 缓冲区的分配与首触）。S3 并行化后默认路径复测 15 min 17 s / 43.4 GB，
+阶段拆分（s）：count 247 → unitig 232 → cleanup 34 → scaffold 90 → target 73
+→ gapfill 84 → local-asm 131（count 受共享盘 IO 波动约 ±20%）。
 
 参考：Easy353 作者报告每样本 <30 min / <10 GB，但其只处理 353 个位点且任务
 定义不同，与上表不构成直接对比；本表为全注释 27,381 基因 + 伪染色体 + 等位
