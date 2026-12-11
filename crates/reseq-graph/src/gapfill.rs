@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rayon::prelude::*;
 
 use reseq_common::error::CommonError;
-use reseq_kmer::counter::{for_each_read, CachedReads, ReadPair};
+use reseq_kmer::counter::{for_each_read, ReadCache, ReadPair};
 use reseq_kmer::{kmer, SeqType};
 
 use crate::target::{pack_loc, unpack_loc, RefRecord, TargetRegion};
@@ -304,11 +304,11 @@ pub fn fill_region_gaps(
     )
 }
 
-/// 复用计数阶段缓存 reads 的补洞入口，避免再次解压/解析 FASTQ。
+/// 复用计数阶段缓存 reads 的补洞入口（Ram/Disk 统一流式），避免再次解压/解析 FASTQ。
 pub fn fill_region_gaps_cached(
     regions: &mut [TargetRegion],
     refs: &[RefRecord],
-    cache: &CachedReads,
+    cache: &ReadCache,
     p: &GapFillParams,
 ) -> Result<GapFillStats, CommonError> {
     if regions.is_empty() || cache.is_empty() {
@@ -318,9 +318,8 @@ pub fn fill_region_gaps_cached(
         regions,
         refs,
         |cb| {
-            for chunk in cache.chunks() {
-                cb(chunk.as_slice());
-            }
+            // 消费者为原子累加器，批边界无关
+            cache.for_each_batch(BATCH_PAIRS, |b| cb(b));
             Ok(())
         },
         p,

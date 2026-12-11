@@ -847,6 +847,21 @@ where
     finalize(contigs, &col.links, &col.hist, p)
 }
 
+/// 流式缓存入口：按解析顺序喂 `ReadCache`（Ram 整块、Disk 顺序回读）。
+/// 批边界不影响结果（scaffold 统计为累加器；`--contigs` 复分析字节一致
+/// 测试锁定该性质），产物与 chunks 入口恒等。
+pub fn scaffold_from_pair_source(
+    contigs: &[Unitig],
+    cache: &reseq_kmer::counter::ReadCache,
+    p: &ScaffoldParams,
+) -> ScaffoldResult {
+    let mut col = Collector::new(contigs, p.k);
+    cache.for_each_batch(p.batch_size.max(1), |sub| {
+        col.process_batch(sub, p);
+    });
+    finalize(contigs, &col.links, &col.hist, p)
+}
+
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------

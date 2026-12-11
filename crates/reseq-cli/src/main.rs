@@ -17,16 +17,18 @@ use reseq_graph::cleanup::{cleanup, CleanupParams};
 use reseq_graph::output;
 use reseq_graph::protein;
 use reseq_graph::scaffold::{
-    scaffold_contigs, scaffold_from_pair_chunks, ScaffoldLink, ScaffoldParams, ScaffoldStats,
+    scaffold_contigs, scaffold_from_pair_source, ScaffoldLink, ScaffoldParams, ScaffoldStats,
 };
 use reseq_graph::stats;
 use reseq_graph::target::{self, TargetParams};
 use reseq_graph::types::Unitig;
-use reseq_kmer::counter::{count_inputs, count_pairs_cached, CountConfig, ShardedCounter};
+use reseq_kmer::counter::{
+    count_inputs, count_pairs_cached, CountConfig, ReadCache, ReadCacheMode, ShardedCounter,
+};
 use reseq_kmer::hist;
 use reseq_kmer::SeqType;
 
-use crate::args::{parse_cli, Cli, Config, CountBackend};
+use crate::args::{parse_cli, CacheChoice, Cli, Config, CountBackend};
 
 /// 高并发小分配（计数 worker、18M unitig）下比 glibc malloc 省碎片少锁竞争。
 /// `--no-default-features` 可退回系统分配器（无 C 工具链环境）。
@@ -164,7 +166,7 @@ struct Assembly {
     scaf_lens: Vec<u64>,
     scaf_links: Vec<ScaffoldLink>,
     /// PE FASTQ 在计数阶段已解码的 reads；保留给 scaffolding 与 P0/P1 复用。
-    reads: Option<reseq_kmer::counter::CachedReads>,
+    reads: Option<ReadCache>,
 }
 
 /// 产物路径：OUT 若为目录（存在为目录或以 '/' 结尾）→ 目录内固定名；否则作为前缀。
@@ -330,27 +332,51 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
     eprintln!("[reseq2gene] 输入文件 {} 个", paths.len());
 
     // ---- 2. 计数 ----
-    // PE 输入且左右文件数一致时，成对读入并把解码后的 reads 缓存下来，
-    // scaffolding 直接复用 → 整份 FASTQ 只解压/解析一次。
-    let paired_cache = !cfg.no_read_cache
+    // PE 输入且左右文件数一致时，成对读入并按 --read-cache 形态缓存解码后的
+    // reads（ram 常驻 / disk 流式写盘），scaffolding/补洞/局部组装直接复用
+    // → 整份 FASTQ 只解压/解析一次。
+    let choice = if cfg.no_read_cache {
+        CacheChoice::None
+    } else {
+        cfg.read_cache
+    };
+    let cache_dir = cfg.temp_dir.clone().unwrap_or_else(|| {
+        art.fasta
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf()
+    });
+    let mode = match choice {
+        CacheChoice::Auto | CacheChoice::Ram => ReadCacheMode::Ram,
+        CacheChoice::Disk => ReadCacheMode::Disk(cache_dir.clone()),
+        CacheChoice::None => ReadCacheMode::None,
+    };
+    let paired_cache = !matches!(mode, ReadCacheMode::None)
         && matches!(cfg.seq_type, SeqType::Fq)
         && !cfg.right.is_empty()
         && cfg.right.len() == cfg.left.len();
-    let (counter, mut cached_reads): (ShardedCounter, Option<reseq_kmer::counter::CachedReads>) =
-        if paired_cache {
-            let (c, r) = count_pairs_cached(
-                &CountConfig {
-                    paths: &[],
-                    seq_type: cfg.seq_type,
-                    k: cfg.k,
-                    threads: cfg.cpu,
-                },
-                &cfg.left,
-                &cfg.right,
-            )?;
-            eprintln!("[reseq2gene] reads 缓存 {} 对（供 scaffolding 复用）", r.len());
-            (c, Some(r))
-        } else {
+    let (counter, mut cached_reads): (ShardedCounter, Option<ReadCache>) = if paired_cache {
+        let (c, r) = count_pairs_cached(
+            &CountConfig {
+                paths: &[],
+                seq_type: cfg.seq_type,
+                k: cfg.k,
+                threads: cfg.cpu,
+            },
+            &cfg.left,
+            &cfg.right,
+            &mode,
+        )?;
+        let where_ = match choice {
+            CacheChoice::Disk => format!("disk 流式，目录 {}", cache_dir.display()),
+            _ => "RAM".into(),
+        };
+        if let Some(cache) = &r {
+            eprintln!("[reseq2gene] reads 缓存 {} 对（{where_}，供后续复用）", cache.len());
+        }
+        (c, r)
+    } else {
             let counter: ShardedCounter = count_inputs(&CountConfig {
                 paths: &paths,
                 seq_type: cfg.seq_type,
@@ -456,7 +482,7 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
             batch_size: 4096,
         };
         let res = if let Some(reads) = &cached_reads {
-            scaffold_from_pair_chunks(&unitigs, reads.chunks(), &sp)
+            scaffold_from_pair_source(&unitigs, reads, &sp)
         } else {
             scaffold_contigs(&unitigs, &cfg.left, &cfg.right, &sp)?
         };

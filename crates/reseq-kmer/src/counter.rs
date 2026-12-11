@@ -357,6 +357,178 @@ impl CachedReads {
     }
 }
 
+/// 计数阶段解析出的 reads 复用源。`Ram` 常驻（~2×bases+开销）；`Disk` 流式
+/// 回读，峰值内存换一次顺序写/多轮顺序读（对 scaffold/gapfill/local-asm 的
+/// 消费者语义完全一致：同一解析顺序、批次边界无关）。Drop 即删临时文件。
+pub enum ReadCache {
+    Ram(CachedReads),
+    Disk(DiskCache),
+}
+
+impl ReadCache {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Ram(c) => c.len(),
+            Self::Disk(d) => d.npairs as usize,
+        }
+    }
+    /// 按解析顺序把 pairs 分批喂给 `f`。`want_batch` 只是缓冲粒度提示
+    /// （消费者统计与批序无关：顺序保持即可，见 scaffold 的
+    /// `--contigs` 复分析字节一致测试）。
+    pub fn for_each_batch(&self, want_batch: usize, mut f: impl FnMut(&[ReadPair])) {
+        let cap = want_batch.max(1024);
+        match self {
+            Self::Ram(c) => {
+                if cap >= 4096 {
+                    // 与历史行为一致：整块直接喂，避免多余拷贝视图
+                    for ch in c.chunks() {
+                        f(ch);
+                    }
+                } else {
+                    for ch in c.chunks() {
+                        for sub in ch.chunks(cap) {
+                            f(sub);
+                        }
+                    }
+                }
+            }
+            Self::Disk(d) => d.stream(cap, &mut f),
+        }
+    }
+}
+
+/// 二进制磁盘缓存：`[u64 npairs][u32 magic]` + 逐对 `[u32 la][u32 lb][a][b]`。
+/// 写入由计数循环驱动（`DiskCacheWriter`），读取按写入顺序流式重放。
+pub struct DiskCache {
+    path: std::path::PathBuf,
+    npairs: u64,
+}
+
+impl DiskCache {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+    fn stream(&self, batch: usize, f: &mut dyn FnMut(&[ReadPair])) {
+        use std::io::{BufReader, Read};
+        let file = std::fs::File::open(&self.path)
+            .unwrap_or_else(|e| panic!("读缓存 {} 失败: {e}", self.path.display()));
+        let mut r = BufReader::with_capacity(1 << 20, file);
+        let mut hdr = [0u8; 12];
+        r.read_exact(&mut hdr).expect("缓存头部不完整");
+        let npairs = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        assert_eq!(&hdr[8..12], &MAGIC.to_le_bytes(), "缓存魔数不匹配");
+        let mut la = [0u8; 4];
+        let mut lb = [0u8; 4];
+        let mut buf: Vec<ReadPair> = Vec::with_capacity(batch);
+        for _ in 0..npairs {
+            r.read_exact(&mut la).expect("缓存截断（A 长度）");
+            r.read_exact(&mut lb).expect("缓存截断（B 长度）");
+            let (na, nb) = (
+                u32::from_le_bytes(la) as usize,
+                u32::from_le_bytes(lb) as usize,
+            );
+            let mut a = vec![0u8; na];
+            let mut b = vec![0u8; nb];
+            r.read_exact(&mut a).expect("缓存截断（A 序列）");
+            r.read_exact(&mut b).expect("缓存截断（B 序列）");
+            buf.push((a.into_boxed_slice(), b.into_boxed_slice()));
+            if buf.len() >= batch {
+                f(&buf);
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            f(&buf);
+        }
+    }
+}
+
+impl Drop for DiskCache {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+const MAGIC: u32 = 0x5253_4332; // "RSC2"
+
+/// 流式写盘器：先写 `path.tmp`，`finish` 后 rename 生效；未 finish 即丢弃时
+/// 删除半截文件。计数线程串行调用（与 Ram chunks 的写入点一致）。
+pub struct DiskCacheWriter {
+    tmp: std::path::PathBuf,
+    final_path: std::path::PathBuf,
+    w: Option<std::io::BufWriter<std::fs::File>>,
+    npairs: u64,
+}
+
+impl DiskCacheWriter {
+    /// 在 `dir` 下建缓存文件（文件名带 pid 防并发互踩）；同名旧残留先删除。
+    pub fn create(dir: &std::path::Path) -> Result<Self, CommonError> {
+        std::fs::create_dir_all(dir)?;
+        let stem = format!(
+            "reseq_reads_{}_{:x}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        );
+        let tmp = dir.join(format!("{stem}.tmp"));
+        let final_path = dir.join(stem);
+        let _ = std::fs::remove_file(&final_path);
+        let _ = std::fs::remove_file(&tmp);
+        let mut file = std::fs::File::create(&tmp)?;
+        // 占位头（长度回填在 finish 中 seek 完成，避免整文件回写）
+        use std::io::Write;
+        file.write_all(&0u64.to_le_bytes())?;
+        file.write_all(&MAGIC.to_le_bytes())?;
+        Ok(Self {
+            tmp: tmp.clone(),
+            final_path,
+            w: Some(std::io::BufWriter::with_capacity(1 << 20, file)),
+            npairs: 0,
+        })
+    }
+    pub fn push_batch(&mut self, batch: &[ReadPair]) -> Result<(), CommonError> {
+        use std::io::Write;
+        let w = self.w.as_mut().expect("writer already finished");
+        for (a, b) in batch {
+            w.write_all(&(a.len() as u32).to_le_bytes())?;
+            w.write_all(&(b.len() as u32).to_le_bytes())?;
+            w.write_all(a)?;
+            w.write_all(b)?;
+            self.npairs += 1;
+        }
+        Ok(())
+    }
+    pub fn finish(mut self) -> Result<DiskCache, CommonError> {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut w = self.w.take().unwrap();
+        w.flush()?;
+        let mut f = w.into_inner().map_err(|e| CommonError::Io(e.into_error()))?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&self.npairs.to_le_bytes())?;
+        f.write_all(&MAGIC.to_le_bytes())?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&self.tmp, &self.final_path)?;
+        Ok(DiskCache {
+            path: std::mem::take(&mut self.final_path),
+            npairs: self.npairs,
+        })
+    }
+}
+
+impl Drop for DiskCacheWriter {
+    fn drop(&mut self) {
+        if self.w.is_some() {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
 enum Msg {
     Batch(Arc<Vec<ReadPair>>),
     Finish,
@@ -621,71 +793,89 @@ pub fn count_inputs(cfg: &CountConfig<'_>) -> Result<ShardedCounter, CommonError
     Ok(workers.finish())
 }
 
-/// 成对读入 + 分片计数，同时缓存解码 reads 供 scaffolding 复用。
-/// 这样整份 FASTQ 只解压/解析一次。
+/// reads 缓存形态（`--read-cache`）；auto 解析后总落到三者之一。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadCacheMode {
+    None,
+    Ram,
+    /// 计数流同时写盘到该目录（消费者阶段流式回读）
+    Disk(std::path::PathBuf),
+}
+
+/// 成对读入 + 分片计数，同时按 `mode` 缓存解码 reads 供后续复用。
+/// 整份 FASTQ 只解压/解析一次；Disk 模式把同一解析顺序写入临时文件，
+/// scaffold/gapfill/local-asm 流式回读，不再常驻内存。消费者语义与 Ram
+/// 完全一致：喂送顺序相同，批边界对观测无影响（scaffold 已有
+/// `--contigs` 复分析字节一致测试锁定该性质）。
 pub fn count_pairs_cached(
     cfg: &CountConfig<'_>,
     left: &[PathBuf],
     right: &[PathBuf],
-) -> Result<(ShardedCounter, CachedReads), CommonError> {
+    mode: &ReadCacheMode,
+) -> Result<(ShardedCounter, Option<ReadCache>), CommonError> {
     if left.len() != right.len() {
         return Err(CommonError::Param(
             "count_pairs_cached: --left 与 --right 文件数不一致".into(),
         ));
     }
     let n = cfg.threads.max(1);
+    let mut dw = match mode {
+        ReadCacheMode::Disk(dir) => Some(DiskCacheWriter::create(dir)?),
+        _ => None,
+    };
     let mut chunks: Vec<Arc<Vec<ReadPair>>> = Vec::new();
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BATCH_SEQS);
+    let mut workers = if n > 1 { Some(ShardWorkers::new(n, cfg.k)) } else { None };
+    let mut single = if n == 1 { Some(CompactCounter::new()) } else { None };
 
-    if n == 1 {
-        let mut c = CompactCounter::new();
-        let mut flush = |batch: &mut Vec<ReadPair>,
-                         chunks: &mut Vec<Arc<Vec<ReadPair>>>|
-         -> Result<(), CommonError> {
+    {
+        let mut flush = |batch: &mut Vec<ReadPair>| -> Result<(), CommonError> {
             if batch.is_empty() {
                 return Ok(());
             }
+            if let Some(w) = dw.as_mut() {
+                w.push_batch(batch)?;
+            }
             let b = Arc::new(std::mem::take(batch));
-            for (s1, s2) in b.iter() {
-                for seq in [s1.as_ref(), s2.as_ref()] {
-                    for_each_kmer(seq, cfg.k, |x| c.add(x));
+            if let Some(ws) = workers.as_mut() {
+                ws.send(&b)?;
+            } else {
+                let c = single.as_mut().unwrap();
+                for (s1, s2) in b.iter() {
+                    for seq in [s1.as_ref(), s2.as_ref()] {
+                        for_each_kmer(seq, cfg.k, |x| c.add(x));
+                    }
                 }
             }
-            chunks.push(b);
+            if matches!(mode, ReadCacheMode::Ram) {
+                chunks.push(b);
+            }
             Ok(())
         };
         read_pairs(left, right, cfg.seq_type, |pair| {
             batch.push(pair);
             if batch.len() >= BATCH_SEQS {
-                flush(&mut batch, &mut chunks)?;
+                flush(&mut batch)?;
             }
             Ok(())
         })?;
-        flush(&mut batch, &mut chunks)?;
-        return Ok((ShardedCounter::from_single(c), CachedReads { chunks }));
+        flush(&mut batch)?;
     }
 
-    let workers = ShardWorkers::new(n, cfg.k);
-    let flush = |batch: &mut Vec<ReadPair>,
-                 chunks: &mut Vec<Arc<Vec<ReadPair>>>|
-     -> Result<(), CommonError> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let b = Arc::new(std::mem::take(batch));
-        workers.send(&b)?;
-        chunks.push(b);
-        Ok(())
+    let counter = match workers {
+        Some(ws) => ws.finish(),
+        None => ShardedCounter::from_single(single.take().unwrap()),
     };
-    read_pairs(left, right, cfg.seq_type, |pair| {
-        batch.push(pair);
-        if batch.len() >= BATCH_SEQS {
-            flush(&mut batch, &mut chunks)?;
+    let cache = match mode {
+        ReadCacheMode::Ram => Some(ReadCache::Ram(CachedReads { chunks })),
+        ReadCacheMode::Disk(_) => Some(ReadCache::Disk(dw.take().unwrap().finish()?)),
+        ReadCacheMode::None => {
+            let _ = chunks;
+            let _ = dw;
+            None
         }
-        Ok(())
-    })?;
-    flush(&mut batch, &mut chunks)?;
-    Ok((workers.finish(), CachedReads { chunks }))
+    };
+    Ok((counter, cache))
 }
 
 #[cfg(test)]

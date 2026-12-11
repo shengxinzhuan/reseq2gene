@@ -12,6 +12,19 @@ pub enum CountBackend {
     Bucket,
 }
 
+/// `--read-cache`：计数阶段解码 reads 的复用形态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheChoice {
+    /// 目前落到 ram；S2 起会按 --max-mem 自动选 disk
+    Auto,
+    /// 全部常驻内存（最快）
+    Ram,
+    /// 流式写盘到 --temp-dir，消费者按解析序回读（省 ~11 GB 峰值）
+    Disk,
+    /// 不缓存，各阶段各自重读 FASTQ
+    None,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub left: Vec<PathBuf>,
@@ -35,6 +48,10 @@ pub struct Config {
     /// 不缓存解码后的 PE reads：count/scaffold/补洞/局部组装各自流式重读，
     /// 峰值内存少 ~11 GB（实测数据），代价是多次解压。
     pub no_read_cache: bool,
+    /// reads 缓存形态；`--no-read-cache` 等价 `--read-cache none`
+    pub read_cache: CacheChoice,
+    /// Disk 缓存文件目录（默认与产物同目录，用完自动删除）
+    pub temp_dir: Option<PathBuf>,
     pub insert: Option<f64>,
     pub insert_sd: Option<f64>,
     pub scaffold_min_support: u32,
@@ -113,6 +130,8 @@ impl Default for Config {
             count_backend: CountBackend::Auto,
             no_scaffold: false,
             no_read_cache: false,
+            read_cache: CacheChoice::Auto,
+            temp_dir: None,
             insert: None,
             insert_sd: None,
             scaffold_min_support: 3,
@@ -264,8 +283,12 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --min-cov auto|INT solid k-mer 最低计数（默认 auto=直方图谷底）
   --cpu INT          线程数（默认全部可用核）
   --max-mem SIZE     内存护栏，如 24G / 8000M（默认不限制）
-  --no-read-cache    不缓存解码 reads（省 ~11 GB 峰值；scaffold/补洞/局部组装
-                     各自重读 FASTQ，速度变慢）
+  --read-cache auto|ram|disk|none
+                     解码 reads 复用方式（默认 ram 常驻）：disk=流式写盘按序
+                     回读，省 ~11 GB 峰值（需临时空间 ≈reads 碱基总量，用完
+                     自动删除）；none=各阶段各自重读 FASTQ（慢）。
+                     --no-read-cache 等价 none
+  --temp-dir DIR     disk 缓存目录（默认与产物同目录）
   --bucket-bits INT  minimizer 长度 ℓ（默认 8；桶数 ~4^ℓ）
   --count-backend auto|memory|bucket
                      auto: 内存表；bucket: 分桶路径（大规模数据）
@@ -510,6 +533,21 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             }
             "--no-scaffold" => cfg.no_scaffold = true,
             "--no-read-cache" => cfg.no_read_cache = true,
+            "--read-cache" => {
+                let v = next_val("--read-cache")?;
+                cfg.read_cache = match v.as_str() {
+                    "auto" => CacheChoice::Auto,
+                    "ram" => CacheChoice::Ram,
+                    "disk" => CacheChoice::Disk,
+                    "none" => CacheChoice::None,
+                    other => {
+                        return Err(ParseError(format!(
+                            "--read-cache 需要 auto|ram|disk|none: {other}"
+                        )))
+                    }
+                };
+            }
+            "--temp-dir" => cfg.temp_dir = Some(PathBuf::from(next_val("--temp-dir")?)),
             "--contigs" => cfg.contigs = Some(PathBuf::from(next_val("--contigs")?)),
             "--links" => cfg.links = Some(PathBuf::from(next_val("--links")?)),
             "--insert" => {

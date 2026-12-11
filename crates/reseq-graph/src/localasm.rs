@@ -24,8 +24,11 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use reseq_common::error::CommonError;
-use reseq_kmer::counter::{for_each_read, CachedReads, CompactCounter, ReadPair};
+use reseq_kmer::counter::{for_each_read, CompactCounter, ReadCache, ReadPair};
 use reseq_kmer::{kmer, SeqType};
+
+/// 分箱/回读的批量大小（条读段对）
+pub(crate) const BIN_BATCH: usize = 8192;
 
 use crate::builder::{build_unitigs_for_bucket, revcomp_seq, SolidView};
 use crate::target::{pack_loc, unpack_loc, RefRecord, TargetRegion};
@@ -512,7 +515,6 @@ pub fn local_assemble_regions(
     if regions.is_empty() || left.is_empty() {
         return Ok(LocalAsmStats::default());
     }
-    const BIN_BATCH: usize = 8192;
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BIN_BATCH);
     local_assemble_core(regions, refs, tmp_dir, p, |cb| {
         for_each_read(left, right, seq_type, |a, b| {
@@ -529,11 +531,11 @@ pub fn local_assemble_regions(
     })
 }
 
-/// 复用计数阶段缓存 reads 的局部组装入口，避免再次解压/解析 FASTQ。
+/// 复用计数阶段缓存 reads 的局部组装入口（Ram/Disk 统一流式）。
 pub fn local_assemble_regions_cached(
     regions: &mut [TargetRegion],
     refs: &[RefRecord],
-    cache: &CachedReads,
+    cache: &ReadCache,
     tmp_dir: &Path,
     p: &LocalAsmParams,
 ) -> Result<LocalAsmStats, CommonError> {
@@ -541,9 +543,8 @@ pub fn local_assemble_regions_cached(
         return Ok(LocalAsmStats::default());
     }
     local_assemble_core(regions, refs, tmp_dir, p, |cb| {
-        for chunk in cache.chunks() {
-            cb(chunk.as_slice());
-        }
+        // 分箱为顺序追加，批边界无关
+        cache.for_each_batch(BIN_BATCH, |b| cb(b));
         Ok(())
     })
 }
