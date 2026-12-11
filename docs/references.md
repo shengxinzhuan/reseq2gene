@@ -120,6 +120,33 @@
   翻译入索引，因此跨外显子连接处的肽段不参与锚定（不影响坐标正确性，
   只降低一点灵敏度）。
 
+### dupscan：串联/邻位重复的 gang 归并（`--dup-groups`）
+
+> Broder AZ. **On the resemblance and containment of documents.** *Proceedings of
+> SEQS*. 1997. doi:[10.1109/SEQUEN.1997.66690](https://doi.org/10.1109/SEQUEN.1997.66690)
+>
+> Ondov MR, Treangen TJ, Melsted P, et al. **Mash: fast genome and metagenome
+> distance estimation using MinHash.** *Genome Biology*. 2016;17:132.
+> doi:[10.1186/s13059-016-0997-x](https://doi.org/10.1186/s13059-016-0997-x)
+>
+> Tang H, Fang X, Shen Y, Wang J, et al. **MCScanX: a toolkit for detection and
+> evolutionary analysis of gene synteny and collinearity.** *NAR*. 2012;40:e49.
+> doi:[10.1093/nar/gkr1293](https://doi.org/10.1109…1293)
+
+- 采用：MinHash（bottom-k 哈希集合）作为基因级相似度的定容签名（Mash/
+  sourmash 一系的"每序列小草图"思想），以及"邻近窗口内比较"这一串联/邻位
+  重复定义的操作性收窄——tandem/proximal 本身以坐标邻近为前提，全范围两两
+  比较既无必要也违背定义。
+- 未采用：all-vs-all ANI/比对矩阵；MCScanX/jcvi 式共线性图（那是**远端**
+  旁系同源的后端，见 D4 计划，产出同一 TSV 契约接入）。内部后端只用 DNA
+  k-mer 签名，不建蛋白树——串联拷贝的分歧小，17-mer 足矣；更高分歧的家族
+  扩张由外部共线性后端负责。
+- 连通分量成组用并查集 + 凸包域；Jaccard 阈值 0.35 在 2–3% 分歧 × k=17 的
+  理论值附近（单拷贝签名对祖先的 J≈0.6，拷贝间 ≈0.43），单测锁定。
+- 堆回（pile-back）不做重比对：拷贝间 indel 会破坏无锚平移的保真度，堆回只
+  填 N 且冲突位点保留直接证据，全部记账暴露给 manifest（`dup_share`），把
+  "共享共识"这一近似如实交给下游而非隐藏。
+
 ### Minimap2（种子-链式比对，作为定位思路参考）
 
 > Li H. **Minimap2: pairwise alignment for nucleotide sequences.**

@@ -613,16 +613,19 @@ fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
         tandem_bp: cfg.tandem_bp,
     };
     let (groups, st) = reseq_graph::dupscan::scan(&refs, &cds, &p);
+    let mut dropped = 0usize;
+    let groups = reseq_graph::dupscan::resolve_members_to_genes(&cfg.gff, &groups, &mut dropped)?;
     reseq_graph::dupscan::write_groups(&cfg.output, &groups)?;
     eprintln!(
-        "[reseq2gene] dupscan: {} 基因（签名跳过 {}），{} 条边 → {} 个 gang（tandem {} / proximal {}），涉及 {} 基因；{:.2}s → {}",
+        "[reseq2gene] dupscan: {} 基因（签名跳过 {}），{} 条边 → {} 个 gang（tandem {} / proximal {}），涉及 {} 基因（transcript→gene 去重丢弃 {} 组）；{:.2}s → {}",
         st.genes,
         st.genes_skipped_short,
         st.edges,
-        st.groups,
-        st.tandem_groups,
-        st.proximal_groups,
-        st.grouped_genes,
+        groups.len(),
+        groups.iter().filter(|g| g.class == reseq_graph::dupscan::DupClass::Tandem).count(),
+        groups.iter().filter(|g| g.class == reseq_graph::dupscan::DupClass::Proximal).count(),
+        groups.iter().map(|g| g.members.len()).sum::<usize>(),
+        dropped,
         t0.elapsed().as_secs_f64(),
         cfg.output.display(),
     );
@@ -676,6 +679,23 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         let (regions, skipped) = target::build_regions(&genes, &refs, cfg.flank);
         let cds = protein::parse_cds(gff_path)?;
         eprintln!("[reseq2gene] CDS 记录 {} 条（蛋白招募）", cds.len());
+        // --dup-groups：把串联/邻位重复的 gene 区并为 gang 域（共识一次，堆回各成员）
+        let (regions, dup_ann) = match &cfg.dup_groups {
+            Some(path) => {
+                let groups = reseq_graph::dupscan::read_groups(path)?;
+                let (regs, ann) = target::merge_gang_regions(&regions, &groups, &refs);
+                eprintln!(
+                    "[reseq2gene] dup-groups: {} 组应用（吸收非成员 region {}），region {} → {}，成员定位失败 {}（域级共识 + N-only 堆回）",
+                    ann.merge.groups_applied,
+                    ann.merge.absorbed_regions,
+                    ann.merge.regions_in,
+                    ann.merge.regions_out,
+                    ann.unresolved_members,
+                );
+                (regs, Some(ann))
+            }
+            None => (regions, None),
+        };
         let mut tp = TargetParams::defaults();
         tp.seed_k = cfg.target_seed_k;
         tp.flank = cfg.flank;
@@ -699,6 +719,7 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
         let mut res =
             target::extract_targets_with_links(&unitigs, &refs, regions, &cds, &scaf_links, &tp);
+        res.dup = dup_ann;
         res.stats.genes_skipped_unknown_seqid = skipped;
         log_stage(&mut t, "target");
         let (read_left, read_right): (&[std::path::PathBuf], &[std::path::PathBuf]) =
@@ -805,6 +826,14 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
                     ls.regions_filled
                 );
             }
+        }
+        if res.dup.is_some() {
+            let bs = target::gang_backfill(&mut res);
+            log_stage(&mut t, "dup-backfill");
+            eprintln!(
+                "[reseq2gene] dup 堆回: 借共识基因={} 填补={} bp regions={}（只填 N，manifest dup_share=shared）",
+                bs.genes_filled, bs.filled_bp, bs.regions_touched
+            );
         }
         let frac = if res.stats.total_region_bp == 0 {
             0.0

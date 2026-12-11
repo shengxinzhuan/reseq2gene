@@ -54,11 +54,13 @@ doi:[10.1093/molbev/msac261](https://doi.org/10.1093/molbev/msac261),
 只要"353 个标记做系统发育"，Easy353 更轻更专；要"参考坐标下的样本特异基因
 结构"，是本工具解决的问题。
 
-软件分两步，其中第二步是**可选**的：
+软件分两步，其中后两步是**可选**的：
 
 1. **assembly** — 用 reads 构建 contig，并通过参考唯一 k-mer / 蛋白锚点把
    contig 定位到参考基因区，输出基因区序列与伪染色体；
-2. **predict（可选，不默认推荐）** — 用参考中保守且在样本中完整的基因座训练
+2. **dupscan（可选预处理）** — 扫描参考注释里的串联/邻位重复基因，输出分组
+   契约，供 `assembly --dup-groups` 做 gang 级共识（见下文）；
+3. **predict（可选，不默认推荐）** — 用参考中保守且在样本中完整的基因座训练
    样本特异 Augustus 模型，再预测整条伪基因组，得到 `predictions.gff3` /
    `.gtf`。这是**无 GPU、又需要较准基因结构**时的取道；有 GPU 请直接把
    `target_pseudo.fa` 交给 ANNEVO / Helixer / Tiberius 等深度学习方法，只求
@@ -67,6 +69,8 @@ doi:[10.1093/molbev/msac261](https://doi.org/10.1093/molbev/msac261),
 ```bash
 reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] \
     --ref near_species.fa --gff near_species.gff3 -o out
+reseq2gene dupscan  --ref near_species.fa --gff near_species.gff3 -o groups.tsv  # 可选
+reseq2gene assembly ... --dup-groups groups.tsv -o out                            # 用分组建 gang 域
 reseq2gene predict out --ref-gff near_species.gff3   # 可选
 ```
 
@@ -164,9 +168,46 @@ out.assembly_stats.json         contig/scaffold 统计
 | `--pseudo-mode chrom\|region` | 伪染色体组织方式（默认 chrom，坐标=参考坐标+pad） |
 | `--pseudo-pad INT` | 伪染色体首尾 N 长度，默认 1000 |
 | `--alt-pseudo` | 额外输出第二套等位伪染色体 |
+| `--dup-groups TSV` | 串联/邻位重复分组（`dupscan` 产物）：同组基因并为一个共识域再堆回 |
 
 `--contigs FASTA` 可跳过重新构建 contig，直接载入已有 `out.contigs.fa` 重跑
 基因区提取；`--links TSV` 用于恢复 PE 连接。
+
+## 串联/邻位重复：dupscan + --dup-groups
+
+参考注释里挨得很近的近同拷贝（串联三拷贝、隔壁一个复制基因这类）会让逐位点
+各自投票的画布出问题：两个拷贝的锚点证据几乎相同，同一位点收到两版"都对"的
+碱基 → 多数不过半就填 N、假杂合位点暴涨，等位清理还会把真旁系当冗余 purged
+掉。`dupscan` + `--dup-groups` 的解法是**先归并再招募、招募完堆回**：
+
+```bash
+reseq2gene dupscan --ref ref.fa --gff ref.gff3 -o groups.tsv
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
+    --dup-groups groups.tsv -o out
+```
+
+- **dupscan**（内部后端，确定性，无外部依赖）：GFF CDS 聚成基因 → canonical
+  DNA k-mer（默认 17，容忍 2–3% 分歧）bottom-32 MinHash 签名 → 只在"同染色体
+  + 邻近窗口（10 基因 / 500 kb）"内两两比较 Jaccard → 连通分量成 gang，间隙
+  ≤ 50 kb 记 tandem 否则 proximal；成员沿注释层级解析回 gene 名。全基因组
+  远端共线性不在内部后端范围（可挂 jcvi 之类外部后端产出同契约文件）。
+- **消费**：gang 成员的基因区在参考坐标上并为一个凸包域画布（为保持 k-mer
+  全局唯一计数，与域相交的邻居区一并吸入、照常输出但不算成员）；投影、补洞、
+  局部组装都在域级做，各成员照常切片，坐标体系不变。全部结束后再做一次**堆
+  回**：覆盖最足成员的基因体共识按 5' 锚定平移、只填 N 地复制给覆盖不足的兄
+  弟——不重比对，indels 造成的错位停在 N，manifest 用 `dup_group` /
+  `dup_share`（direct / shared / none）如实记录每个基因的序列来源。
+
+实测（Ref-A 参考 386 Mb / 27,381 基因，同一 PE150 数据，`--cpu 64` 全功能）：
+dupscan 耗时 **1.5 s / 524 MB**，检出 **368 个 gang（tandem 317 / proximal
+51）涉及 795 个基因（3.0%）**。开启 `--dup-groups` 后总墙钟 **14 min 41 s /
+43.3 GB**（默认路径守护轮 15 min 04 s，12 项冻结 md5 **全同 ✓**）：region
+7,060 → 6,811（吸收邻居区 67），placements **+17,512**（近同拷贝区不再因跨
+拷贝歧义丢锚），覆盖总量 **+2.51 Mb**；成员基因 `full` 467 → **586**、
+`missing` 28 → **15**，覆盖合计 **+84,815 bp（+5.3%）**，堆回为 **359 个成员
+借得 140,216 bp 共识**（`dup_share=shared`）。局外 26,586 行中 778 行（2.9%）
+覆盖变化 ±1 bp～数百 bp 不等——来自吸收区共画布与 contig 跨域择优的正常重
+分配；`purged`/`het` 微升属 gang 级相位与同组豁免（D3）处理范围。
 
 ## 第二步：predict（可选）
 
@@ -329,7 +370,10 @@ C 82.2%。
 - 只覆盖参考能够引导到的编码区；参考外的区域不在输出中。
 - 伪基因组中未被 reads 覆盖的位置仍是 N，对应基因可能只有部分序列。
 - 只训练/预测 CDS，不预测 UTR；没有 RNA-seq，剪接位点由训练集和序列决定。
-- 低复杂度/串联重复区缺少区内唯一 k-mer，可能无法锚定或被保守地跳过。
+- 低复杂度/串联重复区缺少区内唯一 k-mer，可能无法锚定或被保守地跳过；
+  `dupscan` + `--dup-groups` 可缓解注释内可检出的串联/邻位拷贝（远端共线性
+  需外部后端）。堆回共享的是 gang 共识——拷贝间真实存在的差异（不同拷贝已
+  走上不同功能轨迹）无法从短 reads 分相，manifest 以 `dup_share=shared` 标记。
 - 参考与样本间的大片段重排/倒位不建模，contig 只会放到参考对应位置。
 
 ## 目录
@@ -338,8 +382,8 @@ C 82.2%。
 crates/reseq-common   FASTA/FASTQ、gzip 嗅探、计时/内存统计
 crates/reseq-kmer     k-mer 编码、canonical、minimizer、计数器、直方图
 crates/reseq-graph    contig 构建、清理、scaffolding、参考引导基因区提取、
-                      蛋白招募（protein）、等位处理、输出
-crates/reseq-cli      reseq2gene CLI：assembly 流水线 + predict 调度
+                      蛋白招募（protein）、等位处理、重复扫描（dupscan）、输出
+crates/reseq-cli      reseq2gene CLI：assembly 流水线 + dupscan + predict 调度
 scripts/              读段模拟、contig/scaffold/target 评估
 scripts/predict_genes.py   Augustus 保守训练集筛选、训练、全伪基因组预测
 scripts/eval_prediction.py 预测 GFF 与参考注释的 gffcompare 评估

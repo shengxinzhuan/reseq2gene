@@ -315,8 +315,8 @@ pub fn scan(refs: &[RefRecord], cds: &[Cds], p: &DupParams) -> (Vec<DupGroup>, D
 /// #dup-groups v1
 /// group_id<TAB>seqid<TAB>lo<TAB>hi<TAB>class<TAB>min_sim<TAB>members(comma)
 /// ```
-/// members 用 CDS 的 parent 名（transcript id）；消费端按 GFF 层级映射回
-/// 基因（assembly 区域以 gene 特征定义）。
+/// members 为 `resolve_members_to_genes` 解析后的 gene 显示名（扁平注释时为
+/// CDS parent 原名）——即 assembly `target::parse_gff` 使用的同一套名字。
 pub fn write_groups(path: &Path, groups: &[DupGroup]) -> Result<(), CommonError> {
     let mut w = std::io::BufWriter::new(file_create_with_parent(path)?);
     writeln!(w, "#dup-groups v1")?;
@@ -381,6 +381,87 @@ pub fn read_groups(path: &Path) -> Result<Vec<DupGroup>, CommonError> {
             min_sim: f[5].parse().unwrap_or(0.0),
             members: f[6].split(',').map(|s| s.to_string()).collect(),
         });
+    }
+    Ok(out)
+}
+
+/// 把组内 transcript 名解析回 gene 名（写产物前调用）：
+/// 沿 GFF 层级 CDS parent(mRNA) → mRNA Parent(gene) → gene 显示名
+/// （`Name`/`gene_name`/`gene`/`ID`，与 `target::parse_gff` 同优先级）。
+/// 解析不到（扁平注释）时保留原名；同 gene 的多 transcript 去重；
+/// 去重后 <2 成员的组丢弃。输出按坐标序重排并重新编号。
+pub fn resolve_members_to_genes(
+    gff_path: &Path,
+    groups: &[DupGroup],
+    dropped: &mut usize,
+) -> Result<Vec<DupGroup>, CommonError> {
+    use crate::target::parse_attrs;
+    use std::io::Read;
+    let mut text = String::new();
+    reseq_common::io_util::open_maybe_gz(gff_path)?.read_to_string(&mut text)?;
+    // transcript id -> gene id；gene id -> 显示名
+    let mut tx2gene: HashMap<String, String> = HashMap::new();
+    let mut gene_disp: HashMap<String, String> = HashMap::new();
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 9 {
+            continue;
+        }
+        let attrs = parse_attrs(f[8]);
+        let id = match attrs.get("ID") {
+            Some(v) => v.as_str(),
+            None => continue,
+        };
+        match f[2] {
+            "gene" => {
+                let disp = ["Name", "gene_name", "gene", "ID"]
+                    .iter()
+                    .find_map(|k| attrs.get(*k).map(|s| s.replace(char::is_whitespace, "_")))
+                    .unwrap_or_else(|| id.to_string());
+                gene_disp.insert(id.to_string(), disp);
+            }
+            "mRNA" | "transcript" => {
+                if let Some(p) = attrs.get("Parent") {
+                    tx2gene.insert(id.to_string(), p.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let sanitize = |s: &str| -> String {
+        // transcript→gene 链；断链保留原名（扁平注释时 parse_gff 也取该名）
+        match tx2gene.get(s).and_then(|g| gene_disp.get(g)).cloned() {
+            Some(g) => g,
+            None => s.replace(char::is_whitespace, "_"),
+        }
+    };
+    let mut out: Vec<DupGroup> = Vec::new();
+    for g in groups {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut members: Vec<String> = Vec::new();
+        for m in &g.members {
+            let r = sanitize(m);
+            if seen.insert(r.clone()) {
+                members.push(r);
+            }
+        }
+        if members.len() < 2 {
+            *dropped += 1;
+            continue;
+        }
+        let mut g2 = g.clone();
+        g2.members = members;
+        out.push(g2);
+    }
+    out.sort_by(|a, b| {
+        (&a.seqid, a.lo, a.hi, a.members.first().map(String::as_str))
+            .cmp(&(&b.seqid, b.lo, b.hi, b.members.first().map(String::as_str)))
+    });
+    for (i, g) in out.iter_mut().enumerate() {
+        g.id = i;
     }
     Ok(out)
 }
@@ -528,6 +609,42 @@ mod tests {
         ];
         let (groups, _) = scan(&refs, &cds, &DupParams::default());
         assert!(groups.is_empty(), "高分歧旁系不误并");
+    }
+
+    #[test]
+    fn members_resolve_transcript_to_gene() {
+        let gff = "\
+c\tt\tgene\t101\t200\t.\t+\t.\tID=G1;Name=gene_one
+c\tt\tmRNA\t101\t200\t.\t+\t.\tID=t1;Parent=G1
+c\tt\tmRNA\t110\t200\t.\t+\t.\tID=t1b;Parent=G1
+c\tt\tgene\t301\t400\t.\t+\t.\tID=G2
+c\tt\tmRNA\t301\t400\t.\t+\t.\tID=t2;Parent=G2
+";
+        let path = std::env::temp_dir().join(format!("dupgff_{}.gff3", std::process::id()));
+        std::fs::write(&path, gff).unwrap();
+        let mk = |id: usize, members: &[&str]| DupGroup {
+            id,
+            seqid: "c".into(),
+            lo: 0,
+            hi: 1,
+            class: DupClass::Tandem,
+            members: members.iter().map(|s| s.to_string()).collect(),
+            min_sim: 0.9,
+        };
+        let input = vec![
+            mk(0, &["t1", "t2"]),      // → gene_one, G2
+            mk(1, &["t1", "t1b"]),     // 同一 gene 的多转录本 → 去重后 <2 丢弃
+            mk(2, &["flatA", "flatB"]), // 扁平注释：链断，保留原名
+        ];
+        let mut dropped = 0;
+        let out = resolve_members_to_genes(&path, &input, &mut dropped).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(dropped, 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].members, vec!["flatA", "flatB"]); // (seqid,lo,hi) 相同 → 按成员名排序
+        assert_eq!(out[1].members, vec!["gene_one", "G2"]);
+        assert_eq!(out[0].id, 0);
+        assert_eq!(out[1].id, 1);
     }
 
     #[test]

@@ -77,12 +77,15 @@ If all you want is "353 markers for phylogenomics", Easy353 is lighter and
 more focused; "sample-specific gene structure in reference coordinates" is
 the problem this tool solves.
 
-The software has two steps, and the second is **optional**:
+The software has a main step plus two optional steps:
 
 1. **assembly** — build contigs from reads, place them on reference gene
    regions via reference-unique DNA k-mers / protein anchors, and output
    gene-region sequences and pseudo-chromosomes;
-2. **predict (optional, not the default recommendation)** — train a
+2. **dupscan (optional pre-processing)** — scan the reference annotation for
+   tandem / proximal duplicated genes and emit a grouping contract consumed
+   by `assembly --dup-groups` for gang-level consensus (see below);
+3. **predict (optional, not the default recommendation)** — train a
    sample-specific Augustus model on conservative loci that are complete in
    the sample, then predict across the whole pseudo-genome, producing
    `predictions.gff3` / `.gtf`. This is the route for **no-GPU setups that
@@ -94,6 +97,8 @@ The software has two steps, and the second is **optional**:
 ```bash
 reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] \
     --ref near_species.fa --gff near_species.gff3 -o out
+reseq2gene dupscan  --ref near_species.fa --gff near_species.gff3 -o groups.tsv  # optional
+reseq2gene assembly ... --dup-groups groups.tsv -o out                            # build gang domains
 reseq2gene predict out --ref-gff near_species.gff3   # optional
 ```
 
@@ -192,10 +197,60 @@ Common options:
 | `--pseudo-mode chrom\|region` | pseudo-chromosome layout (default chrom; coordinates = reference + pad) |
 | `--pseudo-pad INT` | leading/trailing N length on pseudo-chromosomes, default 1000 |
 | `--alt-pseudo` | additionally write the second (alt-allele) pseudo-genome |
+| `--dup-groups TSV` | tandem/proximal duplicate grouping (from `dupscan`): merge same-gang genes into one consensus domain, then pile back |
 
 `--contigs FASTA` skips contig rebuilding and re-runs gene-region extraction
 on an existing `out.contigs.fa`; `--links TSV` restores PE linkage
 information.
+
+## Tandem / proximal duplicates: dupscan + --dup-groups
+
+Near-identical copies that sit close together in the annotation (a tandem
+triplet, a single copy right next to its parent) break the per-locus voting
+canvas: both copies recruit almost the same anchors, so a site receives two
+"both-correct" versions of the base, majority fails and fills N, spurious het
+sites explode, and allele purging mistakes real paralogs for redundancy and
+purges them. The fix is **merge first, recruit together, pile back after**:
+
+```bash
+reseq2gene dupscan --ref ref.fa --gff ref.gff3 -o groups.tsv
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
+    --dup-groups groups.tsv -o out
+```
+
+- **dupscan** (internal, deterministic, no external deps): cluster GFF CDS by
+  parent into genes → canonical DNA k-mer (default 17, tolerates 2–3%
+  divergence) bottom-32 MinHash signatures → pairwise Jaccard only within a
+  "same chromosome + nearby window (10 genes / 500 kb)" → connected components
+  become gangs, gaps ≤ 50 kb labeled tandem else proximal; members resolve
+  back to gene names via the annotation hierarchy. Whole-genome distent
+  collineity is out of scope for the internal backend (an external one, e.g.
+  jcvi, can produce the same contract file).
+- **consumption**: a gang's gene regions are merged into one convex-hull
+  canvas in reference coordinates (to keep the global-unique k-mer count
+  honest, neighbour regions overlapping the hull are absorbed too — they still
+  output normally but are not members); projection, gap-filling and local
+  assembly all run at the domain level, each member is sliced back as usual,
+  and the coordinate frame is unchanged. When everything finishes, one **pile-
+  back** pass copies the best-covered member's gene-body consensus, 5'-anchored
+  and shift-aligned, filling only N into under-covered siblings — no re-alignment,
+  so indel-induced misalignment stays N. The manifest records each gene's
+  source with `dup_group` / `dup_share` (direct / shared / none).
+
+Measured (Ref-A reference 386 Mb / 27,381 genes, same PE150 data, `--cpu 64`,
+all features): dupscan takes **1.5 s / 524 MB**, finding **368 gangs (317
+tandem / 51 proximal) across 795 genes (3.0%)**. With `--dup-groups` the full
+run takes **14 min 41 s / 43.3 GB** (guard run of the default path: 15 min 04
+s, all 12 frozen md5s **identical ✓**): regions 7,060 → 6,811 (67 neighbour
+regions absorbed), placements **+17,512** (near-identical copy regions stop
+losing anchors to cross-copy ambiguity), total covered **+2.51 Mb**; member
+genes: `full` 467 → **586**, `missing` 28 → **15**, total covered
+**+84,815 bp (+5.3%)**, and the pile-back borrowed **140,216 bp of consensus
+for 359 members** (`dup_share=shared`). Among 26,586 bystander rows, 778
+(2.9%) shifted by ~1 bp to a few hundred bp — normal redistribution from
+absorbed shared canvases and best-cluster contig re-assignment across domains;
+the small `purged`/`het` increases are in scope for gang-level phasing and
+same-gang purge exemption (D3).
 
 ## Step 2: predict (optional)
 
@@ -378,7 +433,11 @@ filling.
 - Only CDS is trained/predicted, no UTRs; with no RNA-seq, splice sites are
   decided by the training set and the sequence itself.
 - Low-complexity/tandem-repeat regions lack region-unique k-mers and may fail
-  to anchor or be conservatively skipped.
+  to anchor or be conservatively skipped; `dupscan` + `--dup-groups` mitigate
+  annotation-detectable tandem/proximal copies (distent collineity needs an
+  external backend). Pile-back shares the gang consensus — real differences
+  between copies (a copy already on its own neofunctionalized track) cannot be
+  phased out of short reads and are flagged `dup_share=shared` in the manifest.
 - Large-scale rearrangements/inversions between sample and reference are not
   modeled: contigs are only ever placed at the corresponding reference
   position.
@@ -390,8 +449,8 @@ crates/reseq-common   FASTA/FASTQ, gzip sniffing, timing/memory stats
 crates/reseq-kmer     k-mer encoding, canonical form, minimizers, counters, histograms
 crates/reseq-graph    contig building, cleaning, scaffolding, reference-guided
                       gene-region extraction, protein recruitment (protein),
-                      allele handling, output
-crates/reseq-cli      reseq2gene CLI: assembly pipeline + predict orchestration
+                      allele handling, duplicate scanning (dupscan), output
+crates/reseq-cli      reseq2gene CLI: assembly pipeline + dupscan + predict orchestration
 scripts/              read simulation, contig/scaffold/target evaluation
 scripts/predict_genes.py   Augustus conservative training-set selection, training, full prediction
 scripts/eval_prediction.py gffcompare evaluation of predicted GFF vs reference annotation

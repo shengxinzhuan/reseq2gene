@@ -500,8 +500,8 @@ reseq2gene dupscan — 扫描参考注释中的串联/邻位重复基因（可�
 
 产物（TSV 契约 '#dup-groups v1'）:
   group_id  seqid  lo  hi  class(tandem|proximal)  min_sim  members(comma)
-  members 为注释里的 CDS parent 名（transcript id）；assembly 端按 GFF
-  层级（CDS→mRNA→gene）映射回基因，同基因的不同转录本归并。
+  members 已沿 GFF 层级（CDS→mRNA→gene）解析为 gene 名并去重，与 assembly
+  的基因命名一致；扁平注释保留原名。
 ";
 
 #[derive(Debug)]

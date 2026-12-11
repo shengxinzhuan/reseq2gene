@@ -263,6 +263,8 @@ pub struct TargetResult {
     pub novel_alt: Vec<NovelPlacement>,
     /// novel primary/alt 分组明细。
     pub novel_groups: Vec<NovelAlleleGroup>,
+    /// `--dup-groups` 启用时的 gang 状态（region 数、成员集、堆回记账）。
+    pub dup: Option<DupAnnotation>,
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +426,409 @@ pub fn build_regions(genes: &[Gene], refs: &[RefRecord], flank: i64) -> (Vec<Reg
     }
     out.sort_by_key(|r| (r.seqid_idx, r.start));
     (out, skipped)
+}
+
+// ---------------------------------------------------------------------------
+// --dup-groups：gang 域合并与堆回（见 dupscan 模块动机说明）
+// ---------------------------------------------------------------------------
+
+/// gang 合并统计。
+#[derive(Debug, Clone, Default)]
+pub struct DupMergeStats {
+    pub regions_in: usize,
+    pub regions_out: usize,
+    /// 至少有一个成员落进 region 的 gang 数
+    pub groups_applied: usize,
+    /// 为保持"域内序列唯一计数"而被吸进 gang 画布的非成员 region 数
+    pub absorbed_regions: usize,
+}
+
+/// 堆回（gang_backfill）统计。
+#[derive(Debug, Clone, Default)]
+pub struct DupBackfillStats {
+    /// 从兄弟成员借到碱基的基因数
+    pub genes_filled: usize,
+    pub filled_bp: u64,
+    pub regions_touched: usize,
+}
+
+/// `--dup-groups` 的装配状态；索引全部按（合并后）region 序。
+#[derive(Debug, Clone, Default)]
+pub struct DupAnnotation {
+    /// region idx → 涉及 gang id 列表（一般 1 个；链式连通时多个）
+    pub gang_of_region: Vec<Vec<String>>,
+    /// (region idx, 基因名)：该基因是本 gang 成员
+    pub member: FxHashSet<(usize, String)>,
+    /// `gang_backfill` 填写：(region idx, 基因名) → 从兄弟成员复制的碱基数
+    pub copied: FxHashMap<(usize, String), u64>,
+    pub merge: DupMergeStats,
+    /// 组内成员在注释/参考里定位不到 region 的个数（名称不符或 seqid 不符）
+    pub unresolved_members: usize,
+    pub filled: DupBackfillStats,
+}
+
+/// gang 成员数 ≥2（同 region 内）或跨 region（需要合并画布）都算"应用"。
+fn uf_find(uf: &mut [usize], i: usize) -> usize {
+    let mut r = i;
+    while uf[r] != r {
+        uf[r] = uf[uf[r]];
+        r = uf[r];
+    }
+    let mut c = i;
+    while uf[c] != r {
+        let n = uf[c];
+        uf[c] = r;
+        c = n;
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn uf_union(
+    uf: &mut [usize],
+    gangs_at: &mut FxHashMap<usize, Vec<usize>>,
+    members_at: &mut FxHashMap<usize, Vec<(usize, String)>>, // (group idx, member gene name)
+    hosts_at: &mut FxHashMap<usize, Vec<usize>>,             // 放置过成员的 region
+    a: usize,
+    b: usize,
+) {
+    let (ra, rb) = (uf_find(uf, a), uf_find(uf, b));
+    if ra == rb {
+        return;
+    }
+    let (keep, lose) = if ra < rb { (ra, rb) } else { (rb, ra) };
+    uf[lose] = keep;
+    if let Some(v) = gangs_at.remove(&lose) {
+        gangs_at.entry(keep).or_default().extend(v);
+    }
+    if let Some(v) = members_at.remove(&lose) {
+        members_at.entry(keep).or_default().extend(v);
+    }
+    if let Some(v) = hosts_at.remove(&lose) {
+        hosts_at.entry(keep).or_default().extend(v);
+    }
+}
+
+/// 用 dupscan 分组把 gang 成员的 region 合并成凸包域（canvas 覆盖所有成员，
+/// 参考坐标不变）。为维持 k-mer 全局唯一计数，与凸包相交的其它 region 一并
+/// 吸进同域（其基因照常切片输出，`dup_share` 为 `-`）。
+///
+/// 要求 `regions` 按 (seqid_idx, start) 有序且同 seqid 内两两不相交
+/// （`build_regions` 的既有不变量）——吸收扫描依赖这点做区间二分。
+pub fn merge_gang_regions(
+    regions: &[RegionDef],
+    groups: &[crate::dupscan::DupGroup],
+    refs: &[RefRecord],
+) -> (Vec<RegionDef>, DupAnnotation) {
+    let n = regions.len();
+    // gene name → region idx（同名多 region 时按 group 声明的 seqid 消歧）
+    let mut region_of_gene: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for (ri, r) in regions.iter().enumerate() {
+        for g in &r.genes {
+            region_of_gene.entry(g.name.as_str()).or_default().push(ri);
+        }
+    }
+    // 每个 seqid 的 region 下标区间（regions 已按 (seqid_idx,start) 排序）
+    let mut span: Vec<(usize, usize)> = vec![(0, 0); refs.len()];
+    {
+        let mut cur_sid = usize::MAX;
+        let mut start = 0usize;
+        for (ri, r) in regions.iter().enumerate() {
+            if r.seqid_idx != cur_sid {
+                if cur_sid != usize::MAX {
+                    span[cur_sid] = (start, ri);
+                }
+                cur_sid = r.seqid_idx;
+                start = ri;
+            }
+        }
+        if cur_sid != usize::MAX {
+            span[cur_sid] = (start, n);
+        }
+    }
+
+    let mut uf: Vec<usize> = (0..n).collect();
+    let mut gangs_at: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut members_at: FxHashMap<usize, Vec<(usize, String)>> = FxHashMap::default();
+    let mut hosts_at: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut unresolved = 0usize;
+    let mut groups_applied = 0usize;
+
+    // 把 (group, member) 注解挂到 ri 的当前 root 上
+    fn touch(
+        uf: &mut [usize],
+        gangs_at: &mut FxHashMap<usize, Vec<usize>>,
+        members_at: &mut FxHashMap<usize, Vec<(usize, String)>>,
+        hosts_at: &mut FxHashMap<usize, Vec<usize>>,
+        ri: usize,
+        gi: usize,
+        name: &str,
+    ) {
+        let root = uf_find(uf, ri);
+        let gset = gangs_at.entry(root).or_default();
+        if !gset.contains(&gi) {
+            gset.push(gi);
+        }
+        members_at.entry(root).or_default().push((gi, name.to_string()));
+        let hset = hosts_at.entry(root).or_default();
+        if !hset.contains(&ri) {
+            hset.push(ri);
+        }
+    }
+
+    for (gi, g) in groups.iter().enumerate() {
+        let want = match refs.iter().position(|r| r.accession == g.seqid) {
+            Some(i) => i,
+            None => {
+                unresolved += g.members.len();
+                continue;
+            }
+        };
+        let mut hosts: Vec<usize> = Vec::new();
+        for m in &g.members {
+            let found = region_of_gene
+                .get(m.as_str())
+                .and_then(|v| v.iter().find(|&&ri| regions[ri].seqid_idx == want))
+                .copied();
+            match found {
+                Some(ri) => {
+                    touch(&mut uf, &mut gangs_at, &mut members_at, &mut hosts_at, ri, gi, m);
+                    if !hosts.contains(&ri) {
+                        hosts.push(ri);
+                    }
+                }
+                None => unresolved += 1,
+            }
+        }
+        if hosts.is_empty() {
+            continue;
+        }
+        // 同组所有 host region 连通：touch 时注解可能落在中间状态的 root 上，
+        // 以连通后的最终 root 为准（uf_union 负责迁移三个 map 的条目）。
+        let mut base = uf_find(&mut uf, hosts[0]);
+        for &ri in &hosts[1..] {
+            let rr = uf_find(&mut uf, ri);
+            uf_union(&mut uf, &mut gangs_at, &mut members_at, &mut hosts_at, base, rr);
+            base = uf_find(&mut uf, base);
+        }
+        groups_applied += 1;
+    }
+
+    // ---- 吸收迭代：凸包内其它 region 必须同画布，否则其 k-mer 被双份计数 ----
+    loop {
+        let mut changed = false;
+        // 分量凸包
+        let mut hulls: FxHashMap<usize, (usize, i64, i64)> = FxHashMap::default();
+        for (ri, r) in regions.iter().enumerate() {
+            let root = uf_find(&mut uf, ri);
+            if !gangs_at.contains_key(&root) {
+                continue;
+            }
+            let e = hulls
+                .entry(root)
+                .or_insert((r.seqid_idx, r.start, r.end));
+            e.1 = e.1.min(r.start);
+            e.2 = e.2.max(r.end);
+        }
+        for (root, (sid, lo, hi)) in hulls {
+            let (a, b) = span[sid];
+            // regions 按 (seqid_idx,start) 有序且同 seqid 内互不相交 →
+            // 线性扫本 seqid 区间即可，相交者吸入分量（凸包随之扩大，下轮再扫）
+            for (off, r) in regions[a..b].iter().enumerate() {
+                let ri = a + off;
+                if r.start >= hi {
+                    break;
+                }
+                if r.end <= lo {
+                    continue;
+                }
+                let rr = uf_find(&mut uf, ri);
+                if rr != root {
+                    uf_union(&mut uf, &mut gangs_at, &mut members_at, &mut hosts_at, root, rr);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // ---- 发射：分量 → 凸包 RegionDef；保持 (seqid_idx,start) 全序 ----
+    let mut comps: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for ri in 0..n {
+        comps.entry(uf_find(&mut uf, ri)).or_default().push(ri);
+    }
+    let mut merged: Vec<(RegionDef, Vec<String>, Vec<String>)> = Vec::new(); // (def, gangs, members)
+    let mut absorbed = 0usize;
+    let mut roots: Vec<usize> = comps.keys().copied().collect();
+    roots.sort_unstable();
+    for root in roots {
+        let mut idxs = comps.remove(&root).unwrap();
+        idxs.sort_unstable();
+        let gangs: Vec<String> = match gangs_at.get(&root) {
+            Some(set) => {
+                let mut v: Vec<usize> = set.clone();
+                v.sort_unstable();
+                v.dedup();
+                v.into_iter().map(|gi| format!("g{}", groups[gi].id)).collect()
+            }
+            None => Vec::new(),
+        };
+        let member_names: Vec<String> = match members_at.get(&root) {
+            Some(set) => {
+                let mut v: Vec<String> = set.iter().map(|(_, m)| m.clone()).collect();
+                v.sort();
+                v.dedup();
+                v
+            }
+            None => Vec::new(),
+        };
+        if idxs.len() == 1 {
+            let ri = idxs[0];
+            merged.push((regions[ri].clone(), gangs, member_names));
+            continue;
+        }
+        let sid = regions[idxs[0]].seqid_idx;
+        let lo = idxs.iter().map(|&i| regions[i].start).min().unwrap();
+        let hi = idxs.iter().map(|&i| regions[i].end).max().unwrap();
+        let hosts = hosts_at.get(&root).cloned().unwrap_or_default();
+        absorbed += idxs.iter().filter(|&&i| !hosts.contains(&i)).count();
+        let mut gs: Vec<Gene> = idxs.iter().flat_map(|&i| regions[i].genes.clone()).collect();
+        gs.sort_by(|a, b| (&a.name, a.start, a.end).cmp(&(&b.name, b.start, b.end)));
+        merged.push((
+            RegionDef {
+                seqid_idx: sid,
+                start: lo,
+                end: hi,
+                genes: gs,
+            },
+            gangs,
+            member_names,
+        ));
+    }
+    merged.sort_by_key(|r| (r.0.seqid_idx, r.0.start));
+
+    let mut out: Vec<RegionDef> = Vec::with_capacity(merged.len());
+    let mut ann = DupAnnotation {
+        gang_of_region: Vec::with_capacity(merged.len()),
+        ..Default::default()
+    };
+    ann.unresolved_members = unresolved;
+    ann.merge = DupMergeStats {
+        regions_in: n,
+        regions_out: merged.len(),
+        groups_applied,
+        absorbed_regions: absorbed,
+    };
+    for (ni, (def, gangs, member_names)) in merged.into_iter().enumerate() {
+        let mset: FxHashSet<&str> = member_names.iter().map(String::as_str).collect();
+        for g in &def.genes {
+            if mset.contains(g.name.as_str()) {
+                ann.member.insert((ni, g.name.clone()));
+            }
+        }
+        out.push(def);
+        ann.gang_of_region.push(gangs);
+    }
+    (out, ann)
+}
+
+/// 堆回（pile-back）：画布投影 / gapfill / local-asm 全部结束后调用。把覆盖
+/// 最足成员（proxy）基因体的共识序列按 **5' 锚定**平移、**只填 N** 地复制给
+/// 覆盖不足的兄弟成员——不重比对，拷贝间 indel 造成的错位会停在 N，manifest
+/// `dup_share=shared` 如实标记该基因含共享共识。
+///
+/// 直接证据（contig 投影、reads 补洞、局部组装）永远优先于借来的碱基。
+pub fn gang_backfill(res: &mut TargetResult) -> DupBackfillStats {
+    let TargetResult { regions, dup, stats, .. } = res;
+    let Some(ann) = dup.as_mut() else {
+        return DupBackfillStats::default();
+    };
+    let mut st = DupBackfillStats::default();
+    for (ri, r) in regions.iter_mut().enumerate() {
+        if ann.gang_of_region.get(ri).is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let members: Vec<&Gene> = r
+            .def
+            .genes
+            .iter()
+            .filter(|g| ann.member.contains(&(ri, g.name.clone())))
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let origin = r.def.start;
+        let len = r.seq.len();
+        let cov_of = |g: &Gene| -> usize {
+            let a = (g.start - origin).max(0).min(len as i64) as usize;
+            let b = (g.end - origin).max(0).min(len as i64) as usize;
+            r.seq[a..b].iter().filter(|&&c| c != b'N').count()
+        };
+        let covs: Vec<usize> = members.iter().map(|g| cov_of(g)).collect();
+        // proxy：覆盖最多的成员（并列取坐标最小，保证确定性）
+        let mut best = 0usize;
+        for i in 1..members.len() {
+            if covs[i] > covs[best] {
+                best = i;
+            }
+        }
+        let s = members[best];
+        let pbody = (s.end - s.start).max(1) as usize;
+        if covs[best] < 100.max(pbody / 2) {
+            continue; // 全组都没抽到足够东西：堆回没有依据
+        }
+        // minus 基因的 5' 端第一个碱基位于 end-1（end 为开区间右界）
+        let coord = |five: i64, strand: char, k: i64| -> i64 {
+            if strand == '-' {
+                five - 1 - k
+            } else {
+                five + k
+            }
+        };
+        let s5 = if s.strand == '-' { s.end } else { s.start };
+        let mut touched = 0usize;
+        for (i, t) in members.iter().enumerate() {
+            if i == best {
+                continue;
+            }
+            let t5 = if t.strand == '-' { t.end } else { t.start };
+            let blen = (t.end - t.start).max(0) as usize;
+            let mut dsts: Vec<(usize, u8)> = Vec::new();
+            // 截到 proxy 体长：更远的 k 没有对应的近似位点
+            for k in 0..blen.min(pbody) {
+                let p_src = coord(s5, s.strand, k as i64);
+                let p_dst = coord(t5, t.strand, k as i64);
+                let (a, b) = (p_src - origin, p_dst - origin);
+                if a < 0 || b < 0 || a as usize >= len || b as usize >= len {
+                    continue;
+                }
+                let base = r.seq[a as usize];
+                if base == b'N' || r.seq[b as usize] != b'N' {
+                    continue; // 无共识可借 / 该位已有直接证据
+                }
+                dsts.push((b as usize, base));
+            }
+            let copied = dsts.len() as u64;
+            for (d, base) in dsts {
+                r.seq[d] = base;
+            }
+            if copied > 0 {
+                ann.copied.insert((ri, t.name.clone()), copied);
+                st.genes_filled += 1;
+                st.filled_bp += copied;
+                touched += 1;
+            }
+        }
+        if touched > 0 {
+            r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
+            st.regions_touched += 1;
+        }
+    }
+    ann.filled = st.clone();
+    stats.covered_bp = regions.iter().map(|r| r.covered).sum();
+    st
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,6 +1513,7 @@ pub fn extract_targets_with_links(
         novel,
         novel_alt,
         novel_groups,
+        dup: None,
     }
 }
 
@@ -1684,9 +2090,11 @@ pub fn write_gene_manifest(
 ) -> std::io::Result<()> {
     let f = File::create(path)?;
     let mut w = BufWriter::with_capacity(1 << 20, f);
+    let with_dup = res.dup.is_some();
     writeln!(
         w,
-        "gene_id\tseqid\tstart\tend\tstrand\tregion\tregion_has_contig\tgene_len\tcovered_bp\tcovered_frac\tidentity\tstatus\tplacements\tsources\tnovel_in_region"
+        "gene_id\tseqid\tstart\tend\tstrand\tregion\tregion_has_contig\tgene_len\tcovered_bp\tcovered_frac\tidentity\tstatus\tplacements\tsources\tnovel_in_region{}",
+        if with_dup { "\tdup_group\tdup_share" } else { "" }
     )?;
     let novel_in_region: Vec<usize> = {
         let mut v = vec![0usize; res.regions.len()];
@@ -1781,9 +2189,35 @@ pub fn write_gene_manifest(
             } else {
                 format!("{}_{}", base_id, *cnt)
             };
+            // --dup-groups 启用时追加两列：所属 gang（逗号连接多个=链式连通）
+            // 与堆回语义：direct=直接证据覆盖 / shared=含兄弟成员借来的共识 /
+            // none=成员但无可用序列 / -=同域非成员（被吸收的邻居基因）
+            let dup_tail = if let Some(ann) = &res.dup {
+                let grp = match ann.gang_of_region.get(ri) {
+                    Some(v) if !v.is_empty() => v.join(","),
+                    _ => "-".to_string(),
+                };
+                let share = if ann.member.contains(&(ri, g.name.clone())) {
+                    match ann.copied.get(&(ri, g.name.clone())) {
+                        Some(&c) if c > 0 => "shared",
+                        _ => {
+                            if covered == 0 {
+                                "none"
+                            } else {
+                                "direct"
+                            }
+                        }
+                    }
+                } else {
+                    "-"
+                };
+                format!("\t{grp}\t{share}")
+            } else {
+                String::new()
+            };
             writeln!(
                 w,
-                "{}\t{}\t{}\t{}\t{}\tTARGET_{}\t{}\t{}\t{}\t{:.3}\t{:.4}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\tTARGET_{}\t{}\t{}\t{}\t{:.3}\t{:.4}\t{}\t{}\t{}\t{}{}",
                 id,
                 sanitize_id(seqid),
                 g.start + 1,
@@ -1798,7 +2232,8 @@ pub fn write_gene_manifest(
                 status,
                 placements,
                 src,
-                novel_in_region[ri]
+                novel_in_region[ri],
+                dup_tail
             )?;
         }
     }
@@ -2276,7 +2711,7 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
     } else {
         s.covered_bp as f64 / s.total_region_bp as f64
     };
-    format!(
+    let mut text = format!(
         concat!(
             "{{\n",
             "  \"seed_k\": {seed_k},\n",
@@ -2367,7 +2802,33 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
         local_asm_contig_bp = s.local_asm_contig_bp,
         local_asm_positions = s.local_asm_positions,
         local_asm_regions = s.local_asm_regions
-    )
+    );
+    // --dup-groups 启用时追加 gang 记账（默认路径 JSON 不变）
+    if let Some(ann) = &res.dup {
+        let block = format!(
+            concat!(
+                ",\n",
+                "  \"dup_groups_applied\": {applied},\n",
+                "  \"dup_regions_in\": {r_in},\n",
+                "  \"dup_regions_out\": {r_out},\n",
+                "  \"dup_absorbed_regions\": {absb},\n",
+                "  \"dup_unresolved_members\": {unres},\n",
+                "  \"dup_backfill_genes\": {bf_genes},\n",
+                "  \"dup_backfill_bp\": {bf_bp}\n"
+            ),
+            applied = ann.merge.groups_applied,
+            r_in = ann.merge.regions_in,
+            r_out = ann.merge.regions_out,
+            absb = ann.merge.absorbed_regions,
+            unres = ann.unresolved_members,
+            bf_genes = ann.filled.genes_filled,
+            bf_bp = ann.filled.filled_bp,
+        );
+        if let Some(close) = text.rfind("}\n") {
+            text.insert_str(close, &block);
+        }
+    }
+    text
 }
 
 // ---------------------------------------------------------------------------
@@ -2923,5 +3384,205 @@ mod tests {
         assert_eq!(a.primary_contig, Some(0));
         assert!(a.identity > 0.99);
         assert!(!a.reverse);
+    }
+
+    // ---- D2: gang 合并与堆回 ----
+
+    fn gene(seqid: &str, s: i64, e: i64, name: &str, strand: char) -> Gene {
+        Gene {
+            seqid: seqid.into(),
+            start: s,
+            end: e,
+            name: name.into(),
+            strand,
+        }
+    }
+
+    fn dgroup(id: usize, seqid: &str, members: &[&str]) -> crate::dupscan::DupGroup {
+        crate::dupscan::DupGroup {
+            id,
+            seqid: seqid.into(),
+            lo: 0,
+            hi: 1,
+            class: crate::dupscan::DupClass::Tandem,
+            members: members.iter().map(|s| s.to_string()).collect(),
+            min_sim: 0.9,
+        }
+    }
+
+    /// gA/gB 两个拷贝 + 中间邻居 gX：凸包吸收邻居 → 单画布域。
+    #[test]
+    fn gang_merge_absorbs_interposing_region() {
+        let refs = vec![RefRecord {
+            accession: "c".into(),
+            seq: rand_seq(30_000, 42),
+        }];
+        let genes = vec![
+            gene("c", 1000, 3000, "gA", '+'),
+            gene("c", 6000, 7000, "gX", '+'),
+            gene("c", 12000, 14000, "gB", '+'),
+        ];
+        let (regions, _) = build_regions(&genes, &refs, 1000);
+        assert_eq!(regions.len(), 3);
+        let (out, ann) = merge_gang_regions(&regions, &[dgroup(0, "c", &["gA", "gB"])], &refs);
+        assert_eq!(out.len(), 1, "gA/gB 凸包 + 吸收 gX region → 单域");
+        assert_eq!(out[0].start, 0);
+        assert_eq!(out[0].end, 15000);
+        assert_eq!(ann.gang_of_region[0], vec!["g0"]);
+        assert!(ann.member.contains(&(0, "gA".to_string())));
+        assert!(ann.member.contains(&(0, "gB".to_string())));
+        assert!(!ann.member.contains(&(0, "gX".to_string())), "邻居不是成员");
+        assert_eq!(ann.merge.absorbed_regions, 1);
+        assert_eq!(ann.merge.groups_applied, 1);
+        assert_eq!(ann.unresolved_members, 0);
+    }
+
+    /// 成员已在同一 region（重叠基因）：region 不变，仅注解。
+    #[test]
+    fn gang_merge_single_region_only_annotates() {
+        let refs = vec![RefRecord {
+            accession: "c".into(),
+            seq: rand_seq(10_000, 43),
+        }];
+        let genes = vec![
+            gene("c", 1000, 3000, "gA", '+'),
+            gene("c", 2500, 4000, "gB", '+'),
+        ];
+        let (regions, _) = build_regions(&genes, &refs, 1000);
+        assert_eq!(regions.len(), 1);
+        let (out, ann) = merge_gang_regions(&regions, &[dgroup(5, "c", &["gA", "gB"])], &refs);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start, out[0].end), (regions[0].start, regions[0].end));
+        assert_eq!(ann.gang_of_region[0], vec!["g5"]);
+        assert_eq!(ann.member.len(), 2);
+        assert_eq!(ann.merge.absorbed_regions, 0);
+    }
+
+    /// 定位不到的成员（seqid/名字不符）计入 unresolved，不影响其它组。
+    #[test]
+    fn gang_merge_unresolved_members_counted() {
+        let refs = vec![RefRecord {
+            accession: "c".into(),
+            seq: rand_seq(10_000, 44),
+        }];
+        let genes = vec![
+            gene("c", 1000, 3000, "gA", '+'),
+            gene("c", 6000, 8000, "gB", '+'),
+        ];
+        let (regions, _) = build_regions(&genes, &refs, 500);
+        let (out, ann) = merge_gang_regions(
+            &regions,
+            &[dgroup(0, "other_chr", &["gA", "gB"]), dgroup(1, "c", &["gA", "nope"])],
+            &refs,
+        );
+        assert_eq!(ann.unresolved_members, 3, "一组 seqid 缺失 2 + 单成员 miss 1");
+        assert_eq!(out.len(), 2, "gA+gB 不同 region 但组被跳过/单 host 不合并");
+    }
+
+    fn painted_gang_res(strand_b: char) -> TargetResult {
+        // 域 [0,20000)：gA 全画满（ACGT 循环），gB 全 N
+        let mut seq = vec![b'N'; 20_000];
+        let body: Vec<u8> = (1000..3000u64).map(|i| b"ACGT"[(i % 4) as usize]).collect();
+        seq[1000..3000].copy_from_slice(&body);
+        seq[1050..1060].copy_from_slice(&vec![b'N'; 10]); // proxy 带 10 个 N 洞
+        let mut ann = DupAnnotation::default();
+        ann.gang_of_region = vec![vec!["g0".to_string()]];
+        ann.member.insert((0, "gA".to_string()));
+        ann.member.insert((0, "gB".to_string()));
+        TargetResult {
+            regions: vec![TargetRegion {
+                def: RegionDef {
+                    seqid_idx: 0,
+                    start: 0,
+                    end: 20_000,
+                    genes: vec![
+                        gene("c", 1000, 3000, "gA", '+'),
+                        gene("c", 12_000, 14_000, "gB", strand_b),
+                    ],
+                },
+                seq,
+                depth_sum: 0,
+                covered: 1990,
+                placements: Vec::new(),
+            }],
+            stats: TargetStats::default(),
+            purge: Default::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: Some(ann),
+        }
+    }
+
+    /// 堆回：proxy 共识 5' 锚定平移到正向兄弟、**只填 N**（proxy 的洞不传染、
+    /// 目标位已有直接证据不覆盖）。
+    #[test]
+    fn gang_backfill_plus_slice_only_fills_n() {
+        let mut res = painted_gang_res('+');
+        // 目标 5' 第一个碱基已有直接证据 → 必须保留
+        res.regions[0].seq[12_000] = b'X';
+        let st = gang_backfill(&mut res);
+        assert_eq!(st.genes_filled, 1);
+        // proxy 非 N 共 1990（洞 1050..1060 在 k∈[50,60)），k=0 撞 X 让位 → 1989
+        assert_eq!(st.filled_bp, 1989);
+        let r = &res.regions[0];
+        for k in 0..2000u64 {
+            let got = r.seq[12_000 + k as usize];
+            if k == 0 {
+                assert_eq!(got, b'X', "已有直接证据不被覆盖");
+            } else if (50..60).contains(&k) {
+                assert_eq!(got, b'N', "k={k}：proxy 的洞不应传染");
+            } else {
+                assert_eq!(got, b"ACGT"[(k % 4) as usize], "k={k}");
+            }
+        }
+        let ann = res.dup.as_ref().unwrap();
+        assert_eq!(ann.copied.get(&(0, "gB".to_string())), Some(&1989));
+        assert_eq!(res.regions[0].covered, 3980, "gA 1990 + gB(1×X + 1989 借来)");
+        assert_eq!(res.stats.covered_bp, res.regions[0].covered);
+    }
+
+    /// 反向成员按各自 5' 端锚定：平移镜像。
+    #[test]
+    fn gang_backfill_minus_strand_mirrors() {
+        let mut res = painted_gang_res('-');
+        let st = gang_backfill(&mut res);
+        assert_eq!(st.filled_bp, 1990);
+        let r = &res.regions[0];
+        for k in 0..2000u64 {
+            let got = r.seq[14_000 - 1 - k as usize]; // gB 5' 端 = end-1
+            if (50..60).contains(&k) {
+                assert_eq!(got, b'N', "k={k}");
+            } else {
+                assert_eq!(got, b"ACGT"[(k % 4) as usize], "k={k}");
+            }
+        }
+    }
+
+    /// manifest：dup=None 与默认列完全一致；dup=Some 时追加两列。
+    #[test]
+    fn manifest_dup_columns_opt_in() {
+        let mut res_plain = painted_gang_res('+');
+        res_plain.dup = None; // 默认路径：无 dup 列
+        let mut res_dup = painted_gang_res('+');
+        let refs = vec![RefRecord {
+            accession: "c".into(),
+            seq: vec![b'A'; 20_000],
+        }];
+        let p = std::env::temp_dir().join(format!("mani_{}.tsv", std::process::id()));
+        write_gene_manifest(&p, &res_plain, &refs).unwrap();
+        let plain = std::fs::read_to_string(&p).unwrap();
+        res_dup.dup.as_mut().unwrap().copied.insert((0, "gB".to_string()), 100);
+        write_gene_manifest(&p, &res_dup, &refs).unwrap();
+        let with = std::fs::read_to_string(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let ph: Vec<&str> = plain.lines().next().unwrap().split('\t').collect();
+        let wh: Vec<&str> = with.lines().next().unwrap().split('\t').collect();
+        assert_eq!(ph.len(), 15);
+        assert_eq!(&wh[15..], &["dup_group", "dup_share"]);
+        let rows: Vec<&str> = with.lines().skip(1).collect();
+        let (r0, r1) = (rows[0], rows[1]);
+        assert!(r0.ends_with("\tg0\tdirect"), "gA: {r0}");
+        assert!(r1.ends_with("\tg0\tshared"), "gB: {r1}");
     }
 }
