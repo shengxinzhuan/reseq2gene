@@ -10,6 +10,7 @@ pub mod gapfill;
 pub mod localasm;
 pub mod novel_allele;
 pub mod output;
+pub mod panorth;
 pub mod protein;
 pub mod scaffold;
 pub mod stats;

@@ -593,7 +593,61 @@ fn run() -> Result<(), Box<dyn Error>> {
         Cli::Assembly(cfg) => run_assembly(*cfg),
         Cli::Predict(p) => predict::run(*p),
         Cli::Dupscan(d) => run_dupscan(*d),
+        Cli::Panorth(p) => run_panorth(*p),
     }
+}
+
+/// pangenome 第一步：多基因组两两直系同源（LAST + RBH，见 PANORTH_HELP）。
+fn run_panorth(cfg: args::PanConfig) -> Result<(), Box<dyn Error>> {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.cpu.max(1))
+        .build_global();
+    let t0 = Instant::now();
+    let python = if !cfg.python.is_empty() {
+        cfg.python.clone()
+    } else {
+        std::env::var("RESEQ2GENE_JCVI_PYTHON")
+            .ok()
+            .or_else(|| std::env::var("RESEQ2GENE_PYTHON").ok())
+            .unwrap_or_else(|| "python3".into())
+    };
+    let species: Vec<reseq_graph::panorth::SpeciesInput> = cfg
+        .species
+        .iter()
+        .map(|s| reseq_graph::panorth::SpeciesInput {
+            name: s.name.clone(),
+            genome: s.genome.clone(),
+            gff: s.gff.clone(),
+        })
+        .collect();
+    let p = reseq_graph::panorth::PanorthParams {
+        python,
+        workdir: cfg.workdir.clone(),
+        min_id: cfg.min_id,
+        evalue: cfg.evalue.clone(),
+        threads: cfg.cpu.max(1),
+        parallel_pairs: cfg.parallel_pairs,
+        keep_work: cfg.keep_work,
+    };
+    let (edges, st) = reseq_graph::panorth::run_panorth(&species, &p)?;
+    let names: Vec<String> = cfg.species.iter().map(|s| s.name.clone()).collect();
+    reseq_graph::panorth::write_orth(&cfg.output, &names, &edges)?;
+    eprintln!(
+        "[reseq2gene] panorth: {} 物种（基因数 {}），比对行 {}，RBH {} 边（identity<{:.0} 丢弃 {}）；{:.2}s → {}",
+        names.len(),
+        st.genes
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("/"),
+        st.hit_rows,
+        st.edges,
+        cfg.min_id,
+        st.below_id,
+        t0.elapsed().as_secs_f64(),
+        cfg.output.display(),
+    );
+    Ok(())
 }
 
 /// 独立小步骤：扫参考注释出 gang 分组契约（dupscan 文档见 DUPSCAN_HELP）。

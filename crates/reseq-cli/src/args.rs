@@ -304,11 +304,87 @@ impl Default for DupConfig {
     }
 }
 
+/// `reseq2gene panorth` 的一个物种输入：名字 + 基因组 + 注释。
+#[derive(Debug, Clone)]
+pub struct PanSpecies {
+    pub name: String,
+    pub genome: PathBuf,
+    pub gff: PathBuf,
+}
+
+/// `reseq2gene panorth`：多基因组两两直系同源（LAST + RBH 自实现）。
+#[derive(Debug, Clone)]
+pub struct PanConfig {
+    pub species: Vec<PanSpecies>,
+    pub output: PathBuf,
+    /// RBH 最低 identity（百分比）
+    pub min_id: f64,
+    /// lastal -e 与逐边 evalue 上限
+    pub evalue: String,
+    /// LAST 定位用 conda env python（空 → $RESEQ2GENE_JCVI_PYTHON / $RESEQ2GENE_PYTHON / python3）
+    pub python: String,
+    pub workdir: Option<PathBuf>,
+    /// 并行物种对数（0 = 自动 min(4, 对数)）
+    pub parallel_pairs: usize,
+    pub keep_work: bool,
+    pub cpu: usize,
+    pub verbose: bool,
+}
+
+impl Default for PanConfig {
+    fn default() -> Self {
+        Self {
+            species: Vec::new(),
+            output: PathBuf::from("reseq_panorth.tsv"),
+            min_id: 60.0,
+            evalue: "0.01".into(),
+            python: String::new(),
+            workdir: None,
+            parallel_pairs: 0,
+            keep_work: false,
+            cpu: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            verbose: false,
+        }
+    }
+}
+
+/// 解析 `--species NAME=GENOME:GFF` / `--species GENOME:GFF`（缺名按输入序
+/// 编号 sp1/sp2/…）。路径本身不得含 `:`（Linux 惯例，违反时给明确报错）。
+pub(crate) fn parse_species_token(tok: &str, idx: usize) -> Result<PanSpecies, ParseError> {
+    let (name, paths) = match tok.split_once('=') {
+        Some((n, p)) if !n.is_empty() && !p.is_empty() => (n.to_string(), p),
+        _ if tok.contains('=') => {
+            return Err(ParseError(format!("--species 形如 NAME=GENOME:GFF 或 GENOME:GFF: {tok}")))
+        }
+        _ => (String::new(), tok),
+    };
+    let mut segs = paths.split(':');
+    let (g, a) = match (segs.next(), segs.next(), segs.next()) {
+        (Some(g), Some(a), None) if !g.is_empty() && !a.is_empty() => (g, a),
+        _ => {
+            let why = if paths.matches(':').count() > 1 && name.is_empty() {
+                "（路径含 : 时需 NAME= 前缀消歧）"
+            } else {
+                "（应为 GENOME:GFF 两段）"
+            };
+            return Err(ParseError(format!("--species 解析失败{why}: {tok}")));
+        }
+    };
+    Ok(PanSpecies {
+        name: if name.is_empty() { format!("sp{}", idx + 1) } else { name },
+        genome: PathBuf::from(g),
+        gff: PathBuf::from(a),
+    })
+}
+
 #[derive(Debug)]
 pub enum Cli {
     Assembly(Box<Config>),
     Predict(Box<PredictConfig>),
     Dupscan(Box<DupConfig>),
+    Panorth(Box<PanConfig>),
 }
 pub const TOP_HELP: &str = "\
 reseq2gene — 近缘种引导的编码区招募 + 基因预测
@@ -317,6 +393,7 @@ reseq2gene — 近缘种引导的编码区招募 + 基因预测
   reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] --ref REF.fa --gff REF.gff3 [选项] -o OUT
   reseq2gene predict  <assembly_out> --ref-gff REF.gff3 [选项]
   reseq2gene dupscan  --ref REF.fa --gff REF.gff3 -o groups.tsv
+  reseq2gene panorth  --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 -o orth.tsv
 
 步骤:
   assembly   用 reads 构建 contig，并通过近缘种参考的唯一 k-mer / 蛋白锚点
@@ -325,6 +402,8 @@ reseq2gene — 近缘种引导的编码区招募 + 基因预测
              输出基因结构的 GFF3/GTF（可选；无 GPU 时的默认 CPU 流程）
   dupscan    扫描参考注释中的串联/邻位重复基因，输出分组契约 TSV，供
              assembly --dup-groups 做 gang 级共识（可选预处理）
+  panorth    多基因组两两直系同源（LAST + RBH），输出 #pan-orth v1 契约，
+             pangenome 流程第一步（panloci/assembly --species 消费）
 
 输入约定:
   assembly 需要同时提供近缘种基因组（--ref）与注释（--gff）；
@@ -536,6 +615,42 @@ jcvi 后端（--backend jcvi，需 conda 环境：jcvi + last）:
   group_id  seqid  lo  hi  class(tandem|proximal)  min_sim  members(comma)
   members 已沿 GFF 层级（CDS→mRNA→gene）解析为 gene 名并去重，与 assembly
   的基因命名一致；扁平注释保留原名。
+";
+
+pub const PANORTH_HELP: &str = "\
+reseq2gene panorth — 多基因组两两直系同源（LAST + RBH，pangenome 第一步）
+
+用法:
+  reseq2gene panorth --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 \\
+      [更多 --species ...] -o orth.tsv [选项]
+
+动机:
+  pangenome 式招募需要跨参考的同源图：哪些基因是'同一个基因座'在不同基因组
+  里的成员。jcvi 'catalog ortholog' 的锚点阶段硬编码 identity≥98% 过滤，
+  近缘种/等倍型间 3-10% 分歧会被清零（实测 0 anchors 中止），故本项目自实现
+  RBH：LAST 蛋白比对给出两向最优，互为 best hit 且过 identity 阈值才算边。
+  串联旁系会互抢 best hit（RBH 天生一对一），跨物种多拷贝合并由
+  panloci（union-find：orth 边 ∪ dupscan gang 边）完成。
+
+选项:
+  --species SPEC       物种输入，可重复（顺序决定编号与契约方向）。
+                       形如 NAME=GENOME.fa:ANNO.gff3 或 GENOME.fa:ANNO.gff3
+                       （缺名按输入序编 sp1/sp2/…；路径本身不得含 ':'）
+  -o, --output PATH    输出 TSV（默认 reseq_panorth.tsv）
+  --rbh-min-id F       RBH 最低比对 identity 百分比（默认 60）
+  --pan-evalue STR     lastal -e 与逐边 evalue 上限（默认 0.01）
+  --pan-python PATH    定位 LAST 的 conda env python（默认 $RESEQ2GENE_JCVI_PYTHON
+                       或 $RESEQ2GENE_PYTHON 或 python3；同级 bin 需有 lastdb/lastal）
+  --pan-workdir DIR    中间文件目录（默认临时目录，跑完即删）
+  --pan-pairs INT      并行物种对数（默认自动 min(4, 对数)；lastal 线程=预算/并行度）
+  --pan-keep-work      保留中间产物（调试）
+  --cpu INT            线程预算（默认全部可用核）
+  -v, --verbose        详细日志
+
+产物（TSV 契约 '#pan-orth v1'）:
+  sp_a  gene_a  sp_b  gene_b  pident  bits
+  无向边按 --species 输入序归一（a<b），全表按 (a, gene_a, b, gene_b) 排序，
+  确定性。供 panloci --orth 与 assembly --species --pan-orth 消费。
 ";
 
 #[derive(Debug)]
@@ -967,6 +1082,7 @@ pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseEr
         }
         "predict" => Ok(Cli::Predict(Box::new(parse_predict_args(it)?))),
         "dupscan" => Ok(Cli::Dupscan(Box::new(parse_dupscan_args(it)?))),
+        "panorth" => Ok(Cli::Panorth(Box::new(parse_panorth_args(it)?))),
         other if other.starts_with('-') => {
             // 旧用法：reseq2gene --left ... / reseq2gene --single ...
             let rest: Vec<String> = std::iter::once(other.to_string()).chain(it).collect();
@@ -976,7 +1092,7 @@ pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseEr
             Ok(Cli::Assembly(Box::new(cfg)))
         }
         other => Err(ParseError(format!(
-            "未知子命令: {other}（可用: assembly, predict, dupscan；--help 查看用法）"
+            "未知子命令: {other}（可用: assembly, predict, dupscan, panorth；--help 查看用法）"
         ))),
     }
 }
@@ -1203,6 +1319,89 @@ fn parse_dupscan_args<I: IntoIterator<Item = String>>(args: I) -> Result<DupConf
     }
     if cfg.sketch < 8 {
         return Err(ParseError(format!("--dup-sketch 至少 8: {}", cfg.sketch)));
+    }
+    Ok(cfg)
+}
+
+fn parse_panorth_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanConfig, ParseError> {
+    let mut cfg = PanConfig::default();
+    let mut it = args.into_iter().peekable();
+
+    while let Some(arg) = it.next() {
+        let (key, inline_val) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") || k.starts_with('-') => {
+                (k.to_string(), Some(v.to_string()))
+            }
+            _ => (arg.clone(), None),
+        };
+        let mut next_val = |what: &str| -> Result<String, ParseError> {
+            if let Some(v) = inline_val.clone() {
+                return Ok(v);
+            }
+            it.next()
+                .ok_or_else(|| ParseError(format!("{what} 缺少取值")))
+        };
+        let num = |what: &str, v: String| -> Result<usize, ParseError> {
+            v.parse().map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
+        };
+        match key.as_str() {
+            "-h" | "--help" => {
+                print!("{PANORTH_HELP}");
+                std::process::exit(0);
+            }
+            "--version" => {
+                println!("reseq2gene {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-v" | "--verbose" => cfg.verbose = true,
+            // 注意：--species 的值自带 '='（NAME=FA:GFF），所以这里不能用
+            // 统一的 key=value 拆分——上面 split_once 已把 "--species=A=x" 拆成
+            // key="--species"、值 "A=x"；"--species A=x" 则整串进 it。
+            "--species" => {
+                let tok = next_val("--species")?;
+                cfg.species.push(parse_species_token(&tok, cfg.species.len())?);
+            }
+            "-o" | "--output" => cfg.output = PathBuf::from(next_val("-o")?),
+            "--rbh-min-id" => {
+                let v = next_val("--rbh-min-id")?;
+                cfg.min_id = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--rbh-min-id 需要数值: {v}")))?;
+            }
+            "--pan-evalue" => cfg.evalue = next_val("--pan-evalue")?,
+            "--pan-python" => cfg.python = next_val("--pan-python")?,
+            "--pan-workdir" => cfg.workdir = Some(PathBuf::from(next_val("--pan-workdir")?)),
+            "--pan-pairs" => cfg.parallel_pairs = num("--pan-pairs", next_val("--pan-pairs")?)?,
+            "--pan-keep-work" => cfg.keep_work = true,
+            "--cpu" => cfg.cpu = num("--cpu", next_val("--cpu")?)?,
+            other => {
+                return Err(ParseError(format!(
+                    "panorth 未知选项: {other}（panorth --help 查看用法）"
+                )))
+            }
+        }
+    }
+
+    if cfg.species.len() < 2 {
+        return Err(ParseError(format!(
+            "panorth 需要至少 2 个 --species（实得 {}）",
+            cfg.species.len()
+        )));
+    }
+    if cfg.species.len() > 32 {
+        return Err(ParseError(format!("panorth 物种数上限 32: {}", cfg.species.len())));
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for s in &cfg.species {
+        if !seen.insert(s.name.as_str()) {
+            return Err(ParseError(format!("物种名重复: {}", s.name)));
+        }
+    }
+    if !(cfg.min_id >= 0.0 && cfg.min_id <= 100.0) {
+        return Err(ParseError(format!("--rbh-min-id 必须在 [0,100]: {}", cfg.min_id)));
+    }
+    if cfg.cpu == 0 {
+        return Err(ParseError("--cpu 必须 ≥1".into()));
     }
     Ok(cfg)
 }
@@ -1523,5 +1722,55 @@ mod tests {
         };
         assert_eq!(c.backend, "internal");
         assert!(cli(&["dupscan", "--ref", "r", "--gff", "g", "--backend", "mcscan"]).is_err());
+    }
+
+    #[test]
+    fn panorth_species_flags() {
+        let Cli::Panorth(c) = cli(&[
+            "panorth",
+            "--species",
+            "A=a.fa:a.gff",
+            "--species=b.gfa:b.gff",
+            "--rbh-min-id=40",
+            "--pan-pairs",
+            "3",
+            "--pan-keep-work",
+            "-o",
+            "orth.tsv",
+        ])
+        .unwrap()
+        else {
+            panic!("expected panorth");
+        };
+        assert_eq!(c.species.len(), 2);
+        assert_eq!(c.species[0].name, "A");
+        assert_eq!(c.species[0].genome, PathBuf::from("a.fa"));
+        assert_eq!(c.species[0].gff, PathBuf::from("a.gff"));
+        // 缺名 → 按输入序编号
+        assert_eq!(c.species[1].name, "sp2");
+        assert_eq!(c.min_id, 40.0);
+        assert_eq!(c.parallel_pairs, 3);
+        assert!(c.keep_work);
+        assert_eq!(c.output, PathBuf::from("orth.tsv"));
+        // 少于 2 物种 / 名字重复 / 段数错误 / 阈值出界 都要报错
+        assert!(cli(&["panorth", "--species", "a.fa:a.gff"]).is_err());
+        assert!(cli(&[
+            "panorth",
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "A=b.fa:b.gff"
+        ])
+        .is_err());
+        assert!(cli(&[
+            "panorth",
+            "--species",
+            "/p/with:colon:x:gfa:x:gff",
+            "--species",
+            "b.fa:b.gff"
+        ])
+        .is_err());
+        assert!(cli(&["panorth", "--species", "a:a", "--species", "b:b", "--rbh-min-id", "120"])
+            .is_err());
     }
 }

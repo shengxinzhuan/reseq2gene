@@ -76,7 +76,7 @@ pub(crate) fn env_bin_dir(python: &str) -> Option<PathBuf> {
 }
 
 /// 可执行文件定位：env bin 优先，再查 PATH。
-fn resolve_bin(cmd: &str, python: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_bin(cmd: &str, python: &str) -> Option<PathBuf> {
     let pb = Path::new(cmd);
     if pb.parent().map(|p| !p.as_os_str().is_empty()).unwrap_or(false) {
         return Some(pb.to_path_buf());
@@ -92,10 +92,10 @@ fn resolve_bin(cmd: &str, python: &str) -> Option<PathBuf> {
 }
 
 /// 跑一次子进程（cwd=wd，PATH 前置 env bin）。返回 (退出码, stdout, stderr)。
-fn run(cmd: &str, args: &[&str], wd: &Path, python: &str) -> Result<(i32, String, String), CommonError> {
+pub(crate) fn run(cmd: &str, args: &[&str], wd: &Path, python: &str) -> Result<(i32, String, String), CommonError> {
     let resolved = resolve_bin(cmd, python).ok_or_else(|| {
         CommonError::Param(format!(
-            "找不到 {cmd}（--jcvi-python 需指向 conda env 的 python，其同级 bin 需有 lastdb/lastal）"
+            "找不到 {cmd}（--jcvi-python/--pan-python 需指向 conda env 的 python，其同级 bin 需有 lastdb/lastal）"
         ))
     })?;
     let mut c = Command::new(&resolved);
