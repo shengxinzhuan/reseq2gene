@@ -782,6 +782,341 @@ fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// 基因区提取·B 段：参考/基因装载 → region 构建 → 摆放 → gapfill/局部组装 → dup 堆回。
+/// 不产出任何产物文件（writer 在 `write_target_artifacts`），便于多参考（pangenome）按物种循环。
+struct TargetPhase {
+    res: target::TargetResult,
+    tp: TargetParams,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_target_phase(
+    cfg: &Config,
+    unitigs: &[Unitig],
+    scaf_links: &[ScaffoldLink],
+    cached_reads: Option<&ReadCache>,
+    coverage_peak: f64,
+    t: &mut Instant,
+    refs: &[target::RefRecord],
+    gff_path: &Path,
+) -> Result<TargetPhase, Box<dyn Error>> {
+    let genes = target::parse_gff(gff_path)?;
+    eprintln!(
+        "[reseq2gene] 基因区提取: 参考 {} 条序列, 注释基因 {} 个 (flank ±{} bp)",
+        refs.len(),
+        genes.len(),
+        cfg.flank
+    );
+    let (regions, skipped) = target::build_regions(&genes, refs, cfg.flank);
+    let cds = protein::parse_cds(gff_path)?;
+    eprintln!("[reseq2gene] CDS 记录 {} 条（蛋白招募）", cds.len());
+    // --dup-groups：把串联/邻位重复的 gene 区并为 gang 域（共识一次，堆回各成员）
+    let (regions, mut dup_ann) = match &cfg.dup_groups {
+        Some(path) => {
+            let groups = reseq_graph::dupscan::read_groups(path)?;
+            let (regs, ann) = target::merge_gang_regions(&regions, &groups, refs);
+            eprintln!(
+                "[reseq2gene] dup-groups: {} 组应用（吸收非成员 region {}），region {} → {}，成员定位失败 {}（域级共识 + N-only 堆回）",
+                ann.merge.groups_applied,
+                ann.merge.absorbed_regions,
+                ann.merge.regions_in,
+                ann.merge.regions_out,
+                ann.unresolved_members,
+            );
+            (regs, Some(ann))
+        }
+        None => (regions, None),
+    };
+    if let Some(ann) = dup_ann.as_mut() {
+        // dosage 列用样本覆盖峰做分母（λ 未知时列输出 `-`）
+        ann.lambda = coverage_peak;
+    }
+    let mut tp = TargetParams::defaults();
+    tp.seed_k = cfg.target_seed_k;
+    tp.flank = cfg.flank;
+    tp.min_anchors = cfg.target_min_anchors;
+    tp.min_majority = if cfg.max_recall && !cfg.min_majority_set {
+        0.34
+    } else {
+        cfg.target_min_majority
+    };
+    tp.protein_k = cfg.protein_k;
+    tp.purge_alleles = !cfg.no_purge_alleles;
+    tp.allele_min_identity = cfg.allele_min_identity;
+    tp.allele_min_overlap = cfg.allele_min_overlap;
+    tp.allele_min_bp = cfg.allele_min_bp;
+    tp.allele_min_complexity = cfg.allele_min_complexity;
+    tp.allele_max_shift = cfg.allele_max_shift;
+    tp.sample_coverage_peak = coverage_peak;
+    tp.allele_max_cov_frac = cfg.allele_max_cov_frac;
+    tp.novel_rescue = !cfg.no_novel;
+    tp.novel_min_len = cfg.novel_min_len;
+    tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
+    let mut res = target::extract_targets_with_links(
+        unitigs,
+        refs,
+        regions,
+        &cds,
+        scaf_links,
+        &tp,
+        dup_ann.as_mut(),
+    );
+    res.dup = dup_ann;
+    // 剂量列：purge 后的 primary 摆放 cov_mean / λ（摆放不随后续阶段变化）
+    target::dup_dosage(&mut res, unitigs);
+    res.stats.genes_skipped_unknown_seqid = skipped;
+    log_stage(t, "target");
+    let (read_left, read_right): (&[std::path::PathBuf], &[std::path::PathBuf]) =
+        if !cfg.left.is_empty() {
+            (cfg.left.as_slice(), cfg.right.as_slice())
+        } else {
+            (cfg.single.as_slice(), &[])
+        };
+    if cfg.fill_gaps {
+        if read_left.is_empty() {
+            eprintln!("[reseq2gene] --fill-gaps 需要 reads 输入（--left/--single），已跳过");
+        } else {
+            let gp = reseq_graph::gapfill::GapFillParams {
+                k: if cfg.fill_k == 0 {
+                    cfg.target_seed_k
+                } else {
+                    cfg.fill_k
+                },
+                min_depth: cfg.fill_min_depth,
+                min_frac: cfg.fill_min_frac,
+                ..Default::default()
+            };
+            let gs = if let Some(cache) = &cached_reads {
+                reseq_graph::gapfill::fill_region_gaps_cached(
+                    &mut res.regions,
+                    refs,
+                    cache,
+                    &gp,
+                )?
+            } else {
+                reseq_graph::gapfill::fill_region_gaps(
+                    &mut res.regions,
+                    refs,
+                    read_left,
+                    read_right,
+                    cfg.seq_type,
+                    &gp,
+                )?
+            };
+            res.stats.gap_fill = true;
+            res.stats.gap_fill_reads = gs.reads;
+            res.stats.gap_fill_anchored = gs.anchored_reads;
+            res.stats.gap_fill_positions = gs.filled_positions;
+            res.stats.gap_fill_regions = gs.regions_touched;
+            res.stats.covered_bp = res.regions.iter().map(|r| r.covered).sum();
+            log_stage(t, "gapfill");
+            eprintln!(
+                "[reseq2gene] reads 补洞: reads={} 锚定={} 填补={} bp regions={}（只填 N，不改已有 contig 碱基）",
+                gs.reads, gs.anchored_reads, gs.filled_positions, gs.regions_touched
+            );
+        }
+    }
+    if cfg.local_assemble {
+        if read_left.is_empty() {
+            eprintln!("[reseq2gene] --local-assemble 需要 reads 输入（--left/--single），已跳过");
+        } else {
+            let lp = reseq_graph::localasm::LocalAsmParams {
+                k: cfg.local_k,
+                min_cov: cfg.local_min_cov,
+                min_reads: cfg.local_min_reads,
+                min_contig_bp: cfg.local_min_contig,
+                max_branch: cfg.local_max_branch,
+                anchor_k: cfg.target_seed_k,
+                ..Default::default()
+            };
+            let tmp = std::path::PathBuf::from(format!("{}.local_asm", cfg.output.display()));
+            let ls = if let Some(cache) = &cached_reads {
+                reseq_graph::localasm::local_assemble_regions_cached(
+                    &mut res.regions,
+                    refs,
+                    cache,
+                    &tmp,
+                    &lp,
+                )?
+            } else {
+                reseq_graph::localasm::local_assemble_regions(
+                    &mut res.regions,
+                    refs,
+                    read_left,
+                    read_right,
+                    cfg.seq_type,
+                    &tmp,
+                    &lp,
+                )?
+            };
+            res.stats.local_asm = true;
+            res.stats.local_asm_reads = ls.reads_binned;
+            res.stats.local_asm_contigs = ls.contigs;
+            res.stats.local_asm_contig_bp = ls.contig_bp;
+            res.stats.local_asm_positions = ls.filled_positions;
+            res.stats.local_asm_regions = ls.regions_filled;
+            res.stats.covered_bp = res.regions.iter().map(|r| r.covered).sum();
+            log_stage(t, "local-asm");
+            eprintln!(
+                "[reseq2gene] 局部组装: reads_seen={} 分箱={} pairs={} 尝试 regions={} 有 contig={} contigs={} bp={} 填补={} bp regions={}",
+                ls.reads_seen,
+                ls.reads_binned,
+                ls.pairs_binned,
+                ls.regions_attempted,
+                ls.regions_with_contigs,
+                ls.contigs,
+                ls.contig_bp,
+                ls.filled_positions,
+                ls.regions_filled
+            );
+        }
+    }
+    if res.dup.is_some() {
+        let bs = target::gang_backfill(&mut res);
+        log_stage(t, "dup-backfill");
+        let ann = res.dup.as_ref().unwrap();
+        eprintln!(
+            "[reseq2gene] dup 堆回: 借共识基因={} 填补={} bp regions={}（只填 N，manifest dup_share=shared）",
+            bs.genes_filled, bs.filled_bp, bs.regions_touched
+        );
+        eprintln!(
+            "[reseq2gene] dup 相位: 同组豁免 purge 判定={} 次，已标 hap 成员={}，剂量成员={}（dup_dosage = 成员体摆放 cov_mean/λ，λ={:.1}）",
+            ann.purge_exempt,
+            ann.hap.len(),
+            ann.dosage.len(),
+            ann.lambda,
+        );
+    }
+    let frac = if res.stats.total_region_bp == 0 {
+        0.0
+    } else {
+        res.stats.covered_bp as f64 / res.stats.total_region_bp as f64
+    };
+    eprintln!(
+        "[reseq2gene] 基因区: regions={} 有contig={} 缺失={} 覆盖={:.1}% 放置={} 锚定 contig={} (dna={} protein={} pe={}) 未知 seqid 跳过基因={}",
+        res.stats.num_regions,
+        res.stats.regions_with_contigs,
+        res.stats.missing_regions,
+        frac * 100.0,
+        res.stats.placements,
+        res.stats.contigs_placed,
+        res.stats.dna_placements,
+        res.stats.protein_placements,
+        res.stats.pe_placements,
+        skipped
+    );
+    Ok(TargetPhase { res, tp })
+}
+
+/// 基因区提取·D 段：全套 target_* 产物 writer（与单物种旧格式一致）。
+fn write_target_artifacts(
+    cfg: &Config,
+    art: &Artifacts,
+    phase: &TargetPhase,
+    refs: &[target::RefRecord],
+    unitigs: &[Unitig],
+) -> Result<(), Box<dyn Error>> {
+    let res = &phase.res;
+    let tp = &phase.tp;
+    target::write_region_fasta(&art.target_regions, res, refs)?;
+    target::write_gene_fasta(&art.target_genes, res, refs)?;
+    target::write_placements(&art.target_placements, res, refs)?;
+    target::write_purged_fasta(&art.target_purged, res, refs, unitigs)?;
+    target::write_alleles_tsv(&art.target_alleles, res, refs, unitigs)?;
+    target::write_het_tsv(&art.target_het, res, refs)?;
+    target::write_novel_fasta(&art.target_novel, res, refs, unitigs, cfg.pseudo_pad)?;
+    target::write_novel_gff3(&art.target_novel_gff, res, refs, unitigs, cfg.pseudo_pad)?;
+    target::write_novel_alt_fasta(
+        &art.target_novel_alt,
+        res,
+        refs,
+        unitigs,
+        cfg.pseudo_pad,
+    )?;
+    target::write_novel_alt_gff3(
+        &art.target_novel_alt_gff,
+        res,
+        refs,
+        unitigs,
+        cfg.pseudo_pad,
+    )?;
+    target::write_novel_alleles_tsv(&art.target_novel_alleles, res, unitigs)?;
+    target::write_gene_manifest(&art.target_gene_manifest, res, refs)?;
+    std::fs::write(&art.target_summary, target::summary_json(res, tp))?;
+    eprintln!(
+        "[reseq2gene] 等位清理: groups={} purged={} contig(s)={} bp={} 候选杂合位点={}",
+        res.stats.allele_groups,
+        res.stats.purged_placements,
+        res.stats.purged_contigs,
+        res.stats.purged_bp,
+        res.stats.het_sites
+    );
+    if cfg.verbose {
+        eprintln!(
+            "[reseq2gene] 候选补充(内部): pe_link={} orf={} bp={} groups={} alt={} alt_bp={}",
+            res.stats.novel_pe,
+            res.stats.novel_orf,
+            res.stats.novel_bp,
+            res.stats.novel_groups,
+            res.stats.novel_alt_contigs,
+            res.stats.novel_alt_bp
+        );
+    }
+    let ps = target::write_pseudo(
+        &art.target_pseudo,
+        &art.target_pseudo_gff,
+        res,
+        refs,
+        unitigs,
+        cfg.pseudo_mode,
+        cfg.pseudo_pad,
+    )?;
+    eprintln!(
+        "[reseq2gene] 伪染色体: records={} total={} bp contig特征={} 基因={} (full={} partial={} missing={})",
+        ps.records,
+        ps.total_bp,
+        ps.contig_features,
+        ps.genes,
+        ps.genes_full,
+        ps.genes_partial,
+        ps.genes_missing
+    );
+    eprintln!("[reseq2gene] → {}", art.target_regions.display());
+    eprintln!("[reseq2gene] → {}", art.target_genes.display());
+    eprintln!("[reseq2gene] → {}", art.target_placements.display());
+    eprintln!("[reseq2gene] → {}", art.target_purged.display());
+    eprintln!("[reseq2gene] → {}", art.target_alleles.display());
+    eprintln!("[reseq2gene] → {}", art.target_het.display());
+    eprintln!("[reseq2gene] → {}", art.target_novel.display());
+    eprintln!("[reseq2gene] → {}", art.target_novel_gff.display());
+    eprintln!("[reseq2gene] → {}", art.target_novel_alt.display());
+    eprintln!("[reseq2gene] → {}", art.target_novel_alt_gff.display());
+    eprintln!("[reseq2gene] → {}", art.target_novel_alleles.display());
+    eprintln!("[reseq2gene] → {}", art.target_gene_manifest.display());
+    eprintln!("[reseq2gene] → {}", art.target_summary.display());
+    eprintln!("[reseq2gene] → {}", art.target_pseudo.display());
+    eprintln!("[reseq2gene] → {}", art.target_pseudo_gff.display());
+    if cfg.alt_pseudo {
+        let ps = target::write_pseudo_alt(
+            &art.target_pseudo_alt,
+            &art.target_pseudo_alt_gff,
+            res,
+            refs,
+            unitigs,
+            cfg.pseudo_mode,
+            cfg.pseudo_pad,
+        )?;
+        eprintln!(
+            "[reseq2gene] 第二套等位伪染色体: records={} total={} bp contig特征={}",
+            ps.records, ps.total_bp, ps.contig_features
+        );
+        eprintln!("[reseq2gene] → {}", art.target_pseudo_alt.display());
+        eprintln!("[reseq2gene] → {}", art.target_pseudo_alt_gff.display());
+    }
+    Ok(())
+}
+
+
 fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
     // 让 rayon 驱动的阶段（unitig / scaffold / target）也遵守 --cpu。
     let _ = rayon::ThreadPoolBuilder::new()
@@ -817,308 +1152,20 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
     output::write_fasta(&art.fasta, &unitigs)?;
 
     // ---- 7. 参考引导的基因区提取 ----
+    // ---- 7. 参考引导的基因区提取 ----
     if let (Some(ref_path), Some(gff_path)) = (&cfg.reference, &cfg.gff) {
         let refs = target::read_reference(ref_path)?;
-        let genes = target::parse_gff(gff_path)?;
-        eprintln!(
-            "[reseq2gene] 基因区提取: 参考 {} 条序列, 注释基因 {} 个 (flank ±{} bp)",
-            refs.len(),
-            genes.len(),
-            cfg.flank
-        );
-        let (regions, skipped) = target::build_regions(&genes, &refs, cfg.flank);
-        let cds = protein::parse_cds(gff_path)?;
-        eprintln!("[reseq2gene] CDS 记录 {} 条（蛋白招募）", cds.len());
-        // --dup-groups：把串联/邻位重复的 gene 区并为 gang 域（共识一次，堆回各成员）
-        let (regions, mut dup_ann) = match &cfg.dup_groups {
-            Some(path) => {
-                let groups = reseq_graph::dupscan::read_groups(path)?;
-                let (regs, ann) = target::merge_gang_regions(&regions, &groups, &refs);
-                eprintln!(
-                    "[reseq2gene] dup-groups: {} 组应用（吸收非成员 region {}），region {} → {}，成员定位失败 {}（域级共识 + N-only 堆回）",
-                    ann.merge.groups_applied,
-                    ann.merge.absorbed_regions,
-                    ann.merge.regions_in,
-                    ann.merge.regions_out,
-                    ann.unresolved_members,
-                );
-                (regs, Some(ann))
-            }
-            None => (regions, None),
-        };
-        if let Some(ann) = dup_ann.as_mut() {
-            // dosage 列用样本覆盖峰做分母（λ 未知时列输出 `-`）
-            ann.lambda = coverage_peak;
-        }
-        let mut tp = TargetParams::defaults();
-        tp.seed_k = cfg.target_seed_k;
-        tp.flank = cfg.flank;
-        tp.min_anchors = cfg.target_min_anchors;
-        tp.min_majority = if cfg.max_recall && !cfg.min_majority_set {
-            0.34
-        } else {
-            cfg.target_min_majority
-        };
-        tp.protein_k = cfg.protein_k;
-        tp.purge_alleles = !cfg.no_purge_alleles;
-        tp.allele_min_identity = cfg.allele_min_identity;
-        tp.allele_min_overlap = cfg.allele_min_overlap;
-        tp.allele_min_bp = cfg.allele_min_bp;
-        tp.allele_min_complexity = cfg.allele_min_complexity;
-        tp.allele_max_shift = cfg.allele_max_shift;
-        tp.sample_coverage_peak = coverage_peak;
-        tp.allele_max_cov_frac = cfg.allele_max_cov_frac;
-        tp.novel_rescue = !cfg.no_novel;
-        tp.novel_min_len = cfg.novel_min_len;
-        tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
-        let mut res = target::extract_targets_with_links(
+        let phase = run_target_phase(
+            &cfg,
             &unitigs,
-            &refs,
-            regions,
-            &cds,
             &scaf_links,
-            &tp,
-            dup_ann.as_mut(),
-        );
-        res.dup = dup_ann;
-        // 剂量列：purge 后的 primary 摆放 cov_mean / λ（摆放不随后续阶段变化）
-        target::dup_dosage(&mut res, &unitigs);
-        res.stats.genes_skipped_unknown_seqid = skipped;
-        log_stage(&mut t, "target");
-        let (read_left, read_right): (&[std::path::PathBuf], &[std::path::PathBuf]) =
-            if !cfg.left.is_empty() {
-                (cfg.left.as_slice(), cfg.right.as_slice())
-            } else {
-                (cfg.single.as_slice(), &[])
-            };
-        if cfg.fill_gaps {
-            if read_left.is_empty() {
-                eprintln!("[reseq2gene] --fill-gaps 需要 reads 输入（--left/--single），已跳过");
-            } else {
-                let gp = reseq_graph::gapfill::GapFillParams {
-                    k: if cfg.fill_k == 0 {
-                        cfg.target_seed_k
-                    } else {
-                        cfg.fill_k
-                    },
-                    min_depth: cfg.fill_min_depth,
-                    min_frac: cfg.fill_min_frac,
-                    ..Default::default()
-                };
-                let gs = if let Some(cache) = &cached_reads {
-                    reseq_graph::gapfill::fill_region_gaps_cached(
-                        &mut res.regions,
-                        &refs,
-                        cache,
-                        &gp,
-                    )?
-                } else {
-                    reseq_graph::gapfill::fill_region_gaps(
-                        &mut res.regions,
-                        &refs,
-                        read_left,
-                        read_right,
-                        cfg.seq_type,
-                        &gp,
-                    )?
-                };
-                res.stats.gap_fill = true;
-                res.stats.gap_fill_reads = gs.reads;
-                res.stats.gap_fill_anchored = gs.anchored_reads;
-                res.stats.gap_fill_positions = gs.filled_positions;
-                res.stats.gap_fill_regions = gs.regions_touched;
-                res.stats.covered_bp = res.regions.iter().map(|r| r.covered).sum();
-                log_stage(&mut t, "gapfill");
-                eprintln!(
-                    "[reseq2gene] reads 补洞: reads={} 锚定={} 填补={} bp regions={}（只填 N，不改已有 contig 碱基）",
-                    gs.reads, gs.anchored_reads, gs.filled_positions, gs.regions_touched
-                );
-            }
-        }
-        if cfg.local_assemble {
-            if read_left.is_empty() {
-                eprintln!("[reseq2gene] --local-assemble 需要 reads 输入（--left/--single），已跳过");
-            } else {
-                let lp = reseq_graph::localasm::LocalAsmParams {
-                    k: cfg.local_k,
-                    min_cov: cfg.local_min_cov,
-                    min_reads: cfg.local_min_reads,
-                    min_contig_bp: cfg.local_min_contig,
-                    max_branch: cfg.local_max_branch,
-                    anchor_k: cfg.target_seed_k,
-                    ..Default::default()
-                };
-                let tmp = std::path::PathBuf::from(format!("{}.local_asm", cfg.output.display()));
-                let ls = if let Some(cache) = &cached_reads {
-                    reseq_graph::localasm::local_assemble_regions_cached(
-                        &mut res.regions,
-                        &refs,
-                        cache,
-                        &tmp,
-                        &lp,
-                    )?
-                } else {
-                    reseq_graph::localasm::local_assemble_regions(
-                        &mut res.regions,
-                        &refs,
-                        read_left,
-                        read_right,
-                        cfg.seq_type,
-                        &tmp,
-                        &lp,
-                    )?
-                };
-                res.stats.local_asm = true;
-                res.stats.local_asm_reads = ls.reads_binned;
-                res.stats.local_asm_contigs = ls.contigs;
-                res.stats.local_asm_contig_bp = ls.contig_bp;
-                res.stats.local_asm_positions = ls.filled_positions;
-                res.stats.local_asm_regions = ls.regions_filled;
-                res.stats.covered_bp = res.regions.iter().map(|r| r.covered).sum();
-                log_stage(&mut t, "local-asm");
-                eprintln!(
-                    "[reseq2gene] 局部组装: reads_seen={} 分箱={} pairs={} 尝试 regions={} 有 contig={} contigs={} bp={} 填补={} bp regions={}",
-                    ls.reads_seen,
-                    ls.reads_binned,
-                    ls.pairs_binned,
-                    ls.regions_attempted,
-                    ls.regions_with_contigs,
-                    ls.contigs,
-                    ls.contig_bp,
-                    ls.filled_positions,
-                    ls.regions_filled
-                );
-            }
-        }
-        if res.dup.is_some() {
-            let bs = target::gang_backfill(&mut res);
-            log_stage(&mut t, "dup-backfill");
-            let ann = res.dup.as_ref().unwrap();
-            eprintln!(
-                "[reseq2gene] dup 堆回: 借共识基因={} 填补={} bp regions={}（只填 N，manifest dup_share=shared）",
-                bs.genes_filled, bs.filled_bp, bs.regions_touched
-            );
-            eprintln!(
-                "[reseq2gene] dup 相位: 同组豁免 purge 判定={} 次，已标 hap 成员={}，剂量成员={}（dup_dosage = 成员体摆放 cov_mean/λ，λ={:.1}）",
-                ann.purge_exempt,
-                ann.hap.len(),
-                ann.dosage.len(),
-                ann.lambda,
-            );
-        }
-        let frac = if res.stats.total_region_bp == 0 {
-            0.0
-        } else {
-            res.stats.covered_bp as f64 / res.stats.total_region_bp as f64
-        };
-        eprintln!(
-            "[reseq2gene] 基因区: regions={} 有contig={} 缺失={} 覆盖={:.1}% 放置={} 锚定 contig={} (dna={} protein={} pe={}) 未知 seqid 跳过基因={}",
-            res.stats.num_regions,
-            res.stats.regions_with_contigs,
-            res.stats.missing_regions,
-            frac * 100.0,
-            res.stats.placements,
-            res.stats.contigs_placed,
-            res.stats.dna_placements,
-            res.stats.protein_placements,
-            res.stats.pe_placements,
-            skipped
-        );
-        target::write_region_fasta(&art.target_regions, &res, &refs)?;
-        target::write_gene_fasta(&art.target_genes, &res, &refs)?;
-        target::write_placements(&art.target_placements, &res, &refs)?;
-        target::write_purged_fasta(&art.target_purged, &res, &refs, &unitigs)?;
-        target::write_alleles_tsv(&art.target_alleles, &res, &refs, &unitigs)?;
-        target::write_het_tsv(&art.target_het, &res, &refs)?;
-        target::write_novel_fasta(&art.target_novel, &res, &refs, &unitigs, cfg.pseudo_pad)?;
-        target::write_novel_gff3(&art.target_novel_gff, &res, &refs, &unitigs, cfg.pseudo_pad)?;
-        target::write_novel_alt_fasta(
-            &art.target_novel_alt,
-            &res,
+            cached_reads.as_ref(),
+            coverage_peak,
+            &mut t,
             &refs,
-            &unitigs,
-            cfg.pseudo_pad,
+            gff_path,
         )?;
-        target::write_novel_alt_gff3(
-            &art.target_novel_alt_gff,
-            &res,
-            &refs,
-            &unitigs,
-            cfg.pseudo_pad,
-        )?;
-        target::write_novel_alleles_tsv(&art.target_novel_alleles, &res, &unitigs)?;
-        target::write_gene_manifest(&art.target_gene_manifest, &res, &refs)?;
-        std::fs::write(&art.target_summary, target::summary_json(&res, &tp))?;
-        eprintln!(
-            "[reseq2gene] 等位清理: groups={} purged={} contig(s)={} bp={} 候选杂合位点={}",
-            res.stats.allele_groups,
-            res.stats.purged_placements,
-            res.stats.purged_contigs,
-            res.stats.purged_bp,
-            res.stats.het_sites
-        );
-        if cfg.verbose {
-            eprintln!(
-                "[reseq2gene] 候选补充(内部): pe_link={} orf={} bp={} groups={} alt={} alt_bp={}",
-                res.stats.novel_pe,
-                res.stats.novel_orf,
-                res.stats.novel_bp,
-                res.stats.novel_groups,
-                res.stats.novel_alt_contigs,
-                res.stats.novel_alt_bp
-            );
-        }
-        let ps = target::write_pseudo(
-            &art.target_pseudo,
-            &art.target_pseudo_gff,
-            &res,
-            &refs,
-            &unitigs,
-            cfg.pseudo_mode,
-            cfg.pseudo_pad,
-        )?;
-        eprintln!(
-            "[reseq2gene] 伪染色体: records={} total={} bp contig特征={} 基因={} (full={} partial={} missing={})",
-            ps.records,
-            ps.total_bp,
-            ps.contig_features,
-            ps.genes,
-            ps.genes_full,
-            ps.genes_partial,
-            ps.genes_missing
-        );
-        eprintln!("[reseq2gene] → {}", art.target_regions.display());
-        eprintln!("[reseq2gene] → {}", art.target_genes.display());
-        eprintln!("[reseq2gene] → {}", art.target_placements.display());
-        eprintln!("[reseq2gene] → {}", art.target_purged.display());
-        eprintln!("[reseq2gene] → {}", art.target_alleles.display());
-        eprintln!("[reseq2gene] → {}", art.target_het.display());
-        eprintln!("[reseq2gene] → {}", art.target_novel.display());
-        eprintln!("[reseq2gene] → {}", art.target_novel_gff.display());
-        eprintln!("[reseq2gene] → {}", art.target_novel_alt.display());
-        eprintln!("[reseq2gene] → {}", art.target_novel_alt_gff.display());
-        eprintln!("[reseq2gene] → {}", art.target_novel_alleles.display());
-        eprintln!("[reseq2gene] → {}", art.target_gene_manifest.display());
-        eprintln!("[reseq2gene] → {}", art.target_summary.display());
-        eprintln!("[reseq2gene] → {}", art.target_pseudo.display());
-        eprintln!("[reseq2gene] → {}", art.target_pseudo_gff.display());
-        if cfg.alt_pseudo {
-            let ps = target::write_pseudo_alt(
-                &art.target_pseudo_alt,
-                &art.target_pseudo_alt_gff,
-                &res,
-                &refs,
-                &unitigs,
-                cfg.pseudo_mode,
-                cfg.pseudo_pad,
-            )?;
-            eprintln!(
-                "[reseq2gene] 第二套等位伪染色体: records={} total={} bp contig特征={}",
-                ps.records, ps.total_bp, ps.contig_features
-            );
-            eprintln!("[reseq2gene] → {}", art.target_pseudo_alt.display());
-            eprintln!("[reseq2gene] → {}", art.target_pseudo_alt_gff.display());
-        }
+        write_target_artifacts(&cfg, &art, &phase, &refs, &unitigs)?;
     }
 
     // ---- 8. 输出 ----
