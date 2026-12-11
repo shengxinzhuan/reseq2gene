@@ -390,11 +390,10 @@ pub fn purge_alleles(
         .par_iter_mut()
         .enumerate()
         .map(|(ri, slot)| {
-            let mut placements = std::slice::from_mut(slot);
             let mut purged: Vec<PurgedPlacement> = Vec::new();
             let mut groups: Vec<AlleleGroup> = Vec::new();
             let mut het_out: Vec<HetSite> = Vec::new();
-            let n = placements[ri].len();
+            let n = slot.len();
             if n < 2 {
                 return (None, purged, groups, het_out);
             }
@@ -402,33 +401,33 @@ pub fn purge_alleles(
         // ---- 1. 以"近同区间 + 高一致性"建并查集 ----
         let mut uf: Vec<usize> = (0..n).collect();
         let mut order: Vec<usize> = (0..n).collect();
-        order.sort_unstable_by_key(|&i| placements[ri][i].start);
+        order.sort_unstable_by_key(|&i| slot[i].start);
         let mut active: Vec<usize> = Vec::new();
 
         for &i in &order {
             let (si, ei) = {
-                let pl = &placements[ri][i];
+                let pl = &slot[i];
                 (pl.start, pl.start + pl.len as i64)
             };
             active.retain(|&j| {
-                let pj = &placements[ri][j];
+                let pj = &slot[j];
                 pj.start + pj.len as i64 > si
             });
             for &j in &active {
                 let (sj, ej) = {
-                    let pj = &placements[ri][j];
+                    let pj = &slot[j];
                     (pj.start, pj.start + pj.len as i64)
                 };
                 let ov = (ei.min(ej) - si.max(sj)).max(0);
-                let min_len = placements[ri][i].len.min(placements[ri][j].len) as i64;
+                let min_len = slot[i].len.min(slot[j].len) as i64;
                 let need =
                     ((min_len as f64 * p.min_overlap).ceil() as i64).max(p.min_overlap_bp as i64);
                 // shift 最多会改变 2*max_shift 的重叠量，先做廉价拒绝
                 if ov + 2 * p.max_shift < need {
                     continue;
                 }
-                let (a, pa) = (&contigs[placements[ri][i].contig], &placements[ri][i]);
-                let (b, pb) = (&contigs[placements[ri][j].contig], &placements[ri][j]);
+                let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
+                let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
                 if !comparable_pair(contigs, pa, pb, p) {
                     continue;
                 }
@@ -473,8 +472,8 @@ pub fn purge_alleles(
             }
             // primary：优先覆盖更长，其次来源可靠、锚点多、覆盖度高。
             members.sort_by(|&x, &y| {
-                let a = &placements[ri][x];
-                let b = &placements[ri][y];
+                let a = &slot[x];
+                let b = &slot[y];
                 b.len
                     .cmp(&a.len)
                     .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
@@ -489,7 +488,7 @@ pub fn purge_alleles(
             });
 
             let pi = members[0];
-            let pp = placements[ri][pi].clone();
+            let pp = slot[pi].clone();
             let (pa_u, pa_pl) = (&contigs[pp.contig], &pp);
             let mut alt_contigs: Vec<usize> = Vec::new();
             let mut group_ident = 1.0f64;
@@ -498,7 +497,7 @@ pub fn purge_alleles(
             let mut group_class = PurgeClass::Contained;
 
             for &mi in &members[1..] {
-                let pm = placements[ri][mi].clone();
+                let pm = slot[mi].clone();
                 if !comparable_pair(contigs, pa_pl, &pm, p) {
                     continue;
                 }
@@ -577,7 +576,7 @@ pub fn purge_alleles(
 
         let kept = if !drop.is_empty() {
             let mut kept = Vec::with_capacity(n.saturating_sub(drop.len()));
-            for (i, pl) in placements[ri].iter().enumerate() {
+            for (i, pl) in slot.iter().enumerate() {
                 if !drop.contains(&i) {
                     kept.push(pl.clone());
                 }
@@ -693,6 +692,36 @@ mod tests {
         assert_eq!(res.purged[0].class, PurgeClass::Contained);
         assert_eq!(res.purged[0].het_sites, 0);
         assert_eq!(pls[0].len(), 1);
+    }
+
+    /// Regression: outer region loop was parallelized — high region indices
+    /// must index the correct region (caught a from_mut shadowing panic).
+    #[test]
+    fn many_regions_purge_with_high_indices() {
+        let a = rand_seq(1500, 21);
+        let b = a[400..1000].to_vec();
+        let contigs = vec![unitig(a), unitig(b)];
+        // 5000 个 region：前 1000 有等位冗余对（应 purge），其余单条
+        let mut pls: Vec<Vec<TargetPlacement>> = (0..5000u32)
+            .map(|ri| {
+                if ri < 1000 {
+                    vec![dna(0, 250, 1500), dna(1, 650, 600)]
+                } else {
+                    vec![dna(0, 250, 1500)]
+                }
+            })
+            .collect();
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        assert_eq!(res.purged.len(), 1000, "region 顺序不得错位");
+        assert!(res.purged.iter().map(|p| p.region).eq(0..1000), "purged 按 region 升序");
+        assert!(res.groups.iter().map(|g| g.region).eq(0..1000));
+        for ri in 0..1000 {
+            assert_eq!(pls[ri].len(), 1, "region {ri} 应删冗余");
+            assert_eq!(pls[ri][0].contig, 0);
+        }
+        for ri in 1000..5000 {
+            assert_eq!(pls[ri].len(), 1, "region {ri} 不应被误动");
+        }
     }
 
     #[test]
