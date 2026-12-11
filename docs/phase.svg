@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="860" viewBox="0 0 1240 860" font-family="'Comic Sans MS','Chalkboard SE','ZCOOL KuaiLe','Muyao-Softbrush','Noto Sans CJK SC','PingFang SC','Microsoft YaHei',cursive,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto"><path d="M0,0 L9,5 L0,10 z" fill="#595959"/></marker>
+    <marker id="arrO" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto"><path d="M0,0 L9,5 L0,10 z" fill="#FAAD14"/></marker>
+    <marker id="arrR" markerWidth="9" markerHeight="9" refX="6" refY="5" orient="auto"><path d="M0,0 L8,4.5 L0,9 z" fill="#CF1322"/></marker>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="3" dy="4" stdDeviation="3" flood-color="#000000" flood-opacity="0.12"/></filter>
+  </defs>
+  <rect width="1240" height="860" fill="#FFFFFF"/>
+  <circle cx="1170" cy="70" r="40" fill="#FCFCFE"/>
+  <circle cx="90" cy="90" r="26" fill="#FCFCFE"/>
+
+  <text x="620" y="52" font-size="26" font-weight="bold" text-anchor="middle" fill="#262626">assembly --phase：F1 类群的 N 路画布互斥分相</text>
+  <text x="620" y="82" font-size="13" text-anchor="middle" fill="#8C8C8C">每条 contig 按跨画布 anchors 唯一归属；并列或差距不足 margin → ambig 只出表不出序列；缺侧如实全 N，绝不跨系借用</text>
+  <path d="M200,44 l4,-10 4,10 10,4 -10,4 -4,10 -4,-10 -10,-4 z" fill="#FAAD14"/>
+  <path d="M1036,60 l3,-8 3,8 8,3 -8,3 -3,8 -3,-8 -8,-3 z" fill="#FAAD14"/>
+
+  <!-- ============ panel 1: F1 biology and score ============ -->
+  <rect x="50" y="108" width="1140" height="176" rx="16" fill="#FCFCFD" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="142" r="16" fill="#1890FF"/><text x="84" y="148" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">1</text>
+  <text x="112" y="148" font-size="16" font-weight="bold" fill="#333">样本是 F1：每 locus 一条 P 系等位、一条 W 系等位；每系又是亲本双单倍型的重组体 → 想要 4 套"纯"切片</text>
+
+  <g transform="translate(110,176)">
+    <text x="0" y="0" font-size="12" fill="#8C8C8C">样本 F1（每 locus 一对等位）</text>
+    <rect x="0" y="10" width="420" height="26" rx="6" fill="#F0F5FF" stroke="#ADC6FF"/>
+    <rect x="18"  y="14" width="40" height="18" rx="3" fill="#1890FF"/><rect x="60"  y="14" width="40" height="18" rx="3" fill="#EB2F96"/>
+    <rect x="118" y="14" width="40" height="18" rx="3" fill="#722ED1"/><rect x="160" y="14" width="40" height="18" rx="3" fill="#389E0D"/>
+    <rect x="218" y="14" width="40" height="18" rx="3" fill="#1890FF"/><rect x="260" y="14" width="40" height="18" rx="3" fill="#EB2F96"/>
+    <rect x="318" y="14" width="40" height="18" rx="3" fill="#722ED1"/><rect x="360" y="14" width="40" height="18" rx="3" fill="#BFBFBF"/>
+    <text x="420" y="48" font-size="11" fill="#CF1322" text-anchor="end">灰＝该系真缺（PAV）</text>
+    <text x="0" y="74" font-size="12" fill="#8C8C8C">N 张画布（= pan 模式各参考）→ 摆放计分：同一 contig，跨画布比 anchors</text>
+    <rect x="0" y="82" width="420" height="44" rx="8" fill="#FFFFFF" stroke="#8C8C8C" stroke-width="1.6" filter="url(#sh)"/>
+    <text x="14"  y="100" font-size="12" fill="#595959">NODE_16</text>
+    <text x="110" y="100" font-size="12" fill="#1890FF" font-weight="bold">P1:866</text>
+    <text x="186" y="100" font-size="12" fill="#722ED1">P2:399</text>
+    <text x="262" y="100" font-size="12" fill="#EB2F96">W1:55</text>
+    <text x="330" y="100" font-size="12" fill="#389E0D">W2:28</text>
+    <text x="14" y="119" font-size="11" fill="#8C8C8C">ratio = 头名/次名 = 866/399 = 2.17 ≥ margin 2</text>
+  </g>
+
+  <g transform="translate(596,176)">
+    <text x="0" y="0" font-size="12" fill="#8C8C8C">反例（同样如实入表）</text>
+    <rect x="0" y="10" width="520" height="70" rx="8" fill="#FFFFFF" stroke="#8C8C8C" stroke-width="1.6"/>
+    <text x="14"  y="32" font-size="12" fill="#595959">NODE_7  980｜980｜980｜980</text>
+    <text x="14" y="52" font-size="12" fill="#CF1322">→ ambig:tie（等距 / 共线性 filler，二义）</text>
+    <text x="14" y="70" font-size="12" fill="#595959">NODE_11 881｜456｜82｜62 → ratio 1.93 ＜ margin → <tspan fill="#CF1322">ambig:margin</tspan></text>
+    <text x="0" y="98" font-size="11" fill="#8C8C8C">宁出表不出序列：硬塞归属必污染下游分型</text>
+  </g>
+  <!-- ============ panel 2: exclusive assignment ============ -->
+  <rect x="50" y="300" width="1140" height="170" rx="16" fill="#FCFCFD" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="334" r="16" fill="#FAAD14"/><text x="84" y="340" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">2</text>
+  <text x="112" y="340" font-size="16" font-weight="bold" fill="#333">互斥归属 classify：一个 contig 只有一个东家</text>
+
+  <g transform="translate(110,362)">
+    <rect x="0" y="0" width="300" height="88" rx="12" fill="#FFFFFF" stroke="#389E0D" stroke-width="2.4" filter="url(#sh)"/>
+    <text x="150" y="26" font-size="14" font-weight="bold" fill="#389E0D" text-anchor="middle">owner:si</text>
+    <text x="150" y="48" font-size="12" fill="#595959" text-anchor="middle">独摆，或 ≥ margin × 次名</text>
+    <text x="150" y="70" font-size="12" fill="#8C8C8C" text-anchor="middle">--phase-margin 默认 2（1–100）</text>
+  </g>
+  <g transform="translate(470,362)">
+    <rect x="0" y="0" width="300" height="88" rx="12" fill="#FFFFFF" stroke="#CF1322" stroke-width="2.4" stroke-dasharray="7 5" filter="url(#sh)"/>
+    <text x="150" y="26" font-size="14" font-weight="bold" fill="#CF1322" text-anchor="middle">ambig（tie / margin）</text>
+    <text x="150" y="48" font-size="12" fill="#595959" text-anchor="middle">并列或差距不足 → 逐出全部切片</text>
+    <text x="150" y="70" font-size="12" fill="#8C8C8C" text-anchor="middle">out.phase.tsv 全量可溯源</text>
+  </g>
+  <g transform="translate(830,362)">
+    <rect x="0" y="0" width="300" height="88" rx="12" fill="#FFFFFF" stroke="#8C8C8C" stroke-width="2.4" filter="url(#sh)"/>
+    <text x="150" y="26" font-size="14" font-weight="bold" fill="#595959" text-anchor="middle">unplaced</text>
+    <text x="150" y="48" font-size="12" fill="#595959" text-anchor="middle">零证据 → 进每套过滤集重拼</text>
+    <text x="150" y="70" font-size="12" fill="#8C8C8C" text-anchor="middle">竞争环境变了可能落位回收</text>
+  </g>
+  <text x="620" y="520" font-size="12" text-anchor="middle" fill="#8C8C8C">score = 该 contig 在该画布全部摆放（dna/protein/pe）的 anchors 合计 = locus 粒度（unitig 在分歧泡处天然断开）</text>
+  <path d="M620,470 q0,18 0,30" fill="none" stroke="#595959" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- ============ panel 3: pure slices and QC ============ -->
+  <rect x="50" y="548" width="1140" height="240" rx="16" fill="#FCFCFD" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="582" r="16" fill="#722ED1"/><text x="84" y="588" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">3</text>
+  <text x="112" y="588" font-size="16" font-weight="bold" fill="#333">逐画布重走抽取：Owner(si) ∪ Unplaced 过滤 → 纯净切片 out.&lt;sp&gt;.phase.*（Phase C 借用禁用）</text>
+
+  <g transform="translate(110,610)">
+    <rect x="0" y="0" width="156" height="108" rx="10" fill="#FFFFFF" stroke="#1890FF" stroke-width="2" filter="url(#sh)"/>
+    <rect x="12" y="14" width="132" height="12" rx="5" fill="#1890FF"/>
+    <text x="78" y="52" font-size="12" font-weight="bold" fill="#1890FF" text-anchor="middle">p.hap1 切片</text>
+    <text x="78" y="72" font-size="10" fill="#595959" text-anchor="middle">out.p.hap1.phase</text>
+    <text x="78" y="88" font-size="10" fill="#595959" text-anchor="middle">.target_pseudo.fa …</text>
+  </g>
+  <g transform="translate(286,610)">
+    <rect x="0" y="0" width="156" height="108" rx="10" fill="#FFFFFF" stroke="#722ED1" stroke-width="2" filter="url(#sh)"/>
+    <rect x="12" y="14" width="132" height="12" rx="5" fill="#722ED1"/>
+    <text x="78" y="52" font-size="12" font-weight="bold" fill="#722ED1" text-anchor="middle">p.hap2 切片</text>
+    <text x="78" y="72" font-size="10" fill="#595959" text-anchor="middle">同一 contig 集，互斥归属</text>
+    <text x="78" y="88" font-size="10" fill="#595959" text-anchor="middle">两 P 切片零交集</text>
+  </g>
+  <g transform="translate(462,610)">
+    <rect x="0" y="0" width="156" height="108" rx="10" fill="#FFFFFF" stroke="#EB2F96" stroke-width="2" filter="url(#sh)"/>
+    <rect x="12" y="14" width="132" height="12" rx="5" fill="#EB2F96"/>
+    <text x="78" y="52" font-size="12" font-weight="bold" fill="#EB2F96" text-anchor="middle">w.hap1 切片</text>
+    <text x="78" y="72" font-size="10" fill="#595959" text-anchor="middle">PAV 位点保持全 N</text>
+    <text x="78" y="88" font-size="10" fill="#595959" text-anchor="middle">各自亲本坐标</text>
+  </g>
+  <g transform="translate(638,610)">
+    <rect x="0" y="0" width="156" height="108" rx="10" fill="#FFFFFF" stroke="#389E0D" stroke-width="2" filter="url(#sh)"/>
+    <rect x="12" y="14" width="132" height="12" rx="5" fill="#389E0D"/>
+    <text x="78" y="52" font-size="12" font-weight="bold" fill="#389E0D" text-anchor="middle">w.hap2 切片</text>
+    <text x="78" y="72" font-size="10" fill="#595959" text-anchor="middle">xspecies 借用 × 禁用</text>
+    <text x="78" y="88" font-size="10" fill="#595959" text-anchor="middle">N 路 = 2–8 画布通用</text>
+  </g>
+  <g transform="translate(814,610)">
+    <rect x="0" y="0" width="316" height="108" rx="10" fill="#FFF7E6" stroke="#FAAD14" stroke-width="2" filter="url(#sh)"/>
+    <text x="158" y="26" font-size="13" font-weight="bold" fill="#AD6800" text-anchor="middle">QC：F1 先验 = 每 locus 每系恰中 1</text>
+    <text x="158" y="50" font-size="12" fill="#595959" text-anchor="middle">out.phase_locus.tsv · lineage 列</text>
+    <text x="158" y="70" font-size="12" font-weight="bold" fill="#AD6800" text-anchor="middle">P1of2|W1of2 ✓ · P2of2 / P0of2 点名</text>
+    <text x="158" y="92" font-size="11" fill="#8C8C8C" text-anchor="middle">命中阈值：覆盖 ≥ span/10（防边缘 bleed）</text>
+  </g>
+  <text x="620" y="758" font-size="12" text-anchor="middle" fill="#8C8C8C">共识视图（不带 --phase 的 pan 产物）逐字节不变；分相视图与它同屏并存，两套一起交付</text>
+  <path d="M620,718 q0,18 0,26" fill="none" stroke="#FAAD14" stroke-width="2" marker-end="url(#arrO)"/>
+
+  <text x="620" y="826" font-size="11" text-anchor="middle" fill="#BFBFBF">契约：#phase v1（contig/assignment/ratio/anchors_sp×N）· #phase-locus-table v1（lineage + :gene/:share/:covered）· 默认路径零改动</text>
+</svg>

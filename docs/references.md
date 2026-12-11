@@ -253,3 +253,34 @@
   种内 `shared`（同基因内部证据永远先于跨物种借据）。合成 e2e（work/pan_e2e.py）
   以"donor 全画满 vs receiver 假拷贝全 N"钉死语义，并断言借出方切片与单参考
   基线逐字节同（零污染）。
+
+## --phase：F1 分相的互斥归属
+
+- **为什么分数只用 `anchors`**：分相要跨画布可比的单一标量。`len`（摆放长度）
+  不可比——同一 contig 在多张画布都可能摆得长（共线性 filler 谁都能接住）；
+  `n_regions` 受区域合并粒度干扰（flank 相接即并区）。`anchors` 是唯一在
+  dna/protein/pe 三种摆放来源下都有定义、且同进程同 unitigs 切片索引下严格
+  可加的计数，聚合语义（跨 region 求和）由单测钉死。
+- **归属即 locus 粒度**：`place_contig` 契约保证每条 contig 在每张画布只有
+  一条摆放（胜者簇，内部要求 ≥2× 次簇），所以"跨画布 anchors 比大小"就是
+  "这条序列更像谁的等位"——真实拓扑里 unitig 在分歧泡处天然断开，共线性
+  filler 不进任何 locus 窗口，逐 contig 聚合不会跨位点混票。
+- **宁缺毋滥**：并列（含 4 画布全等距 = 共线 filler 特征）与差距不足 margin
+  一律 `ambig`，只进 `#phase v1` 表不进任何切片——硬塞归属对下游分型是污染，
+  而表可以复核（`--phase-margin` 可在 1–100 重切）。`unplaced` 则相反，随每套
+  过滤集重走抽取：互斥竞争消失后可能自发落位（回收），这是"排除"与"回收"
+  不对称的由来。
+- **lineage 命中阈值 span/10**：邻位 owner contig 的摆放会蹭进本 locus 基因窗
+  几十 bp（合成四路夹具实测 37 bp），covered>0 判命中会被这种边缘 bleed
+  污染系谱 QC；改为覆盖 ≥ 成员 span 的 1/10 才算"该切片携带该位点"，
+  `covered` 列本体仍报原始值。
+- **必须整体重走 Phase B 而非事后重画**：gapfill/local-asm 补进的碱基不产生
+  placement 记录，任何基于 placement 子集的"重画"都会系统性漏掉补回序列；
+  `run_target_phase` 无状态，过滤 unitig 集后整段重放（含 gang/gapfill/
+  local-asm）才能得到与共识视图同工艺的纯净切片。共识视图产物
+  与不带 `--phase` 的对照逐字节同（夹具第 6 条断言）。
+- **判别力下限的解析式**：k-mer 精确匹配下，正确画布与错误画布的 anchors 比
+  约 `((1−ε_right)/(1−ε_wrong))^k`。k=25 时两画布分歧差 δ=0.3 pp → ratio≈0.93
+  （必 ambig）；δ=2 pp → ≈1.6（margin 1.5 可收）；δ=4 pp → ≈2.7（margin 2 过
+  线）。Ref-B 实测（系间/系内身份差 ~0.3 pp）与合成夹具（系内 4%/系间 12%
+  全过）分别落在这条曲线的两端，互相印证；README 的 margin 建议即由式子出。

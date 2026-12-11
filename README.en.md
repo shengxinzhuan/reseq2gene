@@ -379,6 +379,68 @@ drop **197 → 29** with placement coverage **+0.82%**, and each slice borrows
 back 103–202 genes (manifest counts) — see "Benchmarks · Pangenome A/B" for
 the ANNEVO + BUSCO completeness side.
 
+### F1 sub-genome phasing: --phase
+
+![reseq2gene F1 phasing diagram](docs/phase.svg)
+
+For F1 lineages (allotetraploid-like, but only two genomic copies), the pan
+consensus view is the wrong frame: it lets the two parental alleles borrow
+evidence from each other. `--phase` inverts the view — **every contig gets
+exactly one owner**, and each canvas yields a clean slice:
+
+```bash
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
+    --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 --pan-loci loci.tsv \
+    --phase --phase-lineages P=A1,A2 --phase-lineages W=B1,B2 -o out
+```
+
+- **Evidence**: for each contig, `anchors` totals over all placements
+  (dna/protein/pe) are compared across canvases; sole placement, or a winner
+  ≥ `--phase-margin` (default 2) × runner-up → `owner:si`; a tie →
+  `ambig:tie`, short of margin → `ambig:margin` — ambiguous contigs appear in
+  tables only, never in sequence; zero evidence → `unplaced`, replayed through
+  every filtered extraction (a changed competition may place it after all).
+  Ownership is locus-granular by construction: unitigs break at divergence
+  bubbles, and shared syntenic filler does not vote;
+- **Outputs**: the full `out.<sp>.phase.target_*` family (each slice stays in
+  its own parental coordinates; cross-lineage borrowing is disabled, PAV sites
+  remain all-N) plus `out.phase.tsv` (`#phase v1`: contig / assignment /
+  ratio / per-canvas anchors+len, fully traceable) and
+  `out.phase_locus.tsv` (pan-table cells + a `lineage` verdict column; a hit
+  requires coverage ≥ span/10 so edge bleed from neighbouring placements cannot
+  fake a locus);
+- **QC**: `--phase-lineages LIN=canvas,…` states the pedigree prior (an F1 hits
+  exactly one canvas per lineage per locus) and the banner reports "exactly-1
+  loci N / total"; lineages is an optional QC annotation and never gates
+  output;
+- N-way by design (2–8 canvases; the two-way case is just N=2); the consensus
+  view (without `--phase`) is byte-identical. The synthetic four-way F1 fixture
+  passes all 14 assertions: clean owners, a tandem pair split one-copy-per-P-
+  slice (`P2of2`, flagged), an equidistant locus → `ambig:tie`, a 4% within-
+  lineage locus at ratio 1.93 → `ambig:margin`, and a true PAV staying all-N
+  while the consensus view still pile-backs via xspecies (borrowing lives only
+  in the pan view).
+
+Measured (Ref-B × one within-W-lineage sample, cpu32: wall clock **2 h 48 m**,
+peak RSS **32.2 GB**, ~1.6× the consensus pan run). **Purity fully delivered**:
+`dup_share=xspecies` goes to exactly zero in all four phase slices, manifest
+full genes drop only 0.4–1.0% (w.hap1: 22,344 → 22,230), and in-window
+placements collapse 8.7M → 0.8–1.2M (what gets expelled is almost entirely
+non-discriminative filler fragments outside gene windows). But the lineage
+"exactly-1" rate is only **9.3%** (2,352/25,189), with 78% of loci showing
+`P2of2|W2of2` — and the reason is the data itself: **all six pairwise ortholog
+median identities among the four Ref-B haplotypes are ≥ 99.6%** (cross-lineage
+100.00 / within-lineage 99.56), i.e. DNA divergence is on the order of 1% and
+the cross-vs-within separation margin is only ~0.3 pp, which k=25 exact
+anchors physically cannot stretch to a 2× ratio (contigs that do pass show
+ratio p50 = 3.33 — everything that clears the bar is strong evidence). Two
+takeaways: ① on such low-divergence material the `lineage` column inverts into
+a **trustworthy-phasing locus list** (those 2,352 loci are the data-supported
+phasing ceiling); ② for this kind of germplasm, prefer `--phase-margin
+1.2–1.5` to trade recovery, and expect a far higher hit rate for lineages with
+≥ 3% cross-lineage divergence. The consensus view still ships byte-identical
+alongside.
+
 ## Step 2: predict (optional)
 
 This step is not required. `target_pseudo.fa` from `assembly` is standard
@@ -642,6 +704,8 @@ environment.predict.yml    lean prediction environment (no Rust)
 scripts/install.sh         conda env create + cargo build --locked + install into the env's bin/
 docs/references.md         method literature and design trade-offs
 docs/architecture.svg      architecture diagram (embedded at the top of the README)
+docs/pangenome.svg         pangenome-mode diagram
+docs/phase.svg             F1 phasing diagram
 work/                      benchmark data and outputs (not tracked)
 ```
 
