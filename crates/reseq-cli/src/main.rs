@@ -356,18 +356,65 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
         && matches!(cfg.seq_type, SeqType::Fq)
         && !cfg.right.is_empty()
         && cfg.right.len() == cfg.left.len();
+    // sketch 后端判定：显式指定，或 --max-mem < 24 GB 且 auto 时自动启用。
+    // 硬约束：min_cov 显式 ≤2 时不可用（门控表没有真 count-2），回退 memory；
+    // 非 PE-fastq 输入同样回退（门控只接在成对缓存路径上）。
+    let min_cov_blocks_sketch = matches!(cfg.min_cov, Some(c) if c <= 2);
+    let forced_by_maxmem = cfg
+        .max_mem_bytes
+        .map_or(false, |m| m < 24 * 1024 * 1024 * 1024);
+    let want_sketch = match cfg.count_backend {
+        CountBackend::Sketch => true,
+        CountBackend::Auto if forced_by_maxmem => true,
+        _ => false,
+    };
+    let use_sketch = want_sketch
+        && paired_cache
+        && !min_cov_blocks_sketch
+        && matches!(cfg.count_backend, CountBackend::Sketch | CountBackend::Auto);
+    if want_sketch && !use_sketch {
+        let why = if !paired_cache {
+            "输入不是成对 FASTQ"
+        } else if min_cov_blocks_sketch {
+            "--min-cov ≤2（门控表无法表达）"
+        } else {
+            "与 --count-backend bucket 冲突"
+        };
+        eprintln!("[reseq2gene] 警告: sketch 后端不可用（{why}），回退 memory 精确表");
+    }
     let (counter, mut cached_reads): (ShardedCounter, Option<ReadCache>) = if paired_cache {
-        let (c, r) = count_pairs_cached(
-            &CountConfig {
-                paths: &[],
-                seq_type: cfg.seq_type,
-                k: cfg.k,
-                threads: cfg.cpu,
-            },
-            &cfg.left,
-            &cfg.right,
-            &mode,
-        )?;
+        let cc = CountConfig {
+            paths: &[],
+            seq_type: cfg.seq_type,
+            k: cfg.k,
+            threads: cfg.cpu,
+        };
+        let (c, r) = if use_sketch {
+            let est = cfg.sketch_distinct.unwrap_or_else(|| {
+                let bytes: u64 = cfg
+                    .left
+                    .iter()
+                    .chain(cfg.right.iter())
+                    .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                    .sum();
+                // distinct ≈ 出现数(≈体积×4) × 0.25 = 体积字节数（经验：高错误 PE）；
+                // 有 --max-mem 时 BF 总内存（≈est×1.2 B）封顶为其 1/4，
+                // 欠配只推高假阳率（日志可见），不会爆内存
+                let mut e = bytes;
+                if let Some(m) = cfg.max_mem_bytes {
+                    e = e.min(m / 5);
+                }
+                e.max(1 << 24) as usize
+            });
+            let q = (cfg.bf_fpr.clamp(1e-6, 0.1) as f64).sqrt();
+            eprintln!(
+                "[reseq2gene] sketch 后端: Bloom 门控 solid-only（预算 {est} 键，单过滤器 fp≈{q:.3}，BF≈{} MB）",
+                est * 12 / 10 / (1 << 20)
+            );
+            reseq_kmer::sketch::count_pairs_sketch(&cc, &cfg.left, &cfg.right, &mode, cfg.bf_fpr, est)?
+        } else {
+            count_pairs_cached(&cc, &cfg.left, &cfg.right, &mode)?
+        };
         let where_ = match choice {
             CacheChoice::Disk => format!("disk 流式，目录 {}", cache_dir.display()),
             _ => "RAM".into(),
@@ -426,7 +473,9 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
         min_cov,
     };
     let mut unitigs = match cfg.count_backend {
-        CountBackend::Memory | CountBackend::Auto => build_unitigs(&solid, cfg.k),
+        CountBackend::Memory | CountBackend::Auto | CountBackend::Sketch => {
+            build_unitigs(&solid, cfg.k)
+        }
         CountBackend::Bucket => {
             let ml = cfg.bucket_bits.min(cfg.k as u32) as usize;
             eprintln!(

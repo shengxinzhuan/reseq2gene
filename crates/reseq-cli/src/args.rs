@@ -10,6 +10,8 @@ pub enum CountBackend {
     Auto,
     Memory,
     Bucket,
+    /// Bloom 门控单遍 solid-only（内存受限模式；见 reseq-kmer::bf 文档）
+    Sketch,
 }
 
 /// `--read-cache`：计数阶段解码 reads 的复用形态。
@@ -44,6 +46,10 @@ pub struct Config {
     pub bubble_len: Option<usize>,
     pub bucket_bits: u32,
     pub count_backend: CountBackend,
+    /// sketch 后端目标总假阳率（真 count=2 键误进 solid 表的概率）
+    pub bf_fpr: f64,
+    /// sketch Bloom 容量预算（distinct 键数）；None = 按输入体积粗估
+    pub sketch_distinct: Option<usize>,
     pub no_scaffold: bool,
     /// 不缓存解码后的 PE reads：count/scaffold/补洞/局部组装各自流式重读，
     /// 峰值内存少 ~11 GB（实测数据），代价是多次解压。
@@ -128,6 +134,8 @@ impl Default for Config {
             bubble_len: None,
             bucket_bits: 8,
             count_backend: CountBackend::Auto,
+            bf_fpr: 0.01,
+            sketch_distinct: None,
             no_scaffold: false,
             no_read_cache: false,
             read_cache: CacheChoice::Auto,
@@ -290,8 +298,13 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      --no-read-cache 等价 none
   --temp-dir DIR     disk 缓存目录（默认与产物同目录）
   --bucket-bits INT  minimizer 长度 ℓ（默认 8；桶数 ~4^ℓ）
-  --count-backend auto|memory|bucket
-                     auto: 内存表；bucket: 分桶路径（大规模数据）
+  --count-backend auto|memory|bucket|sketch
+                     auto: 内存表；bucket: 分桶路径（大规模数据）；
+                     sketch: Bloom 门控 solid-only 单遍计数（大降低峰值内存，
+                     solid 集合含 ≈fp 级假阳性、少数计数 +1；需 PE fastq 输入）
+  --bf-fpr FLOAT     sketch 目标假阳率（默认 0.01）
+  --sketch-distinct INT
+                     sketch Bloom 预算键数（默认按输入体积 ×4 粗估）
 
 清理/输出:
   --min-tip-len INT  tip 长度阈值（默认 max(2k+1,51)）
@@ -739,8 +752,22 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     "auto" => CountBackend::Auto,
                     "memory" => CountBackend::Memory,
                     "bucket" => CountBackend::Bucket,
+                    "sketch" => CountBackend::Sketch,
                     _ => return Err(ParseError(format!("未知 --count-backend: {v}"))),
                 };
+            }
+            "--bf-fpr" => {
+                let v = next_val("--bf-fpr")?;
+                cfg.bf_fpr = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--bf-fpr 需要数值: {v}")))?;
+            }
+            "--sketch-distinct" => {
+                let v = next_val("--sketch-distinct")?;
+                cfg.sketch_distinct = Some(
+                    v.parse()
+                        .map_err(|_| ParseError(format!("--sketch-distinct 需要整数: {v}")))?,
+                );
             }
             other if other.starts_with('-') && other != "-" => {
                 return Err(ParseError(format!("未知参数: {other}（--help 查看用法）")));

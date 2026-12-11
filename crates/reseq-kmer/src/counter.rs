@@ -29,8 +29,8 @@ use crate::SeqType;
 /// 空槽哨兵。k≤31 时合法 k-mer 值 ≤ 4^31-1 < u64::MAX。
 pub const EMPTY_KEY: u64 = u64::MAX;
 
-const BATCH_SEQS: usize = 4096;
-const CHANNEL_BOUND: usize = 4;
+pub(crate) const BATCH_SEQS: usize = 4096;
+pub(crate) const CHANNEL_BOUND: usize = 4;
 
 #[inline]
 fn mix(mut x: u64) -> u64 {
@@ -86,6 +86,19 @@ impl CompactCounter {
             self.grow();
         }
         self.insert_or_add(key, delta);
+    }
+
+    /// 门控计数入口（sketch 后端）：已存在 → +1；新键（已三次确认）→ 初值 3。
+    #[inline]
+    pub fn add_promoted(&mut self, key: u64) {
+        if let Some((slot, c)) = self.probe(key) {
+            self.counts[slot] = c.saturating_add(1);
+            return;
+        }
+        if (self.len + 1) * 4 >= self.keys.len() * 3 {
+            self.grow();
+        }
+        self.insert_or_add(key, 3);
     }
 
     /// 插入或累加 delta；调用方保证有空槽。
@@ -239,12 +252,29 @@ fn slot_bases(shards: &[CompactCounter]) -> Vec<usize> {
 }
 
 impl ShardedCounter {
-    fn from_single(c: CompactCounter) -> Self {
+    pub(crate) fn from_single(c: CompactCounter) -> Self {
         let slot_base = vec![0];
         Self {
             shards: vec![c],
             shift: 0,
             mask: 0,
+            slot_base,
+        }
+    }
+    /// 由完整 shard 列表组表（sketch worker 回收路径；slot_base 在此统一计算）。
+    pub(crate) fn from_shards(shards: Vec<CompactCounter>) -> Self {
+        let slot_base = slot_bases(&shards);
+        let nshard = shards.len();
+        let shift = if nshard <= 1 {
+            0
+        } else {
+            64 - nshard.trailing_zeros()
+        };
+        let mask = nshard.saturating_sub(1);
+        Self {
+            shards,
+            shift,
+            mask,
             slot_base,
         }
     }
@@ -346,6 +376,9 @@ pub struct CachedReads {
 }
 
 impl CachedReads {
+    pub(crate) fn from_chunks(chunks: Vec<Arc<Vec<ReadPair>>>) -> Self {
+        Self { chunks }
+    }
     pub fn chunks(&self) -> &[Arc<Vec<ReadPair>>] {
         &self.chunks
     }
@@ -529,7 +562,7 @@ impl Drop for DiskCacheWriter {
     }
 }
 
-enum Msg {
+pub(crate) enum Msg {
     Batch(Arc<Vec<ReadPair>>),
     Finish,
 }
@@ -554,7 +587,7 @@ pub fn count_inputs_serial(cfg: &CountConfig<'_>) -> Result<CompactCounter, Comm
 }
 
 /// 顺序读一对 PE 文件（或单端时右侧为空），产出解码后的读段对。
-fn read_pairs(
+pub(crate) fn read_pairs(
     left: &[PathBuf],
     right: &[PathBuf],
     seq_type: SeqType,
