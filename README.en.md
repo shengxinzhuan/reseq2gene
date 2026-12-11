@@ -77,15 +77,14 @@ If all you want is "353 markers for phylogenomics", Easy353 is lighter and
 more focused; "sample-specific gene structure in reference coordinates" is
 the problem this tool solves.
 
-The software has a main step plus two optional steps:
+The software is **one main step, with two optional extensions around it**:
 
-1. **assembly** — build contigs from reads, place them on reference gene
-   regions via reference-unique DNA k-mers / protein anchors, and output
-   gene-region sequences and pseudo-chromosomes;
-2. **dupscan (optional pre-processing)** — scan the reference annotation for
-   tandem / proximal duplicated genes and emit a grouping contract consumed
-   by `assembly --dup-groups` for gang-level consensus (see below);
-3. **predict (optional, not the default recommendation)** — train a
+1. **Step 1: assembly** — build contigs from reads, place them on reference
+   gene regions via reference-unique DNA k-mers / protein anchors, and output
+   gene-region sequences and pseudo-chromosomes; its optional pre-processing
+   **dupscan** (tandem / proximal duplicate grouping, see the "Tandem /
+   proximal duplicates" section) plugs into `assembly` through flags;
+2. **Step 2: predict (optional, not the default recommendation)** — train a
    sample-specific Augustus model on conservative loci that are complete in
    the sample, then predict across the whole pseudo-genome, producing
    `predictions.gff3` / `.gtf`. This is the route for **no-GPU setups that
@@ -311,36 +310,9 @@ though false merges among them are unverifiable from the reference alone.
 Positioning: **internal is the strict default, jcvi the high-recall option**;
 both emit the same contract and are interchangeable.
 
-### Downstream evaluation: ANNEVO + BUSCO across all three runs
-
-The point of pile-back is "restore genes that should be there" without
-manufacturing false duplicates — and that claim deserves an independent
-predictor's verdict. The same Ref-A data yielded three pseudo-genomes (no
-grouping / internal / jcvi, all full-feature), and all three went through one
-identical downstream chain: ANNEVO (Magnoliopsida model) gene prediction →
-gffread protein extraction → BUSCO 6.1 (proteins mode, embryophyta_odb10,
-n = 1,614):
-
-| pseudo-genome | placed coverage | predicted proteins | Complete [S / D] | Fragmented | Missing |
-|---|---|---|---|---|---|
-| baseline (no grouping) | 206.0 Mb | 20,538 | 86.1% [84.4 / 1.6] | 4.1% | 9.9% (159) |
-| `--dup-groups` internal | 208.6 Mb | 20,579 | 86.0% [84.3 / 1.7] | 4.3% | 9.7% (157) |
-| `--dup-groups` jcvi | 225.2 Mb | 20,948 | 86.1% [84.5 / 1.6] | 4.3% | 9.6% (155) |
-
-- **no side effects**: completeness C stays flat (the ±0.1 pp spread is a
-  handful of BUSCOs sitting on the hmmsearch threshold line, varying run to
-  run), and the duplication rate D does not move (1.6% ↔ 1.7%) — pile-back
-  copies *the same gene* back by design, so BUSCO's single-copy expectation
-  is not broken;
-- **right direction**: Missing falls monotonically (159 → 157 → 155), in
-  step with gene-level `missing` 28 → 15 / 69 → 27, total placed coverage
-  +2.51 / +19.2 Mb, and predicted proteins +41 / +410 — gene bodies that
-  actually land on the canvas are what let the predictor emit full-length
-  models.
-
-The baseline's 86.1% here vs. 86.2% recorded earlier is ±1-BUSCO threshold
-noise (same data, same flags), not a regression; all three pseudo-genomes
-individually passed md5-freeze guards, so nothing drifted on the input side.
+The downstream full evaluation of the three pseudo-genomes (ANNEVO + BUSCO
+across all three runs) lives in "Benchmarks · full evaluation of dup
+grouping": **directional gains, no false-duplicate side effects**.
 
 ## Step 2: predict (optional)
 
@@ -484,6 +456,37 @@ External control on the same pseudo-genome (ANNEVO, 13 minutes, 20,824 genes
 Gene-level CDS coverage: ≥50% for 78.6%, ≥95% for 66.7%, median 100%. BUSCO
 (embryophyta_odb10, protein mode): C 86.2% [S 84.6%, D 1.6%] vs C 82.2% for
 the reference annotation itself.
+
+### Full evaluation of dup grouping: ANNEVO + BUSCO across all three runs
+
+The point of pile-back is "restore genes that should be there" without
+manufacturing false duplicates — and that claim deserves an independent
+predictor's verdict. The same Ref-A data yielded three pseudo-genomes (no
+grouping / internal / jcvi, all full-feature), and all three went through one
+identical downstream chain: ANNEVO (Magnoliopsida model) gene prediction →
+gffread protein extraction → BUSCO 6.1 (proteins mode, embryophyta_odb10,
+n = 1,614):
+
+| pseudo-genome | placed coverage | predicted proteins | Complete [S / D] | Fragmented | Missing |
+|---|---|---|---|---|---|
+| baseline (no grouping) | 206.0 Mb | 20,538 | 86.1% [84.4 / 1.6] | 4.1% | 9.9% (159) |
+| `--dup-groups` internal | 208.6 Mb | 20,579 | 86.0% [84.3 / 1.7] | 4.3% | 9.7% (157) |
+| `--dup-groups` jcvi | 225.2 Mb | 20,948 | 86.1% [84.5 / 1.6] | 4.3% | 9.6% (155) |
+
+- **no side effects**: completeness C stays flat (the ±0.1 pp spread is a
+  handful of BUSCOs sitting on the hmmsearch threshold line, varying run to
+  run — which is also exactly the gap between the 86.2% anchor above and the
+  86.1% baseline row, not a regression), and the duplication rate D does not
+  move (1.6% ↔ 1.7%) — pile-back copies *the same gene* back by design, so
+  BUSCO's single-copy expectation is not broken;
+- **right direction**: Missing falls monotonically (159 → 157 → 155), in
+  step with gene-level `missing` 28 → 15 / 69 → 27, total placed coverage
+  +2.51 / +19.2 Mb, and predicted proteins +41 / +410 — gene bodies that
+  actually land on the canvas are what let the predictor emit full-length
+  models.
+
+All three pseudo-genomes individually passed md5-freeze guards, so nothing
+drifted on the input side.
 
 ## Performance (assembly, measured)
 
