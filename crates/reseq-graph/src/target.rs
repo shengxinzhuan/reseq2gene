@@ -1059,21 +1059,26 @@ pub fn extract_targets_with_links(
             let mut depth_sum = 0u64;
             let mut covered = 0u64;
             for c in &counts {
-                let total: u32 = c.iter().map(|&x| x as u32).sum();
+                let c4 = [c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32];
+                let total = c4[0] + c4[1] + c4[2] + c4[3];
                 if total == 0 {
                     seq.push(b'N');
                     continue;
                 }
-                let mut order: Vec<(u32, usize)> =
-                    c.iter().enumerate().map(|(j, &v)| (v as u32, j)).collect();
-                order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-                let mx = order[0].0;
-                if (mx as f64) / (total as f64) < p.min_majority {
+                // 4 路 argmax（并列取索引最小）：与原 (票数降序, 索引升序)
+                // 排序首个元素等价，免每碱基一次 Vec 分配 + sort
+                let mut best = 0usize;
+                for j in 1..4 {
+                    if c4[j] > c4[best] {
+                        best = j;
+                    }
+                }
+                if (c4[best] as f64) / (total as f64) < p.min_majority {
                     // 有读数但票数不过半：保守填 N，且不计入 covered。
                     seq.push(b'N');
                     continue;
                 }
-                seq.push(b"ACGT"[order[0].1]);
+                seq.push(b"ACGT"[best]);
                 covered += 1;
                 depth_sum += total as u64;
             }

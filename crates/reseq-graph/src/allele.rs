@@ -18,6 +18,7 @@ use std::cmp::Ordering;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use rayon::prelude::*;
 use crate::target::{PlacementSource, TargetPlacement};
 use crate::types::Unitig;
 
@@ -378,11 +379,25 @@ pub fn purge_alleles(
         return res;
     }
 
-    for ri in 0..placements.len() {
-        let n = placements[ri].len();
-        if n < 2 {
-            continue;
-        }
+    // 外层按 region 并行（重叠两两比对 + 逐对一致性复验是真正的 CPU 开销）；
+    // 保序 collect 保证 purged/groups/het 的 region 顺序与串行逐字节一致。
+    let per_region: Vec<(
+        Option<Vec<TargetPlacement>>,
+        Vec<PurgedPlacement>,
+        Vec<AlleleGroup>,
+        Vec<HetSite>,
+    )> = placements
+        .par_iter_mut()
+        .enumerate()
+        .map(|(ri, slot)| {
+            let mut placements = std::slice::from_mut(slot);
+            let mut purged: Vec<PurgedPlacement> = Vec::new();
+            let mut groups: Vec<AlleleGroup> = Vec::new();
+            let mut het_out: Vec<HetSite> = Vec::new();
+            let n = placements[ri].len();
+            if n < 2 {
+                return (None, purged, groups, het_out);
+            }
 
         // ---- 1. 以"近同区间 + 高一致性"建并查集 ----
         let mut uf: Vec<usize> = (0..n).collect();
@@ -527,12 +542,12 @@ pub fn purge_alleles(
                     ri,
                     &mut het_rows,
                 );
-                res.het.extend(het_rows);
+                het_out.extend(het_rows);
                 group_het += het;
                 group_ident = group_ident.min(ident);
                 group_overlap += valid;
 
-                res.purged.push(PurgedPlacement {
+                purged.push(PurgedPlacement {
                     region: ri,
                     placement: pm.clone(),
                     primary_contig: pp.contig,
@@ -549,7 +564,7 @@ pub fn purge_alleles(
             if alt_contigs.is_empty() {
                 continue;
             }
-            res.groups.push(AlleleGroup {
+            groups.push(AlleleGroup {
                 region: ri,
                 primary_contig: pp.contig,
                 alt_contigs,
@@ -560,15 +575,27 @@ pub fn purge_alleles(
             });
         }
 
-        if !drop.is_empty() {
+        let kept = if !drop.is_empty() {
             let mut kept = Vec::with_capacity(n.saturating_sub(drop.len()));
             for (i, pl) in placements[ri].iter().enumerate() {
                 if !drop.contains(&i) {
                     kept.push(pl.clone());
                 }
             }
-            placements[ri] = kept;
+            Some(kept)
+        } else {
+            None
+        };
+        (kept, purged, groups, het_out)
+        })
+        .collect();
+    for (ri, (kept, pv, gv, hv)) in per_region.into_iter().enumerate() {
+        if let Some(k) = kept {
+            placements[ri] = k;
         }
+        res.purged.extend(pv);
+        res.groups.extend(gv);
+        res.het.extend(hv);
     }
 
     // ---- 3. 汇总 ----

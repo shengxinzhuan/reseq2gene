@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use reseq_common::error::CommonError;
@@ -238,49 +239,80 @@ impl ProteinIndex {
             translate_codes(oriented, meta.phase)
         };
 
-        // 第一遍：统计每个 k-mer 的出现次数，过滤低复杂度/超家族重复
-        let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
-        for (i, (p, m)) in payloads.iter().zip(metas.iter()).enumerate() {
-            let _ = i;
-            let aa = peptide(p, m);
-            let mut code = 0u64;
-            let mut valid = 0usize;
-            for &a in &aa {
-                if a >= 20 {
-                    code = 0;
-                    valid = 0;
-                    continue;
+        // 第一遍：统计每个 k-mer 的出现次数，过滤低复杂度/超家族重复。
+        // CDS 条数可达数十万：map-reduce 并行（计数加法与顺序无关）。
+        let pchunk = (payloads.len() / (rayon::current_num_threads() * 8).max(1) / 4 + 1).max(16);
+        let counts: FxHashMap<u64, u32> = payloads
+            .par_chunks(pchunk)
+            .zip(metas.par_chunks(pchunk))
+            .map(|(ps, ms)| {
+                let mut m = FxHashMap::<u64, u32>::default();
+                for (p, meta) in ps.iter().zip(ms.iter()) {
+                    let aa = peptide(p, meta);
+                    let mut code = 0u64;
+                    let mut valid = 0usize;
+                    for &a in &aa {
+                        if a >= 20 {
+                            code = 0;
+                            valid = 0;
+                            continue;
+                        }
+                        code = ((code * 32) + a as u64) & mask;
+                        valid += 1;
+                        if valid >= k {
+                            *m.entry(code).or_insert(0) += 1;
+                        }
+                    }
                 }
-                code = ((code * 32) + a as u64) & mask;
-                valid += 1;
-                if valid >= k {
-                    *counts.entry(code).or_insert(0) += 1;
+                m
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .reduce(|mut a, b| {
+                for (key, v) in b {
+                    *a.entry(key).or_insert(0) += v;
                 }
-            }
-        }
+                a
+            })
+            .unwrap_or_default();
 
-        // 第二遍：只索引出现次数 ≤ MAX_HITS 的 k-mer
+        // 第二遍：只索引出现次数 ≤ MAX_HITS 的 k-mer。
+        // 每个 chunk 产局部 hits，reduce 按 chunk 顺序拼接 → 每键 posting
+        // 仍是 payload 输入序（与串行版逐字节一致）。
+        let chunk_hits: Vec<FxHashMap<u64, Vec<(u32, u32)>>> = payloads
+            .par_chunks(pchunk)
+            .enumerate()
+            .zip(metas.par_chunks(pchunk))
+            .map(|((gi, ps), ms)| {
+                let mut h = FxHashMap::<u64, Vec<(u32, u32)>>::default();
+                for (li, (p, meta)) in ps.iter().zip(ms.iter()).enumerate() {
+                    let ci = gi * pchunk + li;
+                    let aa = peptide(p, meta);
+                    let mut code = 0u64;
+                    let mut valid = 0usize;
+                    let mut a_idx = 0usize;
+                    for &a in &aa {
+                        if a >= 20 {
+                            code = 0;
+                            valid = 0;
+                            a_idx += 1;
+                            continue;
+                        }
+                        code = ((code * 32) + a as u64) & mask;
+                        valid += 1;
+                        if valid >= k && counts.get(&code).copied().unwrap_or(0) <= MAX_HITS {
+                            h.entry(code).or_default().push((ci as u32, (a_idx + 1 - k) as u32));
+                        }
+                        a_idx += 1;
+                    }
+                }
+                h
+            })
+            .collect();
         let mut hits: FxHashMap<u64, Vec<(u32, u32)>> = FxHashMap::default();
-        for (ci, (p, m)) in payloads.iter().zip(metas.iter()).enumerate() {
-            let aa = peptide(p, m);
-            let mut code = 0u64;
-            let mut valid = 0usize;
-            let mut a_idx = 0usize;
-            for &a in &aa {
-                if a >= 20 {
-                    code = 0;
-                    valid = 0;
-                    a_idx += 1;
-                    continue;
-                }
-                code = ((code * 32) + a as u64) & mask;
-                valid += 1;
-                if valid >= k && counts.get(&code).copied().unwrap_or(0) <= MAX_HITS {
-                    hits.entry(code)
-                        .or_default()
-                        .push((ci as u32, (a_idx + 1 - k) as u32));
-                }
-                a_idx += 1;
+        for h in chunk_hits {
+            for (key, v) in h {
+                hits.entry(key).or_default().extend(v);
             }
         }
         ProteinIndex { k, hits, metas }
