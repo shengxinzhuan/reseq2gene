@@ -195,7 +195,17 @@ pub fn write_phase_tsv(
     Ok(())
 }
 
-/// 一个 locus 在分相切片里的系谱判定：每系覆盖（covered>0）的物种数。
+/// lineage 判定的"命中"阈值：切片覆盖合计 ≥ 该物种成员 span 的 1/10。
+/// 邻位 contig 摆放的窗口边缘 bleed（几十 bp）不算携带该位点；真回收
+/// （哪怕片段化）远在此上。`covered` 列本体仍报原始值，不受影响。
+pub const LINEAGE_HIT_NUM: u64 = 10; // cov * DEN >= span * NUM
+pub const LINEAGE_HIT_DEN: u64 = 100;
+
+fn sp_hit(cov: u64, span: u64) -> bool {
+    span == 0 || cov * LINEAGE_HIT_DEN >= span * LINEAGE_HIT_NUM
+}
+
+/// 一个 locus 在分相切片里的系谱判定：每系命中（[`sp_hit`]）的物种数。
 /// 返回 `(每系是否恰好 1, 文本 "P1/2|W1/2")`；无 lineage 标注时返回 (true,"")。
 pub fn lineage_verdict(covered_by_sp: &[bool], lineages: &[(String, Vec<usize>)]) -> (bool, String) {
     let mut ok = true;
@@ -215,7 +225,8 @@ pub fn lineage_verdict(covered_by_sp: &[bool], lineages: &[(String, Vec<usize>)]
 pub type PhaseCell<'a> = dyn Fn(usize, &LocusMember) -> (String, u64, Option<f64>) + 'a;
 
 /// `out.phase_locus.tsv`：同 `#pan-locus-table v1` 的细胞 + 末尾
-/// `lineage` 判定列（无 --phase-lineages 时该列留空）。行集与 loci 全量一致。
+/// `lineage` 判定列（无 --phase-lineages 时该列留空；命中按 [`sp_hit`]，
+/// covered 列报原始值）。行集与 loci 全量一致。
 pub fn write_phase_locus_tsv(
     path: &Path,
     names: &[String],
@@ -252,13 +263,15 @@ pub fn write_phase_locus_tsv(
             let genes = mine.iter().map(|m| m.gene.as_str()).collect::<Vec<_>>().join(",");
             let mut shares = Vec::new();
             let mut cov = 0u64;
+            let mut span = 0u64;
             for m in &mine {
                 let (sh, cv, _) = cell(si, m);
                 shares.push(sh);
                 cov += cv;
-                if cv > 0 {
-                    covered_sp[si] = true;
-                }
+                span += (m.hi - m.lo + 1).max(0) as u64;
+            }
+            if sp_hit(cov, span) {
+                covered_sp[si] = true;
             }
             cells.push(format!("\t{genes}\t{}\t{cov}", shares.join(",")));
         }
@@ -333,6 +346,15 @@ mod tests {
         assert_eq!(a[1], PhaseAssign::Owner(1));
         assert_eq!(a[2], PhaseAssign::Ambig(AmbigReason::BelowMargin));
         assert_eq!(a[3], PhaseAssign::Unplaced);
+    }
+
+    #[test]
+    fn sp_hit_thresholds() {
+        // span=1000：37 bp bleed 不算命中；100 bp（恰 10%）算；span=0 防御性放行。
+        assert!(!sp_hit(37, 1000));
+        assert!(sp_hit(100, 1000));
+        assert!(sp_hit(2000, 1000)); // 摆放跨多窗口可超 span
+        assert!(sp_hit(0, 0));
     }
 
     #[test]
