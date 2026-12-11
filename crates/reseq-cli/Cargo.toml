@@ -12,3 +12,8 @@ reseq-common = { path = "../reseq-common" }
 reseq-kmer = { path = "../reseq-kmer" }
 reseq-graph = { path = "../reseq-graph" }
 rayon = { workspace = true }
+mimalloc = { version = "0.1.52", optional = true }
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]

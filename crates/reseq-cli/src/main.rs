@@ -28,6 +28,12 @@ use reseq_kmer::SeqType;
 
 use crate::args::{parse_cli, Cli, Config, CountBackend};
 
+/// 高并发小分配（计数 worker、18M unitig）下比 glibc malloc 省碎片少锁竞争。
+/// `--no-default-features` 可退回系统分配器（无 C 工具链环境）。
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("reseq2gene: error: {e}");
