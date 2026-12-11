@@ -119,6 +119,15 @@ pub struct Config {
     pub species: Vec<PanSpecies>,
     /// pan-loci 契约文件（`reseq2gene panloci` 产物，`#pan-loci v1`）。
     pub pan_loci: Option<PathBuf>,
+    /// F1 亚基因组分相（仅多参考 `--species`）：每条 contig 依跨画布摆放
+    /// anchors 优势 margin 唯一归属（并列/不足 → ambig 不出序列），逐物种
+    /// 用归属子集重走抽取，产纯净切片 `out.<sp>.phase.target_*`。
+    pub phase: bool,
+    /// 归属判定所需"头名 / 次高"最低倍数（[1,100]）。
+    pub phase_margin: f64,
+    /// 系谱标注（分相 QC 用）：`NAME=sp1,sp2` 可重复；F1 先验 = 每 locus
+    /// 每系恰好命中 1 个单倍型。
+    pub phase_lineages: Vec<(String, Vec<String>)>,
     pub verbose: bool,
 }
 
@@ -191,6 +200,9 @@ impl Default for Config {
             dup_groups: None,
             species: Vec::new(),
             pan_loci: None,
+            phase: false,
+            phase_margin: 2.0,
+            phase_lineages: Vec::new(),
             verbose: false,
         }
     }
@@ -387,6 +399,26 @@ pub(crate) fn parse_species_token(tok: &str, idx: usize) -> Result<PanSpecies, P
     })
 }
 
+/// `--phase-lineages NAME=sp1,sp2`：系名同物种名约束（无逗号/=、非前缀符），
+/// 成员非空且组内不重复；成员是否对应已声明物种在 normalize_species 校验。
+pub(crate) fn parse_phase_lineage(tok: &str) -> Result<(String, Vec<String>), ParseError> {
+    let (name, members) = match tok.split_once('=') {
+        Some((n, m)) if !n.is_empty() && !m.is_empty() => (n, m),
+        _ => return Err(ParseError(format!("--phase-lineages 形如 NAME=sp1,sp2: {tok}"))),
+    };
+    if name.contains(',') || name.starts_with('.') || name.starts_with('-') {
+        return Err(ParseError(format!("--phase-lineages 系名非法: {name}")));
+    }
+    let mut sp: Vec<String> = Vec::new();
+    for part in members.split(',') {
+        if part.is_empty() || sp.iter().any(|s| s == part) {
+            return Err(ParseError(format!("--phase-lineages 成员非法/重复: {tok}")));
+        }
+        sp.push(part.to_string());
+    }
+    Ok((name.to_string(), sp))
+}
+
 /// `reseq2gene panloci`：orth 边 ∪ 种内 dup gang → pan-locus 总表。
 #[derive(Debug, Clone)]
 pub struct PanlociConfig {
@@ -453,6 +485,8 @@ reseq2gene — 近缘种引导的编码区招募 + 基因预测
 
 用法:
   reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] --ref REF.fa --gff REF.gff3 [选项] -o OUT
+  reseq2gene assembly <reads> --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 \
+      --pan-loci loci.tsv [选项] -o OUT     # pangenome 多参考（跨物种共识堆回）
   reseq2gene predict  <assembly_out> --ref-gff REF.gff3 [选项]
   reseq2gene dupscan  --ref REF.fa --gff REF.gff3 -o groups.tsv
   reseq2gene panorth  --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 -o orth.tsv
@@ -461,6 +495,8 @@ reseq2gene — 近缘种引导的编码区招募 + 基因预测
 步骤:
   assembly   用 reads 构建 contig，并通过近缘种参考的唯一 k-mer / 蛋白锚点
              定位到参考基因区，输出样本编码区序列与伪染色体（target_pseudo.fa）
+             ；--species 多参考时按 pan-locus 跨物种共识堆回（dup_share=xspecies），
+             产物按物种切片 out.<sp>.target_* 并输出总表 out.pan_locus.tsv
   predict    用保守参考基因训练样本特异 Augustus 模型，再预测整条伪染色体，
              输出基因结构的 GFF3/GTF（可选；无 GPU 时的默认 CPU 流程）
   dupscan    扫描参考注释中的串联/邻位重复基因，输出分组契约 TSV，供
@@ -588,6 +624,14 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      dup_share=xspecies），产物按物种切片 out.<sp>.target_*
                      + 总表 out.pan_locus.tsv。与 --ref/--gff/--dup-groups 互斥
   --pan-loci F       panloci 的 #pan-loci v1 产物（多参考 --species 必需）
+  --phase            F1 亚基因组分相（≥2 物种）：contig 按跨画布 anchors 优势
+                     （≥ --phase-margin 倍）唯一归属，逐物种以归属子集重走抽取，
+                     产纯净切片 out.<sp>.phase.target_*（禁用跨物种借用）+
+                     out.phase.tsv / out.phase_locus.tsv
+  --phase-margin F   归属所需头名/次高倍数（默认 2，范围 [1,100]）
+  --phase-lineages NAME=sp1,sp2
+                     系谱标注（可重复）：F1 QC 用，先验 = 每 locus 每系恰好
+                     命中 1 个单倍型；判定写入 out.phase_locus.tsv lineage 列
   --version          显示版本
   -v, --verbose      详细日志
 ";
@@ -1093,6 +1137,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                 cfg.species.push(sp);
             }
             "--pan-loci" => cfg.pan_loci = Some(PathBuf::from(next_val("--pan-loci")?)),
+            "--phase" => cfg.phase = true,
+            "--phase-margin" => {
+                let v = next_val("--phase-margin")?;
+                cfg.phase_margin = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--phase-margin 需要数值: {v}")))?;
+            }
+            "--phase-lineages" => {
+                let tok = next_val("--phase-lineages")?;
+                cfg.phase_lineages.push(parse_phase_lineage(&tok)?);
+            }
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
                 cfg.count_backend = match v.as_str() {
@@ -1163,6 +1218,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
 /// 混用（种内 gang 从 pan-loci 派生）。
 fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
     if cfg.species.is_empty() {
+        if cfg.phase || !cfg.phase_lineages.is_empty() {
+            return Err(ParseError("--phase/--phase-lineages 需与 --species 同时使用".into()));
+        }
         return if cfg.pan_loci.is_some() {
             Err(ParseError("--pan-loci 需与 --species 同时使用".into()))
         } else {
@@ -1186,6 +1244,9 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
         seen.push(&sp.name);
     }
     if cfg.species.len() == 1 {
+        if cfg.phase || !cfg.phase_lineages.is_empty() {
+            return Err(ParseError("--phase 需 ≥2 个 --species（分相 = 画布间互斥归属）".into()));
+        }
         if cfg.pan_loci.is_some() {
             return Err(ParseError("单物种 --species 走默认路径，--pan-loci 无意义".into()));
         }
@@ -1198,6 +1259,24 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
         return Err(ParseError(
             "多物种 --species 需要 --pan-loci（reseq2gene panloci 的产物）".into(),
         ));
+    }
+    if cfg.phase && cfg.species.len() > 8 {
+        return Err(ParseError(format!("--phase 最多 8 个物种: {}", cfg.species.len())));
+    }
+    if !cfg.phase && (!cfg.phase_lineages.is_empty() || (cfg.phase_margin - 2.0).abs() > f64::EPSILON) {
+        return Err(ParseError("--phase-margin/--phase-lineages 仅在 --phase 时有意义".into()));
+    }
+    let mut lin_seen: Vec<&str> = Vec::new();
+    for (name, members) in &cfg.phase_lineages {
+        if lin_seen.contains(&name.as_str()) {
+            return Err(ParseError(format!("--phase-lineages 系名重复: {name}")));
+        }
+        lin_seen.push(name);
+        for m in members {
+            if !cfg.species.iter().any(|sp| sp.name == *m) {
+                return Err(ParseError(format!("--phase-lineages {name}: 未声明的物种 {m}")));
+            }
+        }
     }
     Ok(())
 }
@@ -1745,6 +1824,9 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     if cfg.local_min_reads == 0 {
         return Err(ParseError("--local-min-reads 必须 ≥1".into()));
     }
+    if !cfg.phase_margin.is_finite() || cfg.phase_margin < 1.0 || cfg.phase_margin > 100.0 {
+        return Err(ParseError(format!("--phase-margin 必须在 [1,100]: {}", cfg.phase_margin)));
+    }
     if cfg.local_min_contig < 1 {
         return Err(ParseError("--local-min-contig 必须 ≥1".into()));
     }
@@ -2084,6 +2166,39 @@ mod tests {
         assert!(parse(&["--pan-loci", "l.tsv", "r.fq"]).is_err());
         assert!(parse(&["--species", "A=a.fa:a.gff", "--species", "A=c.fa:c.gff", "--pan-loci", "l", "r.fq"]).is_err());
         assert!(parse(&["--species", "bad/n=a.fa:a.gff", "--pan-loci", "l", "r.fq"]).is_err());
+    }
+
+    #[test]
+    fn assembly_phase_rules() {
+        let two = ["--species", "A=a.fa:a.gff", "--species", "B=b.fa:b.gff", "--pan-loci", "l.tsv"];
+        // 基本开关 + 默认 margin
+        let c = parse(&[&two[..], &["--phase", "r.fq"]].concat()).unwrap();
+        assert!(c.phase);
+        assert_eq!(c.phase_margin, 2.0);
+        assert!(c.phase_lineages.is_empty());
+        let c = parse(&[&two[..], &["--phase", "--phase-margin", "4.5", "r.fq"]].concat()).unwrap();
+        assert_eq!(c.phase_margin, 4.5);
+        // 系谱标注形状与成员合法性
+        let c = parse(
+            &[&two[..], &["--phase", "--phase-lineages", "P=A,B", "--phase-lineages", "W=B,A", "r.fq"][..]].concat(),
+        )
+        .unwrap();
+        assert_eq!(c.phase_lineages.len(), 2);
+        assert_eq!(c.phase_lineages[0].1, vec!["A".to_string(), "B".to_string()]);
+        // 同系重复成员 / 未声明物种 / 系名重复 → 拒
+        assert!(parse(&[&two[..], &["--phase", "--phase-lineages", "P=A,A", "r.fq"][..]].concat()).is_err());
+        assert!(parse(&[&two[..], &["--phase", "--phase-lineages", "P=A,X", "r.fq"][..]].concat()).is_err());
+        assert!(parse(
+            &[&two[..], &["--phase", "--phase-lineages", "P=A", "--phase-lineages", "P=B", "r.fq"][..]].concat()
+        )
+        .is_err());
+        // 无 --phase 的伴生参数、单物种、无物种、越界 margin → 拒
+        assert!(parse(&[&two[..], &["--phase-margin", "3", "r.fq"]].concat()).is_err());
+        assert!(parse(&[&two[..], &["--phase-lineages", "P=A", "r.fq"]].concat()).is_err());
+        assert!(parse(&["--species", "A=a.fa:a.gff", "--phase", "r.fq"]).is_err());
+        assert!(parse(&["--ref", "r.fa", "--gff", "r.gff", "--phase", "r.fq"]).is_err());
+        assert!(parse(&[&two[..], &["--phase", "--phase-margin", "0.5", "r.fq"]].concat()).is_err());
+        assert!(parse(&[&two[..], &["--phase", "--phase-margin", "101", "r.fq"]].concat()).is_err());
     }
 
     #[test]

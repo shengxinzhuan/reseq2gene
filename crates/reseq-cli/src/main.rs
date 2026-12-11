@@ -1228,6 +1228,134 @@ fn run_pan_assembly(
         }
     })?;
     eprintln!("[reseq2gene] → {}", pan_path.display());
+    // ---- P：F1 亚基因组分相：互斥归属 → 过滤重抽取 → 纯净切片（禁借用）----
+    // gapfill/local-asm 碱基不进 placement，所以 purity 必须整条抽取链重走，
+    // 不能事后重画；ram 读段缓存让第二遍只贵一个抽取。
+    if cfg.phase {
+        use reseq_graph::phase::{self, PhaseAssign};
+        let per_sp: Vec<_> = targets.iter().map(phase::score_placements).collect();
+        let assigns = phase::classify(&per_sp, unitigs.len(), cfg.phase_margin);
+        let c = phase::count(&assigns);
+        let mut owners = vec![0usize; names.len()];
+        for a in &assigns {
+            if let PhaseAssign::Owner(si) = a {
+                owners[*si] += 1;
+            }
+        }
+        eprintln!(
+            "[reseq2gene] phase: margin={} 归属 {}（共 {}）｜ambig {}（tie {} / <margin {}）｜unplaced {}",
+            cfg.phase_margin,
+            owners.iter().zip(&names).map(|(n, s)| format!("{s}={n}")).collect::<Vec<_>>().join(" "),
+            c.owner,
+            c.ambig_tie + c.ambig_margin,
+            c.ambig_tie,
+            c.ambig_margin,
+            c.unplaced,
+        );
+        // pan 视图已落盘，共识 targets 让位给分相 targets（同刻仍是一参考一画布）
+        drop(std::mem::take(&mut targets));
+        drop(std::mem::take(&mut tps));
+        let lin_idx: Vec<(String, Vec<usize>)> = cfg
+            .phase_lineages
+            .iter()
+            .map(|(ln, members)| {
+                (
+                    ln.clone(),
+                    members
+                        .iter()
+                        .map(|m| names.iter().position(|n| n == m).unwrap_or(usize::MAX))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut ptargets: Vec<target::TargetResult> = Vec::with_capacity(cfg.species.len());
+        for (si, sp) in cfg.species.iter().enumerate() {
+            // 归属本物种的 contig + 全部未摆放（零归属证据 = 零污染风险，且
+            // 竞争格局变干净后可能落位 = 回收覆盖）
+            let keeps: Vec<usize> = (0..unitigs.len())
+                .filter(|ci| {
+                    assigns[*ci] == PhaseAssign::Unplaced
+                        || matches!(assigns[*ci], PhaseAssign::Owner(s) if s == si)
+                })
+                .collect();
+            let mut new_idx = vec![usize::MAX; unitigs.len()];
+            for (ni, &oi) in keeps.iter().enumerate() {
+                new_idx[oi] = ni;
+            }
+            let f_unitigs: Vec<Unitig> = keeps.iter().map(|&ci| unitigs[ci].clone()).collect();
+            let f_links: Vec<ScaffoldLink> = scaf_links
+                .iter()
+                .filter(|l| new_idx[l.c1] != usize::MAX && new_idx[l.c2] != usize::MAX)
+                .map(|l| ScaffoldLink {
+                    c1: new_idx[l.c1],
+                    flip1: l.flip1,
+                    c2: new_idx[l.c2],
+                    flip2: l.flip2,
+                    gap: l.gap,
+                    support: l.support,
+                })
+                .collect();
+            eprintln!(
+                "[reseq2gene] ── 分相 {}（contig {}/{}）──",
+                sp.name,
+                f_unitigs.len(),
+                unitigs.len()
+            );
+            let refs = target::read_reference(&sp.genome)?;
+            let groups = reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name);
+            let grouping = if groups.is_empty() {
+                Grouping::None
+            } else {
+                Grouping::Inline(&groups)
+            };
+            let (mut res, tp) = run_target_phase(
+                cfg, &f_unitigs, &f_links, cached_reads, coverage_peak, t, &refs, &sp.gff, grouping,
+            )?;
+            if let Some(ann) = res.dup.as_mut() {
+                for v in ann.gang_of_region.iter_mut() {
+                    for lab in v.iter_mut() {
+                        if let Some(n) = lab.strip_prefix('g').and_then(|x| x.parse::<usize>().ok()) {
+                            *lab = format!("L{n}");
+                        }
+                    }
+                }
+            }
+            let stem =
+                std::path::PathBuf::from(format!("{}.{}.phase", cfg.output.display(), sp.name));
+            let art_ph = artifact_paths(&stem)?;
+            write_target_artifacts(cfg, &art_ph, &res, &tp, &refs, &f_unitigs)?;
+            ptargets.push(res);
+        }
+        let mut pgene_ri: Vec<HashMap<String, usize>> = Vec::with_capacity(ptargets.len());
+        for tg in &ptargets {
+            let mut m: HashMap<String, usize> = HashMap::new();
+            for (ri, r) in tg.regions.iter().enumerate() {
+                for g in &r.def.genes {
+                    m.entry(g.name.clone()).or_insert(ri);
+                }
+            }
+            pgene_ri.push(m);
+        }
+        let phase_locus =
+            std::path::PathBuf::from(format!("{}.phase_locus.tsv", cfg.output.display()));
+        let (ok_n, total) = phase::write_phase_locus_tsv(&phase_locus, &names, &loci, &|si, m| {
+            match pgene_ri.get(si).and_then(|mm| mm.get(&m.gene)) {
+                Some(&ri) => target::dup_share_of(&ptargets[si], ri, &m.gene),
+                None => ("absent".to_string(), 0, None),
+            }
+        }, &lin_idx)?;
+        if !lin_idx.is_empty() && total > 0 {
+            eprintln!(
+                "[reseq2gene] phase QC: lineage 恰中 1 系 {} / {}（{:.1}%）",
+                ok_n,
+                total,
+                100.0 * ok_n as f64 / total as f64
+            );
+        }
+        let phase_tsv = std::path::PathBuf::from(format!("{}.phase.tsv", cfg.output.display()));
+        phase::write_phase_tsv(&phase_tsv, &names, &per_sp, &assigns, cfg.phase_margin)?;
+        eprintln!("[reseq2gene] → {} / {}", phase_tsv.display(), phase_locus.display());
+    }
     Ok(())
 }
 

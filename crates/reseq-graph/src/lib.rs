@@ -12,6 +12,7 @@ pub mod novel_allele;
 pub mod output;
 pub mod panloci;
 pub mod panorth;
+pub mod phase;
 pub mod protein;
 pub mod scaffold;
 pub mod stats;
