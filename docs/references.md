@@ -15,8 +15,9 @@
   `--count-backend bucket` 即此路径。
 - 采用：以"边界唯一候选 + 同一延伸谓词"实现 Reunite 拼接。
 - 未采用（P1）：m-compactable 判定与 doubled-k-mer/lonely-end 记账。P1 计数
-  前端是内存表，用全局度数校验可达严格等价；有界内存计数（P3）接入后再
-  改为 BCALM2 的桶内判定，以避免全局校验。
+  前端是内存表，用全局度数校验可达严格等价；有界内存计数已有 sketch 后端
+  （见下文 Bifrost 节），但其集合以概率近似，严格等价路径仍是 memory/bucket；
+  接入桶内判定（BCALM2 式）时再改。
 
 ### Bifrost（并行 cDBG 构建与索引）
 
@@ -27,9 +28,12 @@
 - 采用：直接构造 compacted 图（而非先建未压缩图再压缩）的整体路线；
   minimizer 分块 + 桶内并行压缩的工程结构。
 - 采用：紧凑计数结构（每 k-mer 定长记录）配合覆盖度统计，供清理阶段使用。
-- 未采用：Bloom filter（24 bit/kmer）预过滤。P1 用精确 compact 哈希表
-  （u64 key + u16 count，~10 B/槽），在 3–30 Mb 规模下内存可接受；更大基因组
-  再引入 Bloom 预过滤（见 Minia）。
+- 曾未采用、现已落地为近似模式：Bloom 预过滤以 `--count-backend sketch`
+  实现（双过滤器 First→Second→Promote 门控，见 `crates/reseq-kmer/src/bf.rs`）：
+  错误单例只占 Bloom 位（fp=0.01 时 ≈1.2 B/键），精确表只收 ≥3 次确认的
+  k-mer。与精确 compact 哈希表（u64 key + u16 count，~10 B/槽）的差别：
+  solid 集合可能含 ≈fp 的随机错误 k-mer、极少数 solid 键计数 +1，故默认路径
+  仍为 memory 精确表，保证产物字节级可复现；`--max-mem` < 24 GB 时自动切换。
 
 ## 部分采用
 
@@ -144,8 +148,28 @@
 > based on a Bloom filter.** *Algorithms for Molecular Biology*. 2013;8:22.
 > doi:[10.1186/1748-7188-8-22](https://doi.org/10.1186/1748-7188-8-22)
 
-- 精确性依赖 Bloom filter 的假阳性后再校验；P1 用精确表保证 recall/precision
-  可直接度量。P3 处理大基因组时以其作计数前置过滤。
+- 精确性依赖 Bloom filter 的假阳性后再校验；默认路径用精确表保证
+  recall/precision 可直接度量。`--count-backend sketch` 采用同类思想但方向
+  相反：Minia 用 BF *替代*表（查询后校验），我们用 BF *门控*表（≥3 次确认
+  才入表），因此表本身就是 solid 集合的充分证据，无需回读校验。
+
+## 未采用的替代方案与工程选型备忘
+
+- **KMC / 外排计数**：KMC 的大规模计数依赖本地高速临时盘的分段外排。
+  部署环境只有 NFS 家用存储（无本地 NVMe），外排吞吐反而低于内存表路径，
+  故不引入；内存压力改由 sketch 门控（少存）与 `--read-cache disk`
+  （少驻留）承担。
+- **Count-Min 估计自动 cutoff**：原计划用 CMS 重建"含错误峰"的直方图。
+  实现审查发现 `hist::analyze` 的 λ 峰值扫描本就限定 count≥5（错误峰在
+  1–3 且被排除），门控表自带的峰即可支撑 cutoff 推导，CMS 属多余组件，
+  未实现。
+- **mimalloc**（`--no-default-features` 可关）：压 18M 小分配的 glibc 碎片
+  与锁竞争，全集实测峰值 -12 GB 中占主要贡献。
+- **flate2 zlib-ng 后端**：静态内联构建（经 cc），解压为 count 阶段主瓶颈
+  之一；小数据集收益被固定开销稀释，全集收益见 README 性能表。
+- **reads 磁盘流式缓存**（`--read-cache disk`）：裸碱基顺序流（非 gzip），
+  消费者按解析序回读；对 scaffold/gapfill/local-asm 三个消费者的批边界
+  不敏感性有 medium A/B 字节恒等验证背书。
 
 ## 与原始 Trinity 代码的关系
 

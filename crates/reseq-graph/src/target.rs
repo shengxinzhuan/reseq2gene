@@ -2147,22 +2147,38 @@ fn write_pseudo_plan(
 
     match mode {
         PseudoMode::Region => {
-            for (ri, r) in res.regions.iter().enumerate() {
+            // 画布绘制（memcpy + revcomp 主导）按 region 并行；写出与 ID 编号
+            // 仍在顺序循环里，输出与串行版逐字节一致。
+            let built: Vec<(Vec<u8>, Vec<&TargetPlacement>)> = (0..res.regions.len())
+                .into_par_iter()
+                .map(|ri| {
+                    let r = &res.regions[ri];
+                    let rlen = (r.def.end - r.def.start).max(0) as usize;
+                    let mut seq = vec![b'N'; pad + rlen + pad];
+                    let origin = pad as i64;
+                    let lo = pad as i64;
+                    let hi = (pad + rlen) as i64;
+                    let mut pls: Vec<&TargetPlacement> = plan[ri].clone();
+                    pls.sort_by_key(|p| {
+                        (source_rank(p.source), std::cmp::Reverse(p.anchors), p.start)
+                    });
+                    for pl in &pls {
+                        paint_placement(&mut seq, origin, lo, hi, pl, &contigs[pl.contig]);
+                    }
+                    if fill_regions {
+                        fill_pseudo_from_region(&mut seq, origin, lo, hi, r);
+                    }
+                    (seq, pls)
+                })
+                .collect();
+            for (ri, (seq, pls)) in built.iter().enumerate() {
+                let r = &res.regions[ri];
                 let name = format!("{}_TARGET_{}", name_prefix, ri + 1);
-                let rlen = (r.def.end - r.def.start).max(0) as usize;
-                let mut seq = vec![b'N'; pad + rlen + pad];
                 let origin = pad as i64;
                 let lo = pad as i64;
-                let hi = (pad + rlen) as i64;
-                let mut pls: Vec<&TargetPlacement> = plan[ri].clone();
-                pls.sort_by_key(|p| (source_rank(p.source), std::cmp::Reverse(p.anchors), p.start));
-                for pl in &pls {
-                    paint_placement(&mut seq, origin, lo, hi, pl, &contigs[pl.contig]);
-                }
-                if fill_regions {
-                    fill_pseudo_from_region(&mut seq, origin, lo, hi, r);
-                }
-                write_record(&mut fa, &name, &seq, r.def.seqid_idx, 1)?;
+                // 与原串行一致：hi = region 右边界 = pad+rlen = 画布全长 - pad
+                let hi = (seq.len() - pad) as i64;
+                write_record(&mut fa, &name, seq, r.def.seqid_idx, 1)?;
                 writeln!(gff, "##sequence-region {} 1 {}", name, seq.len())?;
                 emit_pseudo_features(
                     &mut gff,
@@ -2170,11 +2186,11 @@ fn write_pseudo_plan(
                     ri,
                     r,
                     refs,
-                    &seq,
+                    seq,
                     origin,
                     lo,
                     hi,
-                    &pls,
+                    pls,
                     &mut used_ids,
                     &mut stats,
                 )?;
@@ -2187,38 +2203,47 @@ fn write_pseudo_plan(
             for (ri, r) in res.regions.iter().enumerate() {
                 groups[r.def.seqid_idx].push(ri);
             }
-            for (si, ris) in groups.iter().enumerate() {
-                if ris.is_empty() {
-                    continue;
-                }
-                let name = format!("{}_{}", name_prefix, sanitize_id(&refs[si].accession));
-                let ref_len = refs[si].seq.len();
-                let mut seq = vec![b'N'; pad + ref_len + pad];
+            // 每条记录一张画布：并行绘制，串行写出（ID 编号依赖记录序）。
+            let built: Vec<Option<(String, Vec<u8>, Vec<(usize, Vec<&TargetPlacement>)>)>> = (0..refs.len())
+                .into_par_iter()
+                .map(|si| {
+                    let ris = &groups[si];
+                    if ris.is_empty() {
+                        return None;
+                    }
+                    let ref_len = refs[si].seq.len();
+                    let mut seq = vec![b'N'; pad + ref_len + pad];
+                    let lo = pad as i64;
+                    let hi = (pad + ref_len) as i64;
+                    let mut inner: Vec<(usize, Vec<&TargetPlacement>)> = Vec::with_capacity(ris.len());
+                    for &ri in ris {
+                        let r = &res.regions[ri];
+                        let origin = pad as i64 + r.def.start;
+                        let mut pls: Vec<&TargetPlacement> = plan[ri].clone();
+                        pls.sort_by_key(|p| {
+                            (source_rank(p.source), std::cmp::Reverse(p.anchors), p.start)
+                        });
+                        for pl in &pls {
+                            paint_placement(&mut seq, origin, lo, hi, pl, &contigs[pl.contig]);
+                        }
+                        if fill_regions {
+                            fill_pseudo_from_region(&mut seq, origin, lo, hi, r);
+                        }
+                        inner.push((ri, pls));
+                    }
+                    let name = format!("{}_{}", name_prefix, sanitize_id(&refs[si].accession));
+                    Some((name, seq, inner))
+                })
+                .collect();
+            for (si, b) in built.into_iter().enumerate() {
+                let Some((name, seq, inner)) = b else { continue };
                 let lo = pad as i64;
-                let hi = (pad + ref_len) as i64;
-                for ri in ris {
-                    let r = &res.regions[*ri];
-                    let origin = pad as i64 + r.def.start;
-                    let mut pls: Vec<&TargetPlacement> = plan[*ri].clone();
-                    pls.sort_by_key(|p| {
-                        (source_rank(p.source), std::cmp::Reverse(p.anchors), p.start)
-                    });
-                    for pl in &pls {
-                        paint_placement(&mut seq, origin, lo, hi, pl, &contigs[pl.contig]);
-                    }
-                    if fill_regions {
-                        fill_pseudo_from_region(&mut seq, origin, lo, hi, r);
-                    }
-                }
-                write_record(&mut fa, &name, &seq, si, ris.len())?;
+                let hi = (pad + refs[si].seq.len()) as i64;
+                write_record(&mut fa, &name, &seq, si, groups[si].len())?;
                 writeln!(gff, "##sequence-region {} 1 {}", name, seq.len())?;
-                for ri in ris {
+                for (ri, pls) in &inner {
                     let r = &res.regions[*ri];
                     let origin = pad as i64 + r.def.start;
-                    let mut pls: Vec<&TargetPlacement> = plan[*ri].clone();
-                    pls.sort_by_key(|p| {
-                        (source_rank(p.source), std::cmp::Reverse(p.anchors), p.start)
-                    });
                     emit_pseudo_features(
                         &mut gff,
                         &name,
@@ -2229,7 +2254,7 @@ fn write_pseudo_plan(
                         origin,
                         lo,
                         hi,
-                        &pls,
+                        pls,
                         &mut used_ids,
                         &mut stats,
                     )?;
