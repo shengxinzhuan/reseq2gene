@@ -294,7 +294,22 @@ rank window + hitlen/evalue gates); this project handles safe id mapping,
 tandem/proximal coordinate classification and min_sim (internal MinHash
 signatures), emitting the **same TSV contract** — the consumer chain needs no
 changes. On the synthetic fixture both backends produce a byte-identical gang
-TSV; see below for the full-Ref-A comparison.
+TSV.
+
+Full-Ref-A measurement (same data): the jcvi backend's dupscan takes just
+**24.3 s**, calling **1,724 gangs (1,438 tandem / 286 proximal) across 5,346
+genes (20.1%)** — the rank-window + alignment-gate criteria are markedly
+broader than the internal proximity window (368 / 795). The downstream chain
+consumes the TSV unchanged: all 12 frozen md5s of the default path stay
+**identical ✓**; the gang run takes **17 min 31 s / 43.4 GB**, regions
+7,060 → 5,495 (266 absorbed), member coverage **+529,645 bp** in total,
+`full` 4,425 → 5,022, `missing` 69 → 27, and pile-back borrowed **759,834 bp
+of consensus for 1,723 members** (internal: 359 / 140,216); dosage median
+1.35. Notably, **the internal member set (795) is a strict subset of the jcvi
+one (5,346)**, and none of the 4,551 extra genes regressed on coverage —
+though false merges among them are unverifiable from the reference alone.
+Positioning: **internal is the strict default, jcvi the high-recall option**;
+both emit the same contract and are interchangeable.
 
 ## Step 2: predict (optional)
 
