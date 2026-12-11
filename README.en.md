@@ -83,7 +83,9 @@ The software is **one main step, with two optional extensions around it**:
    gene regions via reference-unique DNA k-mers / protein anchors, and output
    gene-region sequences and pseudo-chromosomes; its optional pre-processing
    **dupscan** (tandem / proximal duplicate grouping, see the "Tandem /
-   proximal duplicates" section) plugs into `assembly` through flags;
+   proximal duplicates" section) and the optional parallel **panorth /
+   panloci** (pangenome multi-reference mode, see the "Pangenome mode"
+   section) both plug into `assembly` through flags;
 2. **Step 2: predict (optional, not the default recommendation)** — train a
    sample-specific Augustus model on conservative loci that are complete in
    the sample, then predict across the whole pseudo-genome, producing
@@ -313,6 +315,63 @@ both emit the same contract and are interchangeable.
 The downstream full evaluation of the three pseudo-genomes (ANNEVO + BUSCO
 across all three runs) lives in "Benchmarks · full evaluation of dup
 grouping": **directional gains, no false-duplicate side effects**.
+
+## Pangenome mode: panorth / panloci / assembly --species
+
+![reseq2gene pangenome mode diagram](docs/pangenome.svg)
+
+A single reference can only recall what *that* reference can see. Given a few
+near-identical genomes from close relatives, the honest move is to let them
+serve as each other's evidence: a copy one genome lacks or has collapsed can
+be borrowed from another genome's placement evidence at the same pan-locus
+(PAV gap-filling + dosage alignment). Three commands:
+
+```bash
+reseq2gene panorth --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 -o orth.tsv
+reseq2gene panloci --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 --orth orth.tsv -o loci.tsv
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
+    --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 --pan-loci loci.tsv -o out
+```
+
+- **panorth**: gene-level proteins per species (longest isoform, reusing the
+  existing annotation-hierarchy parsing) → pairwise LAST (`lastdb -p` protein
+  DB + `lastal -f BlastTab`, the N(N−1)/2 pairs run in parallel) → reciprocal
+  best hits (winner takes all: kept only when mutual best, pident ≥ 60 by
+  default) → `#pan-orth v1`. We skip jcvi ortholog on purpose: its P98 anchor
+  filter zeroes out the evidence on ~3%-divergent relative pairs (falsification
+  record in docs/references.md), while RBH needs nothing but LAST.
+- **panloci**: union-find over cross-species RBH edges (orth) ∪ within-species
+  dup-gang edges (dupscan again, `--dup-backend internal|jcvi`) ∪ orphan genes
+  as singleton loci → `#pan-loci v1` (`locus_id species gene seqid lo hi src`)
+  + `*.stat.tsv` (PAV view). L-numbering follows a total order of (first
+  species input order, seqid, min lo), so the output is **invariant under
+  species permutation** (unit-pinned); a single-species input degenerates to
+  the dupscan gangs.
+- **assembly --species**: Phase A (count → unitig → scaffold) stays
+  reference-free and runs once; Phase B builds the canvases species by species
+  (k-mer indexes are sharded per species, preserving the globally-unique-count
+  semantics); Phase C is cross-species pile-back — when a member covers below
+  max(100 bp, body/2) on its own canvas, the canvas body of the best-covered
+  (≥ max(100 bp, donor body/2)) *other-species* member of the same locus is
+  translated in 5'-anchored, strand-aware fashion and grafted over (still
+  N-only fill, no re-alignment), recorded as `dup_share=xspecies` (priority
+  shared > xspecies > none > direct); Phase D writes per-species slices
+  `out.<sp>.target_*` (byte-shape-compatible with the single-reference
+  artifacts — a slice that borrowed nothing is byte-identical) plus the master
+  table `out.pan_locus.tsv` (locus × species → gene / share / covered / copy,
+  absent = MISSING). A one-element `--species` is sugar for the old
+  `--ref/--gff`; the default path is untouched.
+- The synthetic end-to-end fixture passes all 22 assertions: the species
+  missing a copy borrows one via `dup_share=xspecies` with coverage > 1,000 bp,
+  while the well-covered side stays **byte-identical** to its single-reference
+  baseline (zero pollution).
+
+Measured (four near-isogenic haplotype genomes, codename Ref-B, each ~300 Mb
+/ ~27k genes): panorth across all six pairs takes **1 min 53 s / 7.6 GB peak**,
+emitting **122,920 RBH edges**; panloci takes **18.0 s / 0.67 GB**, yielding
+**25,189 pan-loci** — **78% (19,654) present in all four haplotypes** (haplotype
+pairs are near 1:1, as expected), **22% (5,535) PAV**, 22,791 loci with multiple
+members.
 
 ## Step 2: predict (optional)
 

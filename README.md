@@ -58,8 +58,9 @@ doi:[10.1093/molbev/msac261](https://doi.org/10.1093/molbev/msac261),
 
 1. **第一步 assembly** — 用 reads 构建 contig，并通过参考唯一 k-mer / 蛋白
    锚点把 contig 定位到参考基因区，输出基因区序列与伪染色体；它的可选前置
-   **dupscan**（串邻重复分组，见"串联/邻位重复"一节）以 `assembly` 的参数
-   接入；
+   **dupscan**（串邻重复分组，见"串联/邻位重复"一节）与可选平行
+   **panorth / panloci**（泛基因组多参考模式，见"泛基因组模式"一节）都以
+   `assembly` 的参数接入；
 2. **第二步 predict（可选，不默认推荐）** — 用参考中保守且在样本中完整的
    基因座训练样本特异 Augustus 模型，再预测整条伪基因组，得到
    `predictions.gff3` / `.gtf`。这是**无 GPU、又需要较准基因结构**时的取道；
@@ -256,6 +257,51 @@ region 7,060 → 5,495（吸收 266），成员覆盖合计 **+529,645 bp**，`f
 
 三版伪基因组的下游全集评测（ANNEVO + BUSCO 三路对比）见"实测 · dup 分组全集
 评测"：**补回有向、无假重复副作用**。
+
+## 泛基因组模式：panorth / panloci / assembly --species
+
+![reseq2gene 泛基因组模式图](docs/pangenome.svg)
+
+单参考只能召回"这份参考看得见"的基因；手里有几套近缘基因组时，它们互为证据
+才符合事实——某个基因组缺掉或塌缩的拷贝，可以从同 pan-locus 的别的基因组的
+摆放证据借到底座（PAV 填洞 + 剂量对齐）。模式分三条命令：
+
+```bash
+reseq2gene panorth --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 -o orth.tsv
+reseq2gene panloci --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 --orth orth.tsv -o loci.tsv
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
+    --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 --pan-loci loci.tsv -o out
+```
+
+- **panorth**：每物种抽基因级蛋白（最长异构体，注释层级解析复用现有实现）→
+  两两 LAST（`lastdb -p` 蛋白库 + `lastal -f BlastTab`，N(N−1)/2 对并行）→
+  双向最佳 RBH（赢家通吃：互为最佳才保留，pident 默认 ≥60）→ `#pan-orth v1`
+  契约。不依赖 jcvi：其 ortholog 的 P98 锚点过滤在 ~3% 分歧的近缘对上会把证据
+  清零（docs/references.md 有证伪记录），而 RBH 本身只需 LAST。
+- **panloci**：union-find 合并跨物种 RBH 边（orth）∪ 种内 dup gang 边（复用
+  dupscan，`--dup-backend internal|jcvi`）∪ 孤儿基因自成一座 → `#pan-loci v1`
+  （`locus_id species gene seqid lo hi src`）+ `*.stat.tsv` PAV 视图。L 编号按
+  （首现物种输入序, seqid, min lo）全序，**物种输入置换不变**（单测钉死）；单
+  物种输入退化为 dupscan gangs。
+- **assembly --species**：Phase A（count→unitig→scaffold）仍参考零参与、只做
+  一次；Phase B 逐物种建画布（k-mer 索引按物种分片，保住"全局唯一计数"语义）；
+  Phase C 跨物种堆回——成员在其画布覆盖 < max(100 bp, 体长/2) 时，从同 locus
+  覆盖最足（≥ max(100 bp, 供体体长/2)）的**它物种**成员把画布体经 5' 锚定、
+  strand-aware 平移移植进来（仍只填 N、不重比对），manifest 记
+  `dup_share=xspecies`（优先级 shared > xspecies > none > direct）；Phase D 输
+  出按物种切片 `out.<sp>.target_*`（与单参考产物字节形兼容，没借东西的物种与
+  单参考逐字节同）+ 总表 `out.pan_locus.tsv`（locus × 物种 → gene / share /
+  covered / copy，缺席 = MISSING）。单元素 `--species` 为旧 `--ref/--gff` 的糖，
+  默认路径零改动。
+- 合成端到端夹具 22 条断言全过：缺拷贝的物种靠同 locus 他物种成员借得
+  `dup_share=xspecies`、覆盖 >1,000 bp，而证据充足的一侧与单参考基线**逐字节
+  同**（零污染）。
+
+实测（匿名代号 Ref-B 的四套近缘单倍型基因组，各 ~300 Mb / ~27k 基因）：
+panorth 六对 **1 min 53 s / 峰值 7.6 GB**，产出 **122,920 条 RBH 边**；
+panloci **18.0 s / 0.67 GB**，得 **25,189 个泛基因座**——**78%（19,654）四套
+齐全**（单倍型对间近似 1:1，形态符合预期）、**22%（5,535）PAV**、含多成员位
+点 22,791 个。
 
 ## 第二步：predict（可选）
 
