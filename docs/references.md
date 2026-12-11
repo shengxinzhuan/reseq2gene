@@ -226,3 +226,30 @@
 表达定量），其图结构与清理逻辑不适用于基因组重测序。本项目仅复用其通用
 基础设施的实现思路（FASTA/FASTQ 解析、gzip 处理、计时/内存统计、错误类型），
 图构建、计数、压缩、清理、输出均为新实现，并以独立朴素实现对拍验证。
+
+## pangenome 模式：panorth / panloci / assembly --species
+
+- **直系同源引擎：LAST + RBH 自实现（未用 jcvi `catalog ortholog`）**。原型验证
+  （work/jcvi_probe，合成 spA/spB 一对 ~3% 分歧基因组）表明 jcvi 1.6.6 的
+  `catalog ortholog` 默认锚点判据（P98L0：≥98% 一致性且 ≥0 共线性对）在种内
+   haplotype 级别的近缘对上产出 0 anchors 直接放弃——它假设的是物种间共线性
+  保守场景。而原始 LAST BlastTab 保留 93.9% 的正确对。故 panorth 只做两步：
+  `lastdb -p`（**`-p` 强制**：LAST 默认把所有输入按核酸解释，db.prj
+  alphabet=ACGT 即此症状，E1 冒烟曾因此 hit_rows=0）+
+  `lastal -f BlastTab`，然后自做 per-query/per-subject best → RBH →
+  identity 门（默认 60%）。判定与 jcvi/dupscan 后端共享
+  `dupjcvi` 的 env-bin 管道与 `#` 注释头剥离。
+- **RBH 的 winner-take-all 局限 → union-find 补全**。两两 RBH 在串联拷贝阵列
+  上只保留最优对（次优对被折叠），跨物种串联↔串联会退化 ≤1 条边；panloci 用
+  union-find 把"跨种 orth 边 ∪ 种内 dup gang 边"合并成连通分量（pan-locus），
+  串连带因此完整闭合（单测/夹具按此拓扑断言）。
+- **确定性契约**：边方向全局归一（a<b）、locus 编号按成员最小规范键
+  （物种名,seqid,lo,gene）分配——与物种输入顺序无关（置换不变性测试逐字节
+  对拍）；`#pan-orth v1`/`#pan-loci v1` 表只追加不改列。
+- **跨物种堆回（E3b）= 种内堆回的坐标推广**。donor/receiver 在不同基因组坐标
+  空间，映射仍是"各自 5' 锚定 + strand-aware 平移"（donor 基因体的第 k 个
+  转录方向碱基 → receiver 第 k 位），只填 N、不覆盖直接证据；借来的碱基带物种
+  间分歧，因此 manifest 用独立枚举值 `dup_share=xspecies` 显式标注且优先级低于
+  种内 `shared`（同基因内部证据永远先于跨物种借据）。合成 e2e（work/pan_e2e.py）
+  以"donor 全画满 vs receiver 假拷贝全 N"钉死语义，并断言借出方切片与单参考
+  基线逐字节同（零污染）。

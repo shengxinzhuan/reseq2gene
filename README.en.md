@@ -371,7 +371,13 @@ Measured (four near-isogenic haplotype genomes, codename Ref-B, each ~300 Mb
 emitting **122,920 RBH edges**; panloci takes **18.0 s / 0.67 GB**, yielding
 **25,189 pan-loci** — **78% (19,654) present in all four haplotypes** (haplotype
 pairs are near 1:1, as expected), **22% (5,535) PAV**, 22,791 loci with multiple
-members.
+members. End to end (one within-lineage sample, all optional features on): the
+single-reference baseline takes **13 m 02 s** and the four-canvas pan run
+**1 h 48 m** (Phase B runs once per canvas; Phase A still once), both peaking
+at the same **33.8 GB** (no pan increment); on the w.hap1 slice, missing genes
+drop **197 → 29** with placement coverage **+0.82%**, and each slice borrows
+back 103–202 genes (manifest counts) — see "Benchmarks · Pangenome A/B" for
+the ANNEVO + BUSCO completeness side.
 
 ## Step 2: predict (optional)
 
@@ -546,6 +552,28 @@ n = 1,614):
 
 All three pseudo-genomes individually passed md5-freeze guards, so nothing
 drifted on the input side.
+
+### Pangenome A/B: four canvases vs single reference (Ref-B, ANNEVO + BUSCO)
+
+The completeness side of the Ref-B four-genome chain runs the same downstream
+as the section above (ANNEVO Magnoliopsida → gffread proteins → BUSCO 6.1,
+embryophyta_odb10, n = 1,614); the control is the same within-W-lineage sample
+run single-reference on w.hap1 with all features on:
+
+| Pseudo-genome | Wall clock | Peak RSS | full / missing genes | Placed coverage | Proteins | Complete [S / D] | F | M |
+|---|---:|---:|---|---:|---:|---|---:|---:|
+| Single-reference baseline | 13 m 02 s | 33.8 GB | 22,092 / 197 | 103.6 Mb | 19,631 | 98.0% [97.1 / 0.9] | 1.3% | 0.7% (11) |
+| Pan, four canvases (w.hap1 slice) | 1 h 48 m | 33.8 GB | 22,344 / 29 | 104.5 Mb | 19,663 | 98.1% [97.1 / 1.0] | 1.4% | 0.6% (9) |
+
+- **borrowing is real gain**: manifest missing 197 → 29 (−85%), with 142 genes
+  / 401.6 kb piled back as `dup_share=xspecies` on the w.hap1 slice; an
+  independent predictor confirms the direction — BUSCO Missing 11 → 9, C
+  +0.1 pp, S flat; D 15 → 16 is ±1-BUSCO threshold-line noise (same phenomenon
+  as the Ref-A three-run evaluation), not a duplication-rate rise;
+- **linear cost, zero memory increment**: the ×8 wall clock comes from Phase B
+  running once per canvas (Phase A still runs once globally); peak RSS is
+  identical to the single reference (33.8 GB, dominated by the read cache,
+  independent of canvas count).
 
 ## Performance (assembly, measured)
 
