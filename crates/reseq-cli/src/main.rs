@@ -680,7 +680,7 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         let cds = protein::parse_cds(gff_path)?;
         eprintln!("[reseq2gene] CDS 记录 {} 条（蛋白招募）", cds.len());
         // --dup-groups：把串联/邻位重复的 gene 区并为 gang 域（共识一次，堆回各成员）
-        let (regions, dup_ann) = match &cfg.dup_groups {
+        let (regions, mut dup_ann) = match &cfg.dup_groups {
             Some(path) => {
                 let groups = reseq_graph::dupscan::read_groups(path)?;
                 let (regs, ann) = target::merge_gang_regions(&regions, &groups, &refs);
@@ -696,6 +696,10 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
             }
             None => (regions, None),
         };
+        if let Some(ann) = dup_ann.as_mut() {
+            // dosage 列用样本覆盖峰做分母（λ 未知时列输出 `-`）
+            ann.lambda = coverage_peak;
+        }
         let mut tp = TargetParams::defaults();
         tp.seed_k = cfg.target_seed_k;
         tp.flank = cfg.flank;
@@ -717,9 +721,18 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         tp.novel_rescue = !cfg.no_novel;
         tp.novel_min_len = cfg.novel_min_len;
         tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
-        let mut res =
-            target::extract_targets_with_links(&unitigs, &refs, regions, &cds, &scaf_links, &tp);
+        let mut res = target::extract_targets_with_links(
+            &unitigs,
+            &refs,
+            regions,
+            &cds,
+            &scaf_links,
+            &tp,
+            dup_ann.as_mut(),
+        );
         res.dup = dup_ann;
+        // 剂量列：purge 后的 primary 摆放 cov_mean / λ（摆放不随后续阶段变化）
+        target::dup_dosage(&mut res, &unitigs);
         res.stats.genes_skipped_unknown_seqid = skipped;
         log_stage(&mut t, "target");
         let (read_left, read_right): (&[std::path::PathBuf], &[std::path::PathBuf]) =
@@ -830,9 +843,17 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         if res.dup.is_some() {
             let bs = target::gang_backfill(&mut res);
             log_stage(&mut t, "dup-backfill");
+            let ann = res.dup.as_ref().unwrap();
             eprintln!(
                 "[reseq2gene] dup 堆回: 借共识基因={} 填补={} bp regions={}（只填 N，manifest dup_share=shared）",
                 bs.genes_filled, bs.filled_bp, bs.regions_touched
+            );
+            eprintln!(
+                "[reseq2gene] dup 相位: 同组豁免 purge 判定={} 次，已标 hap 成员={}，剂量成员={}（dup_dosage = 成员体摆放 cov_mean/λ，λ={:.1}）",
+                ann.purge_exempt,
+                ann.hap.len(),
+                ann.dosage.len(),
+                ann.lambda,
             );
         }
         let frac = if res.stats.total_region_bp == 0 {

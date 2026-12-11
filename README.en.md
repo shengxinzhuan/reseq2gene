@@ -236,11 +236,20 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
   and shift-aligned, filling only N into under-covered siblings — no re-alignment,
   so indel-induced misalignment stays N. The manifest records each gene's
   source with `dup_group` / `dup_share` (direct / shared / none).
+- **gang-level phasing**: within a merged domain, a purge pair whose placements
+  each belong to a **different member copy** (a placement must cover ≥50% of
+  that member's body with dominance margin ≥2× over the runner-up slice) is no
+  longer purged against each other — this is the root of the fake heterozygosity
+  in collapsed tandem regions. The manifest gains `dup_hap` (contig id of the
+  primary placement carrying the member; same id = same consensus source) and
+  `dup_dosage` (mean retained-placement k-mer coverage over the member body
+  divided by the sample λ: ≈1 for one diploid copy, ≈n for n collapsed copies,
+  ≈0 when the sample lacks that copy; `-` when λ is unknown).
 
 Measured (Ref-A reference 386 Mb / 27,381 genes, same PE150 data, `--cpu 64`,
 all features): dupscan takes **1.5 s / 524 MB**, finding **368 gangs (317
 tandem / 51 proximal) across 795 genes (3.0%)**. With `--dup-groups` the full
-run takes **14 min 41 s / 43.3 GB** (guard run of the default path: 15 min 04
+run takes **15 min 28 s / 43.2 GB** (guard run of the default path: 16 min 07
 s, all 12 frozen md5s **identical ✓**): regions 7,060 → 6,811 (67 neighbour
 regions absorbed), placements **+17,512** (near-identical copy regions stop
 losing anchors to cross-copy ambiguity), total covered **+2.51 Mb**; member
@@ -248,9 +257,20 @@ genes: `full` 467 → **586**, `missing` 28 → **15**, total covered
 **+84,815 bp (+5.3%)**, and the pile-back borrowed **140,216 bp of consensus
 for 359 members** (`dup_share=shared`). Among 26,586 bystander rows, 778
 (2.9%) shifted by ~1 bp to a few hundred bp — normal redistribution from
-absorbed shared canvases and best-cluster contig re-assignment across domains;
-the small `purged`/`het` increases are in scope for gang-level phasing and
-same-gang purge exemption (D3).
+absorbed shared canvases and best-cluster contig re-assignment across domains.
+D3 measurements: **dup_dosage filled for 795/795 members** (median **0.88**,
+p95 **2.34**; **51 members at ≈0** — copies the sample lacks, exactly the case
+the hint column exists to expose); `dup_hap` on 17/795 (remaining members'
+placements never reach the "single placement covering ≥50% of the body"
+dominance bar — abstain rather than guess). The same-gang purge exemption fired
+**0 times on Ref-A**, reported as measured: the allele comparison gate (overlap
+≥0.8× the shorter placement) almost only admits same-slot placement pairs,
+while Ref-A tandem copies mostly assemble into cross-copy collapsed (seam-riding,
+dominance-ambiguous by design) placements — so the gang run's purged +117 /
+het +400 over baseline remain inside the same-slot-ambiguity scope whose fix
+is copy-private-k-mer origin attribution (D3b candidate). The exemption's
+semantics are pinned by unit tests and the synthetic e2e, and the predicate
+does bite where inter-copy spacing is small relative to contig length.
 
 ## Step 2: predict (optional)
 
@@ -434,10 +454,11 @@ filling.
   decided by the training set and the sequence itself.
 - Low-complexity/tandem-repeat regions lack region-unique k-mers and may fail
   to anchor or be conservatively skipped; `dupscan` + `--dup-groups` mitigate
-  annotation-detectable tandem/proximal copies (distent collineity needs an
+  annotation-detectable tandem/proximal copies (distinct collinearity needs an
   external backend). Pile-back shares the gang consensus — real differences
   between copies (a copy already on its own neofunctionalized track) cannot be
   phased out of short reads and are flagged `dup_share=shared` in the manifest.
+  `dup_dosage` is an uncorrected placement-depth/λ hint, not a CNV call.
 - Large-scale rearrangements/inversions between sample and reference are not
   modeled: contigs are only ever placed at the corresponding reference
   position.

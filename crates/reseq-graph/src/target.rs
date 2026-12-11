@@ -459,6 +459,20 @@ pub struct DupAnnotation {
     pub gang_of_region: Vec<Vec<String>>,
     /// (region idx, 基因名)：该基因是本 gang 成员
     pub member: FxHashSet<(usize, String)>,
+    /// (region idx, 基因名) → 基因体在 **region 局部坐标** 的 (lo, hi)；
+    /// purge 同组豁免与相位标注共用（由 merge_gang_regions 填写）。
+    pub member_slices: FxHashMap<(usize, String), (i64, i64)>,
+    /// (region idx, 基因名) → 携带该成员 primary 摆放的 contig idx，即该
+    /// 拷贝在伪基因组里所属的"单倍型集"；同 contig = 同一份共识来源
+    /// （extract 在 purge 之后填写）。
+    pub hap: FxHashMap<(usize, String), usize>,
+    /// 样本 k-mer 覆盖峰 λ（由调用方设置；0 = 未知 → dosage 列输出 `-`）。
+    pub lambda: f64,
+    /// `dup_dosage` 填写：(region idx, 基因名) → 样本拷贝数估计（成员体上
+    /// 保留摆放 cov_mean 的体覆盖均值 / λ；≈1 单拷贝，≈2 双拷贝塌缩…）。
+    pub dosage: FxHashMap<(usize, String), f64>,
+    /// purge 因同组豁免跳过的等位判定次数（summary 注入块里上报）。
+    pub purge_exempt: usize,
     /// `gang_backfill` 填写：(region idx, 基因名) → 从兄弟成员复制的碱基数
     pub copied: FxHashMap<(usize, String), u64>,
     pub merge: DupMergeStats,
@@ -726,6 +740,10 @@ pub fn merge_gang_regions(
         for g in &def.genes {
             if mset.contains(g.name.as_str()) {
                 ann.member.insert((ni, g.name.clone()));
+                // 基因体 → region 局部坐标（凸包域内必定相交，钳位是保险）
+                let lo = (g.start - def.start).max(0);
+                let hi = (g.end - def.start).max(lo);
+                ann.member_slices.insert((ni, g.name.clone()), (lo, hi));
             }
         }
         out.push(def);
@@ -829,6 +847,45 @@ pub fn gang_backfill(res: &mut TargetResult) -> DupBackfillStats {
     ann.filled = st.clone();
     stats.covered_bp = regions.iter().map(|r| r.covered).sum();
     st
+}
+
+/// gang 成员剂量估计：成员体上"保留摆放（post-purge primary）contig 的
+/// k-mer 覆盖 cov_mean"按体覆盖加权求和，再除以样本 λ——与 λ 同单位，
+/// 单拷贝双等位 ≈1（两条 ≈λ/2 的等位各自覆盖体），n 份拷贝塌缩 ≈n。
+/// 在 extract（purge 之后）与 gapfill/local-asm（不加 placements）之间的
+/// 任意时刻调用均可；λ 未设置则不填列。
+pub fn dup_dosage(res: &mut TargetResult, contigs: &[Unitig]) {
+    let Some(ann) = res.dup.as_ref() else {
+        return;
+    };
+    let lam = ann.lambda;
+    if lam <= 0.0 {
+        return;
+    }
+    let mut rows: Vec<((usize, String), f64)> = Vec::new();
+    for ((ri, name), &(lo, hi)) in &ann.member_slices {
+        let Some(r) = res.regions.get(*ri) else {
+            continue;
+        };
+        let body = (hi - lo).max(1) as f64;
+        let mut sum = 0.0f64;
+        for pl in &r.placements {
+            if matches!(pl.source, PlacementSource::Orf) {
+                continue;
+            }
+            let ov = (pl.start + pl.len as i64).min(hi) - pl.start.max(lo);
+            if ov <= 0 {
+                continue;
+            }
+            sum += contigs[pl.contig].cov_mean * ov as f64;
+        }
+        rows.push(((*ri, name.clone()), (sum / body / lam).clamp(0.0, 16.0)));
+    }
+    if let Some(ann) = res.dup.as_mut() {
+        for (key, d) in rows {
+            ann.dosage.insert(key, d);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,7 +1124,7 @@ pub fn extract_targets(
     regions: Vec<RegionDef>,
     p: &TargetParams,
 ) -> TargetResult {
-    extract_targets_with_links(contigs, refs, regions, &[], &[], p)
+    extract_targets_with_links(contigs, refs, regions, &[], &[], p, None)
 }
 
 /// 完整流程：DNA 锚定 → 蛋白锚定（DNA 失败时）→ PE 链接逐轮招募 → 投影。
@@ -1076,6 +1133,10 @@ pub fn extract_targets(
 /// 后续步骤不会覆盖它。PE 招募只把同一 region 内已锚定 contig 的邻居拉进来，
 /// 且必须用参考短 k-mer 在链接位置附近重新定位成功；这样既消除了链接 gap
 /// 估计误差导致的整体错位，也避免把重复序列招募到错误拷贝。
+///
+/// `dup`：`merge_gang_regions` 产出的注释（`--dup-groups` 路径）。给定时
+/// purge 获得同组豁免输入，且函数在 purge 后填写 `hap`/`purge_exempt`；
+/// region 索引必须与 `regions` 对应（即同一批合并后 region）。
 pub fn extract_targets_with_links(
     contigs: &[Unitig],
     refs: &[RefRecord],
@@ -1083,6 +1144,7 @@ pub fn extract_targets_with_links(
     cds: &[Cds],
     links: &[ScaffoldLink],
     p: &TargetParams,
+    mut dup: Option<&mut DupAnnotation>,
 ) -> TargetResult {
     let mut placements: Vec<Vec<TargetPlacement>> = vec![Vec::new(); regions.len()];
     // contig → (region, start, flip)：用于 PE 招募时判断邻居是否已放置
@@ -1389,6 +1451,28 @@ pub fn extract_targets_with_links(
     }
 
     // ---- 4. 等位识别 / purge（二倍体杂合位点） ----
+    // gang 激活时把成员片段（region 局部坐标）交给 purge 做同组豁免；
+    // 遍历顺序按 (lo, hi, name) 定序，保证并列时 dominant_member 的返回
+    // 与 HashMap 迭代顺序无关。
+    type GangRows = (Vec<Vec<(i64, i64)>>, Vec<Vec<(String, i64, i64)>>);
+    let (gang_slices, gang_members): GangRows =
+        match dup.as_ref() {
+            Some(ann) => {
+                let mut names: Vec<Vec<(String, i64, i64)>> =
+                    vec![Vec::new(); placements.len()];
+                for ((ri, name), &(lo, hi)) in &ann.member_slices {
+                    names[*ri].push((name.clone(), lo, hi));
+                }
+                let mut slices: Vec<Vec<(i64, i64)>> = Vec::with_capacity(names.len());
+                for row in &mut names {
+                    // 全序：坐标 → 名字，HashMap 迭代顺序不外泄
+                    row.sort_unstable_by(|a, b| (a.1, a.2, &a.0).cmp(&(b.1, b.2, &b.0)));
+                    slices.push(row.iter().map(|&(_, lo, hi)| (lo, hi)).collect());
+                }
+                (slices, names)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
     let purge = allele::purge_alleles(
         contigs,
         &mut placements,
@@ -1402,7 +1486,42 @@ pub fn extract_targets_with_links(
             coverage_peak: p.sample_coverage_peak,
             max_cov_frac: p.allele_max_cov_frac,
         },
+        dup.as_ref().map(|_| &gang_slices[..]),
     );
+    if let Some(ann) = dup.as_mut() {
+        ann.purge_exempt = purge.stats.gang_exempt_pairs;
+        // 相位标注：成员 → 归属它（dominant）且交叠最大的 primary 摆放。
+        for (ri, row) in gang_members.iter().enumerate() {
+            if row.len() < 2 {
+                continue;
+            }
+            let srow: Vec<(i64, i64)> = row.iter().map(|&(_, lo, hi)| (lo, hi)).collect();
+            for (mi, (name, lo, hi)) in row.iter().enumerate() {
+                let mut best: Option<(i64, usize)> = None; // (ov, contig)
+                for pl in &placements[ri] {
+                    if !matches!(pl.source, PlacementSource::Dna) {
+                        continue;
+                    }
+                    if allele::dominant_member(&srow, pl.start, pl.len) != Some(mi) {
+                        continue; // 骑缝/他员的摆放不代表这个拷贝
+                    }
+                    let end = pl.start + pl.len as i64;
+                    let ov = end.min(*hi) - pl.start.max(*lo);
+                    match best {
+                        None => best = Some((ov, pl.contig)),
+                        Some((bo, bc)) => {
+                            if ov > bo || (ov == bo && pl.contig < bc) {
+                                best = Some((ov, pl.contig));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, ci)) = best {
+                    ann.hap.insert((ri, name.clone()), ci);
+                }
+            }
+        }
+    }
     stats.allele_groups = purge.stats.groups;
     stats.purged_placements = purge.stats.purged_placements;
     stats.purged_contigs = purge.stats.purged_contigs;
@@ -2094,7 +2213,11 @@ pub fn write_gene_manifest(
     writeln!(
         w,
         "gene_id\tseqid\tstart\tend\tstrand\tregion\tregion_has_contig\tgene_len\tcovered_bp\tcovered_frac\tidentity\tstatus\tplacements\tsources\tnovel_in_region{}",
-        if with_dup { "\tdup_group\tdup_share" } else { "" }
+        if with_dup {
+            "\tdup_group\tdup_share\tdup_hap\tdup_dosage"
+        } else {
+            ""
+        }
     )?;
     let novel_in_region: Vec<usize> = {
         let mut v = vec![0usize; res.regions.len()];
@@ -2189,15 +2312,20 @@ pub fn write_gene_manifest(
             } else {
                 format!("{}_{}", base_id, *cnt)
             };
-            // --dup-groups 启用时追加两列：所属 gang（逗号连接多个=链式连通）
-            // 与堆回语义：direct=直接证据覆盖 / shared=含兄弟成员借来的共识 /
-            // none=成员但无可用序列 / -=同域非成员（被吸收的邻居基因）
+            // --dup-groups 启用时追加四列：所属 gang（逗号连接多个=链式连通）、
+            // 堆回语义（direct=直接证据覆盖 / shared=含兄弟成员借来的共识 /
+            // none=成员但无可用序列 / -=同域非成员（被吸收的邻居基因））、
+            // dup_hap=携带该成员 primary 摆放的 contig（同一 contig = 同一份
+            // 共识来源，即"这份拷贝落在哪个单倍型集"）、dup_dosage=成员体上
+            // 保留摆放 cov_mean 的覆盖均值 / λ（样本拷贝数提示；由 dup_dosage()
+            // 预填，λ 未知或成员不在切片表输出 -）。
             let dup_tail = if let Some(ann) = &res.dup {
                 let grp = match ann.gang_of_region.get(ri) {
                     Some(v) if !v.is_empty() => v.join(","),
                     _ => "-".to_string(),
                 };
-                let share = if ann.member.contains(&(ri, g.name.clone())) {
+                let is_member = ann.member.contains(&(ri, g.name.clone()));
+                let share = if is_member {
                     match ann.copied.get(&(ri, g.name.clone())) {
                         Some(&c) if c > 0 => "shared",
                         _ => {
@@ -2211,7 +2339,15 @@ pub fn write_gene_manifest(
                 } else {
                     "-"
                 };
-                format!("\t{grp}\t{share}")
+                let hap = ann
+                    .hap
+                    .get(&(ri, g.name.clone()))
+                    .map_or_else(|| "-".to_string(), |ci| format!("c{ci}"));
+                let dosage = match ann.dosage.get(&(ri, g.name.clone())) {
+                    Some(d) => format!("{d:.2}"),
+                    None => "-".to_string(),
+                };
+                format!("\t{grp}\t{share}\t{hap}\t{dosage}")
             } else {
                 String::new()
             };
@@ -2814,7 +2950,9 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
                 "  \"dup_absorbed_regions\": {absb},\n",
                 "  \"dup_unresolved_members\": {unres},\n",
                 "  \"dup_backfill_genes\": {bf_genes},\n",
-                "  \"dup_backfill_bp\": {bf_bp}\n"
+                "  \"dup_backfill_bp\": {bf_bp},\n",
+                "  \"dup_purge_exempt_pairs\": {exempt},\n",
+                "  \"dup_hap_members\": {nhap}\n"
             ),
             applied = ann.merge.groups_applied,
             r_in = ann.merge.regions_in,
@@ -2823,6 +2961,8 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
             unres = ann.unresolved_members,
             bf_genes = ann.filled.genes_filled,
             bf_bp = ann.filled.filled_bp,
+            exempt = ann.purge_exempt,
+            nhap = ann.hap.len(),
         );
         if let Some(close) = text.rfind("}\n") {
             text.insert_str(close, &block);
@@ -3200,7 +3340,7 @@ mod tests {
         let contigs = vec![mk(sample)];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets_with_links(&contigs, &refs, vec![region], &cds, &[], &p);
+        let res = extract_targets_with_links(&contigs, &refs, vec![region], &cds, &[], &p, None);
         let r = &res.regions[0];
         assert_eq!(res.stats.dna_placements, 0, "DNA 锚定应失败");
         assert_eq!(res.stats.protein_placements, 1);
@@ -3248,7 +3388,7 @@ mod tests {
         }];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets_with_links(&[a, b.clone()], &refs, vec![region], &[], &links, &p);
+        let res = extract_targets_with_links(&[a, b.clone()], &refs, vec![region], &[], &links, &p, None);
         let reg = &res.regions[0];
         assert_eq!(res.stats.dna_placements, 1);
         assert_eq!(res.stats.pe_placements, 1, "PE 招募应通过参考坐标校正");
@@ -3311,7 +3451,7 @@ mod tests {
         p.seed_k = 15;
         p.novel_min_len = 100;
         p.novel_min_orf_aa = 0;
-        let res = extract_targets_with_links(&[a, b], &refs, vec![region], &[], &links, &p);
+        let res = extract_targets_with_links(&[a, b], &refs, vec![region], &[], &links, &p, None);
         assert_eq!(res.stats.dna_placements, 1);
         assert_eq!(res.stats.pe_placements, 0, "不应冒充参考同源 PE 招募");
         assert_eq!(res.stats.novel_pe, 1);
@@ -3342,7 +3482,7 @@ mod tests {
         p.seed_k = 15;
         p.novel_min_len = 200;
         p.novel_min_orf_aa = 90;
-        let res = extract_targets_with_links(&[b], &refs, vec![region], &[], &[], &p);
+        let res = extract_targets_with_links(&[b], &refs, vec![region], &[], &[], &p, None);
         assert_eq!(res.stats.novel_orf, 1);
         assert_eq!(res.novel[0].contig, 0);
         assert_eq!(res.novel[0].region, None);
@@ -3371,7 +3511,7 @@ mod tests {
         p.seed_k = 15;
         p.novel_min_len = 200;
         p.novel_min_orf_aa = 90;
-        let res = extract_targets_with_links(&[mk(a), mk(b)], &refs, vec![region], &[], &[], &p);
+        let res = extract_targets_with_links(&[mk(a), mk(b)], &refs, vec![region], &[], &[], &p, None);
         assert_eq!(res.stats.novel_orf, 1);
         assert_eq!(res.novel.len(), 1, "main novel must keep primary only");
         assert_eq!(res.novel_alt.len(), 1, "alt must be split out");
@@ -3435,6 +3575,12 @@ mod tests {
         assert_eq!(ann.merge.absorbed_regions, 1);
         assert_eq!(ann.merge.groups_applied, 1);
         assert_eq!(ann.unresolved_members, 0);
+        // D3：成员片段以域局部坐标就位（purge 豁免/相位共用）
+        assert_eq!(ann.member_slices.get(&(0, "gA".to_string())), Some(&(1000, 3000)));
+        assert_eq!(
+            ann.member_slices.get(&(0, "gB".to_string())),
+            Some(&(12_000, 14_000))
+        );
     }
 
     /// 成员已在同一 region（重叠基因）：region 不变，仅注解。
@@ -3572,17 +3718,170 @@ mod tests {
         let p = std::env::temp_dir().join(format!("mani_{}.tsv", std::process::id()));
         write_gene_manifest(&p, &res_plain, &refs).unwrap();
         let plain = std::fs::read_to_string(&p).unwrap();
-        res_dup.dup.as_mut().unwrap().copied.insert((0, "gB".to_string()), 100);
+        {
+            let ann = res_dup.dup.as_mut().unwrap();
+            ann.copied.insert((0, "gB".to_string()), 100);
+            // 两条拷贝由同一条 primary contig 携带（塌缩）：hap 同号
+            ann.hap.insert((0, "gA".to_string()), 7);
+            ann.hap.insert((0, "gB".to_string()), 7);
+            ann.dosage.insert((0, "gA".to_string()), 2.0);
+            ann.dosage.insert((0, "gB".to_string()), 2.0);
+        }
         write_gene_manifest(&p, &res_dup, &refs).unwrap();
         let with = std::fs::read_to_string(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         let ph: Vec<&str> = plain.lines().next().unwrap().split('\t').collect();
         let wh: Vec<&str> = with.lines().next().unwrap().split('\t').collect();
         assert_eq!(ph.len(), 15);
-        assert_eq!(&wh[15..], &["dup_group", "dup_share"]);
+        assert_eq!(&wh[15..], &["dup_group", "dup_share", "dup_hap", "dup_dosage"]);
         let rows: Vec<&str> = with.lines().skip(1).collect();
         let (r0, r1) = (rows[0], rows[1]);
-        assert!(r0.ends_with("\tg0\tdirect"), "gA: {r0}");
-        assert!(r1.ends_with("\tg0\tshared"), "gB: {r1}");
+        assert!(r0.ends_with("\tg0\tdirect\tc7\t2.00"), "gA: {r0}");
+        assert!(r1.ends_with("\tg0\tshared\tc7\t2.00"), "gB: {r1}");
+        // 局外行四列全 `-`
+        assert!(r0.matches('\t').count() >= 18);
+    }
+
+    /// 剂量 = Σ placement.cov_mean×体交叠 / 体长 / λ（双等位 7.4+0.2 形态）。
+    #[test]
+    fn dup_dosage_from_placement_cov_mean() {
+        let mut res = painted_gang_res('+');
+        {
+            let ann = res.dup.as_mut().unwrap();
+            ann.member_slices.insert((0, "gA".to_string()), (1000, 3000));
+            ann.member_slices.insert((0, "gB".to_string()), (12_000, 14_000));
+            ann.lambda = 15.0;
+        }
+        res.regions[0].placements = vec![
+            TargetPlacement {
+                contig: 0,
+                start: 1000,
+                len: 2000,
+                flip: false,
+                anchors: 5,
+                source: PlacementSource::Dna,
+            },
+            TargetPlacement {
+                contig: 1,
+                start: 1050,
+                len: 2000,
+                flip: false,
+                anchors: 5,
+                source: PlacementSource::Dna,
+            },
+        ];
+        let u = |cov: f64| Unitig {
+            n_kmers: 1980,
+            seq: vec![b'A'; 2000],
+            cov_min: 5,
+            cov_mean: cov,
+            cov_max: 9,
+            lonely_left: false,
+            lonely_right: false,
+            bucket: 0,
+        };
+        let contigs = vec![u(7.4), u(0.2)];
+        dup_dosage(&mut res, &contigs);
+        let ann = res.dup.as_ref().unwrap();
+        let want = (7.4 * 2000.0 + 0.2 * 1950.0) / 2000.0 / 15.0;
+        assert!(
+            (ann.dosage[&(0, "gA".to_string())] - want).abs() < 1e-9,
+            "{:?}",
+            ann.dosage
+        );
+        assert_eq!(ann.dosage[&(0, "gB".to_string())], 0.0, "无摆放成员剂量 0");
+    }
+
+    /// 域内两拷贝各自由独立 contig 携带：hap 记录到各自的 primary，
+    /// member_slices 就位，无跨成员对则豁免计数为 0。
+    #[test]
+    fn gang_extract_fills_hap_from_owning_placements() {
+        let refs = vec![RefRecord {
+            accession: "c".into(),
+            seq: rand_seq(30_000, 51),
+        }];
+        let genes = vec![
+            gene("c", 1000, 3000, "gA", '+'),
+            gene("c", 6000, 7000, "gX", '+'),
+            gene("c", 12000, 14000, "gB", '+'),
+        ];
+        let (regions, _) = build_regions(&genes, &refs, 1000);
+        let (regs, mut ann) = merge_gang_regions(&regions, &[dgroup(0, "c", &["gA", "gB"])], &refs);
+        assert_eq!(ann.member_slices.get(&(0, "gA".to_string())), Some(&(1000, 3000)));
+        assert_eq!(
+            ann.member_slices.get(&(0, "gB".to_string())),
+            Some(&(12_000, 14_000))
+        );
+        let contigs = vec![
+            mk(refs[0].seq[1000..3000].to_vec()),
+            mk(refs[0].seq[12_000..14_000].to_vec()),
+        ];
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        let res = extract_targets_with_links(&contigs, &refs, regs, &[], &[], &p, Some(&mut ann));
+        assert_eq!(res.regions[0].placements.len(), 2, "两拷贝各自锚定");
+        assert_eq!(ann.hap.get(&(0, "gA".to_string())), Some(&0));
+        assert_eq!(ann.hap.get(&(0, "gB".to_string())), Some(&1));
+        assert_eq!(ann.purge_exempt, 0, "摆放不重叠：不该有豁免发生");
+    }
+
+    /// 串联重复参考域（拷贝体 2kb、间距 500bp、B 在局部 100..200 密集分歧）：
+    /// 带 flank 外溢的两条拷贝 contig 投影互有重叠。给 gang 注解 → 豁免双留；
+    /// 不给注解（默认路径语义）→ 同一对数据会被当等位 purge 掉一条。
+    /// 豁免的全部意义与"不得过头"在同一对数据上同时钉死。
+    #[test]
+    fn gang_extract_exempt_keeps_copies_but_purges_real_alleles() {
+        let mut seq = rand_seq(10_000, 61);
+        let body = rand_seq(2000, 63);
+        seq[1000..3000].copy_from_slice(&body);
+        let mut b2 = body.clone();
+        for pos in (100..200).step_by(5) {
+            b2[pos] = if b2[pos] == b'A' { b'C' } else { b'A' };
+        }
+        seq[3500..5500].copy_from_slice(&b2);
+        let refs = vec![RefRecord {
+            accession: "c".into(),
+            seq,
+        }];
+        let genes = vec![
+            gene("c", 1000, 3000, "gA", '+'),
+            gene("c", 3500, 5500, "gB", '+'),
+        ];
+        // flank 1000：两区在 build_regions 就并入同一 region（夹具前提）
+        let (regions, _) = build_regions(&genes, &refs, 1000);
+        assert_eq!(regions.len(), 1, "夹具前提：两基因同域");
+        let (regs, mut ann) = merge_gang_regions(&regions, &[dgroup(0, "c", &["gA", "gB"])], &refs);
+        assert_eq!(regs.len(), 1);
+        let mut p = TargetParams::defaults();
+        p.seed_k = 15;
+        p.allele_min_overlap = 0.2; // 让重叠对进入比较（gate 本身另有单测）
+        let contigs = vec![
+            mk(refs[0].seq[400..3400].to_vec()), // 拷贝 A + 两侧外溢
+            mk(refs[0].seq[2700..5700].to_vec()), // 拷贝 B + 两侧外溢
+        ];
+        let res = extract_targets_with_links(
+            &contigs,
+            &refs,
+            regs,
+            &[],
+            &[],
+            &p,
+            Some(&mut ann),
+        );
+        assert_eq!(res.regions[0].placements.len(), 2, "两条拷贝都该留住");
+        assert_eq!(res.purge.purged.len(), 0, "近同拷贝对不得被当等位删");
+        assert!(
+            ann.purge_exempt >= 1,
+            "建图阶段豁免必须记账，got {}",
+            ann.purge_exempt
+        );
+        assert_eq!(ann.hap.get(&(0, "gA".to_string())), Some(&0));
+        assert_eq!(ann.hap.get(&(0, "gB".to_string())), Some(&1));
+
+        // 对照：同一数据、同一 region，不给 dup 注解 → 该对就是会被 purge。
+        let res2 = extract_targets_with_links(&contigs, &refs, regions, &[], &[], &p, None);
+        assert_eq!(res2.regions[0].placements.len(), 1, "对照 purge 掉一条");
+        assert_eq!(res2.purge.purged.len(), 1);
+        assert_eq!(res2.purge.purged[0].class, allele::PurgeClass::Allelic);
     }
 }

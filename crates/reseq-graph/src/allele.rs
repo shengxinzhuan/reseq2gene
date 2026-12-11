@@ -89,6 +89,9 @@ pub struct PurgeStats {
     pub purged_bp: u64,
     pub het_sites: usize,
     pub contained_placements: usize,
+    /// gang 豁免：因两摆放主导成员不同而跳过的等位判定次数
+    /// （建图 + primary 复验各计一次；仅 `--dup-groups` 激活时非零）。
+    pub gang_exempt_pairs: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -138,6 +141,44 @@ impl Default for AlleleParams {
 /// 密码子或间隙偏移，不能用来判定"同一位置的两个等位"。
 fn exact_anchor(pl: &TargetPlacement) -> bool {
     matches!(pl.source, PlacementSource::Dna)
+}
+
+/// 摆放"归属"某成员的最低体覆盖比例；另要求优势交叠 ≥ 2× 次者（骑缝/
+/// 塌缩 contig 对两个成员覆盖接近 → 二义 None，它确实同时代表两拷贝）。
+/// 0.5 + 边距的组合让碎片化画布（大插入分歧把拷贝体打断）也不至于完全
+/// 失去豁免能力，而完整骑缝 contig 仍被拒。
+const DOM_FRAC: f64 = 0.50;
+
+/// 摆放的优势 gang 成员（region 局部坐标）：取交叠唯一最大者，且须
+/// ≥ `DOM_FRAC` × 该成员体长、≥ 2 × 次大交叠，否则 None（骑缝/无归属）。
+/// 供 purge 豁免与 manifest 相位标注共用；只依赖交叠量与切片顺序无关。
+pub fn dominant_member(slices: &[(i64, i64)], start: i64, len: usize) -> Option<usize> {
+    let end = start + len as i64;
+    let mut best: Option<(usize, i64, i64)> = None; // (idx, ov, body)
+    let mut second = 0i64;
+    for (i, &(lo, hi)) in slices.iter().enumerate() {
+        let body = hi - lo;
+        if body <= 0 {
+            continue;
+        }
+        let ov = (end.min(hi) - start.max(lo)).max(0);
+        match best {
+            None => best = Some((i, ov, body)),
+            Some((_, bo, _)) => {
+                if ov > bo {
+                    second = second.max(bo);
+                    best = Some((i, ov, body));
+                } else {
+                    second = second.max(ov);
+                }
+            }
+        }
+    }
+    let (bi, bo, body) = best?;
+    if (bo as f64) < DOM_FRAC * body as f64 || bo < 2 * second {
+        return None;
+    }
+    Some(bi)
 }
 
 /// 等位对必须是"互为替代"的两条 contig，而不是一条长 contig 上的碎片：
@@ -369,10 +410,16 @@ fn find(uf: &mut [usize], mut x: usize) -> usize {
 ///
 /// `placements` 会被原地过滤：只保留每个 locus 的 primary 及无法判定为等位的
 /// contig。参考坐标与序列本身没有被修改。
+///
+/// `gang_slices`：`--dup-groups` 激活时传入的每 region gang 成员片段
+/// （region 局部坐标，长度必须与 `placements` 一致；无 gang 的 region 给空
+/// Vec）。两个摆放各自主导**不同**成员时跳过等位判定：在合并域里这更可能
+/// 是相邻拷贝而非同一位点的两条等位，purge 会把真实拷贝当 alt 丢掉。
 pub fn purge_alleles(
     contigs: &[Unitig],
     placements: &mut [Vec<TargetPlacement>],
     p: &AlleleParams,
+    gang_slices: Option<&[Vec<(i64, i64)>]>,
 ) -> PurgeResult {
     let mut res = PurgeResult::default();
     if !p.enabled || p.min_identity <= 0.0 || p.min_overlap <= 0.0 {
@@ -386,6 +433,7 @@ pub fn purge_alleles(
         Vec<PurgedPlacement>,
         Vec<AlleleGroup>,
         Vec<HetSite>,
+        usize,
     )> = placements
         .par_iter_mut()
         .enumerate()
@@ -393,10 +441,23 @@ pub fn purge_alleles(
             let mut purged: Vec<PurgedPlacement> = Vec::new();
             let mut groups: Vec<AlleleGroup> = Vec::new();
             let mut het_out: Vec<HetSite> = Vec::new();
+            let mut exempt = 0usize;
             let n = slot.len();
             if n < 2 {
-                return (None, purged, groups, het_out);
+                return (None, purged, groups, het_out, exempt);
             }
+            // 预计算每个摆放的优势成员（gang region 才有意义）。
+            let slices: &[(i64, i64)] = gang_slices.map_or(&[][..], |g| &g[ri]);
+            let doms: Vec<Option<usize>> = if slices.is_empty() {
+                Vec::new()
+            } else {
+                slot.iter()
+                    .map(|pl| dominant_member(slices, pl.start, pl.len))
+                    .collect()
+            };
+            let cross_member = |i: usize, j: usize| -> bool {
+                matches!((doms.get(i), doms.get(j)), (Some(Some(x)), Some(Some(y))) if x != y)
+            };
 
         // ---- 1. 以"近同区间 + 高一致性"建并查集 ----
         let mut uf: Vec<usize> = (0..n).collect();
@@ -429,6 +490,11 @@ pub fn purge_alleles(
                 let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
                 let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
                 if !comparable_pair(contigs, pa, pb, p) {
+                    continue;
+                }
+                if cross_member(i, j) {
+                    // 各自归属同组不同拷贝：宁留两条真拷贝，不做等位删除。
+                    exempt += 1;
                     continue;
                 }
                 let Some((ident, _, _)) = pair_identity(
@@ -499,6 +565,11 @@ pub fn purge_alleles(
             for &mi in &members[1..] {
                 let pm = slot[mi].clone();
                 if !comparable_pair(contigs, pa_pl, &pm, p) {
+                    continue;
+                }
+                if cross_member(pi, mi) {
+                    // 传递闭包把不同拷贝带进来了：复验同样豁免，成员保住。
+                    exempt += 1;
                     continue;
                 }
                 // 直接对 primary 复验：传递闭包可能把旁系同源/低一致性片段带进来。
@@ -585,16 +656,17 @@ pub fn purge_alleles(
         } else {
             None
         };
-        (kept, purged, groups, het_out)
+        (kept, purged, groups, het_out, exempt)
         })
         .collect();
-    for (ri, (kept, pv, gv, hv)) in per_region.into_iter().enumerate() {
+    for (ri, (kept, pv, gv, hv, ex)) in per_region.into_iter().enumerate() {
         if let Some(k) = kept {
             placements[ri] = k;
         }
         res.purged.extend(pv);
         res.groups.extend(gv);
         res.het.extend(hv);
+        res.stats.gang_exempt_pairs += ex;
     }
 
     // ---- 3. 汇总 ----
@@ -670,7 +742,7 @@ mod tests {
         let contigs = vec![unitig(a), unitig(b)];
         let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
 
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
         assert_eq!(res.purged.len(), 1, "{:?}", res.stats);
         assert_eq!(res.groups.len(), 1);
         assert_eq!(res.het.len(), 2);
@@ -687,7 +759,7 @@ mod tests {
         let contigs = vec![unitig(a), unitig(b)];
         let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 650, 600)]];
 
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
         assert_eq!(res.purged.len(), 1);
         assert_eq!(res.purged[0].class, PurgeClass::Contained);
         assert_eq!(res.purged[0].het_sites, 0);
@@ -711,7 +783,7 @@ mod tests {
                 }
             })
             .collect();
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
         assert_eq!(res.purged.len(), 1000, "region 顺序不得错位");
         assert!(res.purged.iter().map(|p| p.region).eq(0..1000), "purged 按 region 升序");
         assert!(res.groups.iter().map(|g| g.region).eq(0..1000));
@@ -735,7 +807,7 @@ mod tests {
         let contigs = vec![unitig(a), unitig(b)];
         let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
 
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
         assert!(res.purged.is_empty(), "divergent paralog must be kept");
         assert_eq!(pls[0].len(), 2);
     }
@@ -749,7 +821,7 @@ mod tests {
         flipped.flip = true;
         let mut pls = vec![vec![dna(0, 300, 1200), flipped]];
 
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default());
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
         assert_eq!(res.purged.len(), 1);
         assert!(res.purged[0].identity > 0.999);
         assert_eq!(res.het.len(), 0);
@@ -771,7 +843,7 @@ mod tests {
             coverage_peak: 15.0,
             ..AlleleParams::default()
         };
-        let res = purge_alleles(&[ca, cb], &mut pls, &p);
+        let res = purge_alleles(&[ca, cb], &mut pls, &p, None);
         assert_eq!(res.groups.len(), 1, "{:?}", res.stats);
 
         // 同序列但覆盖度 ≈λ：纯合/重复，不应被当作等位
@@ -780,9 +852,87 @@ mod tests {
         let mut cb = unitig(b);
         cb.cov_mean = 14.0;
         let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
-        let res = purge_alleles(&[ca, cb], &mut pls, &p);
+        let res = purge_alleles(&[ca, cb], &mut pls, &p, None);
         assert!(res.groups.is_empty(), "{:?}", res.stats);
         assert_eq!(pls[0].len(), 2, "full-depth pair must be kept");
+    }
+
+    /// 参考串上真实串联重复形态：两个成员体重叠 2500bp，两拷贝 contig
+    /// 从同一参考串剪出（重叠区序列一致 → 高"一致性"，正是被误判等位的形态）。
+    fn tandem_master() -> Vec<u8> {
+        rand_seq(8600, 41)
+    }
+
+    /// 同组不同拷贝的近同 contig 对：gang 片段给定时必须豁免，否则被当等位删。
+    #[test]
+    fn gang_slices_exempt_cross_member_pairs() {
+        let s = tandem_master();
+        let mut c1 = s[3500..8500].to_vec();
+        for pos in [100usize, 1200, 2400] {
+            mutate(&mut c1, pos); // 与拷贝 A 的重叠区只差 3 bp（99.9% 一致）
+        }
+        let contigs = vec![unitig(s[1000..6000].to_vec()), unitig(c1)];
+        let slices = vec![vec![(1000, 6000), (3500, 8500)]];
+        let p = AlleleParams {
+            min_overlap: 0.4,
+            ..AlleleParams::default()
+        };
+        let mut pls = vec![vec![dna(0, 1000, 5000), dna(1, 3500, 5000)]];
+        let res = purge_alleles(&contigs, &mut pls, &p, Some(&slices));
+        assert_eq!(res.purged.len(), 0, "distinct copies must survive");
+        assert_eq!(res.stats.gang_exempt_pairs, 1);
+        assert_eq!(pls[0].len(), 2);
+        assert!(res.het.is_empty(), "豁免的拷贝间差异不得混进 het.tsv");
+
+        // 对照：同数据不给 slices → 照常 purge（默认路径行为不变）。
+        let mut pls2 = vec![vec![dna(0, 1000, 5000), dna(1, 3500, 5000)]];
+        let res2 = purge_alleles(&contigs, &mut pls2, &p, None);
+        assert_eq!(res2.purged.len(), 1);
+        assert_eq!(res2.purged[0].class, PurgeClass::Allelic);
+    }
+
+    #[test]
+    fn dominant_member_requires_single_body_covering_candidate() {
+        let s = [(1000, 6000), (3500, 8500)]; // 两个 5000bp 体，重叠 2500
+        assert_eq!(dominant_member(&s, 1000, 5000), Some(0));
+        assert_eq!(dominant_member(&s, 3500, 5000), Some(1));
+        assert_eq!(dominant_member(&s, 2250, 5000), None, "两体各覆盖 3750：二义");
+        assert_eq!(dominant_member(&s, 4000, 1000), None, "深处重叠区：各 1000 不够格");
+        assert_eq!(dominant_member(&s, 5000, 1500), None, "两体都 <75%：无归属");
+        // flank 外溢（真实拷贝 contig 的常态）不影响归属判定：体覆盖 100%
+        assert_eq!(dominant_member(&s, 700, 6550), None, "骑缝 + 外溢：仍二义");
+        assert_eq!(dominant_member(&[(2000, 4000)], 1900, 2200), Some(0));
+    }
+
+    /// 跨成员对经"骑缝"第三条 contig 传递成组：建图豁免 + primary 复验豁免
+    /// 各触发一次；骑缝 contig 自身仍按普通等位被 purge（它确实冗余）。
+    #[test]
+    fn gang_exempt_survives_transitive_group() {
+        let s = tandem_master();
+        let mut c2 = s[2250..7250].to_vec(); // 骑缝：两体各覆盖 3750 → 无主导
+        mutate(&mut c2, 1400);
+        mutate(&mut c2, 1600); // 与拷贝 A 在重叠区差 2 bp
+        let contigs = vec![
+            unitig(s[1000..6000].to_vec()),
+            unitig(s[3500..8500].to_vec()),
+            unitig(c2),
+        ];
+        let slices = vec![vec![(1000, 6000), (3500, 8500)]];
+        let p = AlleleParams {
+            min_overlap: 0.4,
+            ..AlleleParams::default()
+        };
+        let mut pls = vec![vec![
+            dna(0, 1000, 5000),
+            dna(1, 3500, 5000),
+            dna(2, 2250, 5000),
+        ]];
+        let res = purge_alleles(&contigs, &mut pls, &p, Some(&slices));
+        assert_eq!(res.stats.gang_exempt_pairs, 2, "建图 1 + 复验 1");
+        assert_eq!(res.purged.len(), 1, "只剩骑缝 contig 被 purge");
+        assert_eq!(res.purged[0].placement.contig, 2);
+        assert_eq!(pls[0].len(), 2, "两条拷贝 contig 都保住");
+        assert_eq!(res.het.len(), 2, "骑缝 vs primary 的真等位位点照常上报");
     }
 
     #[test]
@@ -795,7 +945,7 @@ mod tests {
             enabled: false,
             ..AlleleParams::default()
         };
-        let res = purge_alleles(&contigs, &mut pls, &p);
+        let res = purge_alleles(&contigs, &mut pls, &p, None);
         assert!(res.purged.is_empty());
         assert_eq!(pls[0].len(), 2);
     }
