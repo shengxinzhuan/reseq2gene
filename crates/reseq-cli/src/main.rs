@@ -604,7 +604,7 @@ fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
     let t0 = Instant::now();
     let refs = target::read_reference(&cfg.reference)?;
     let cds = protein::parse_cds(&cfg.gff)?;
-    let p = reseq_graph::dupscan::DupParams {
+    let sim = reseq_graph::dupscan::DupParams {
         k: cfg.k,
         sketch: cfg.sketch,
         min_jaccard: cfg.min_jaccard,
@@ -612,12 +612,40 @@ fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
         window_bp: cfg.window_bp,
         tandem_bp: cfg.tandem_bp,
     };
-    let (groups, st) = reseq_graph::dupscan::scan(&refs, &cds, &p);
+    let (groups, st) = if cfg.backend == "jcvi" {
+        let python = if !cfg.jcvi_python.is_empty() {
+            cfg.jcvi_python.clone()
+        } else {
+            std::env::var("RESEQ2GENE_JCVI_PYTHON")
+                .ok()
+                .or_else(|| std::env::var("RESEQ2GENE_PYTHON").ok())
+                .unwrap_or_else(|| "python3".into())
+        };
+        let jp = reseq_graph::dupjcvi::JcviParams {
+            python,
+            workdir: cfg.jcvi_workdir.clone(),
+            nmax: cfg.jcvi_nmax,
+            percent_overlap: cfg.jcvi_percent_overlap,
+            evalue: cfg.jcvi_evalue.clone(),
+            keep_work: cfg.jcvi_keep_work,
+            sim,
+            threads: cfg.cpu.max(1),
+        };
+        reseq_graph::dupjcvi::scan_jcvi(&refs, &cds, &jp)?
+    } else {
+        reseq_graph::dupscan::scan(&refs, &cds, &sim)
+    };
     let mut dropped = 0usize;
     let groups = reseq_graph::dupscan::resolve_members_to_genes(&cfg.gff, &groups, &mut dropped)?;
     reseq_graph::dupscan::write_groups(&cfg.output, &groups)?;
+    let jcvi_note = if cfg.backend == "jcvi" {
+        format!("，jcvi 家族 {}（回映射失败 {}）", st.jcvi_families, st.jcvi_unknown_ids)
+    } else {
+        String::new()
+    };
     eprintln!(
-        "[reseq2gene] dupscan: {} 基因（签名跳过 {}），{} 条边 → {} 个 gang（tandem {} / proximal {}），涉及 {} 基因（transcript→gene 去重丢弃 {} 组）；{:.2}s → {}",
+        "[reseq2gene] dupscan[{}]: {} 基因（签名跳过 {}），{} 条边 → {} 个 gang（tandem {} / proximal {}），涉及 {} 基因（transcript→gene 去重丢弃 {} 组）{}；{:.2}s → {}",
+        cfg.backend,
         st.genes,
         st.genes_skipped_short,
         st.edges,
@@ -626,6 +654,7 @@ fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
         groups.iter().filter(|g| g.class == reseq_graph::dupscan::DupClass::Proximal).count(),
         groups.iter().map(|g| g.members.len()).sum::<usize>(),
         dropped,
+        jcvi_note,
         t0.elapsed().as_secs_f64(),
         cfg.output.display(),
     );

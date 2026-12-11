@@ -4,7 +4,7 @@
 # Default: self-contained micro benchmark (synthetic 200 kb reference +
 # simulated 20x PE150 reads), reports wall clock and peak RSS (VmHWM +
 # /usr/bin/time) and contig N50. Use --full to benchmark the real
-# TreeGenus dataset (paths via env vars, run on a compute node).
+# (anonymized) reference dataset (paths via env vars, run on a compute node).
 #
 # Usage:
 #   scripts/bench_reseq.sh [--ref FASTA] [--cpu N] [--k K] [--tag NAME]

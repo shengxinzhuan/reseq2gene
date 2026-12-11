@@ -137,10 +137,19 @@
   sourmash 一系的"每序列小草图"思想），以及"邻近窗口内比较"这一串联/邻位
   重复定义的操作性收窄——tandem/proximal 本身以坐标邻近为前提，全范围两两
   比较既无必要也违背定义。
-- 未采用：all-vs-all ANI/比对矩阵；MCScanX/jcvi 式共线性图（那是**远端**
-  旁系同源的后端，见 D4 计划，产出同一 TSV 契约接入）。内部后端只用 DNA
-  k-mer 签名，不建蛋白树——串联拷贝的分歧小，17-mer 足矣；更高分歧的家族
-  扩张由外部共线性后端负责。
+- 未采用（内部后端）：all-vs-all ANI/比对矩阵。内部后端只用 DNA k-mer 签名，
+  不建蛋白树——串联拷贝的分歧小，17-mer 足矣。
+- **jcvi 后端（`--backend jcvi`，可选）**：MCScanX/jcvi 式共线性判据以独立
+  conda 环境（`environment-jcvi.yml`）经子进程接入，产出同一 TSV 契约。
+  比对器用 LAST（`lastdb` + `lastal -u 0 -i3G -f BlastTab`，与 jcvi
+  `catalog ortholog` 内部同款参数），但**不走 ortholog 的 anchor 链与 P98
+  过滤**——串联拷贝间相似度常 <98%，实测该过滤把 97.6% 的拷贝对清零
+  （"0 anchors, Aborted"）；分组用 jcvi `catalog tandem`（MCScan 式邻近判据：
+  注释秩窗口 `--tandem_Nmax` + hitlen/evalue 门，self 模式天然限同染色体）。
+  包装层还规避了 1.6.6 两处上游缺陷：`tandem` 不认 LAST 的 `#` 注释头
+  （KeyError '#'）、零家族时 `max([])` 抛 ValueError——均在契约边界外修掉，
+  不改 jcvi 本体。判据宽严与内部后端不同（秩窗口可跨大坐标间隙、比对门更
+  宽容），Ref-A 全量对比见 README；两后端互为敏感性检验，谁也不静默覆盖谁。
 - 连通分量成组用并查集 + 凸包域；Jaccard 阈值 0.35 在 2–3% 分歧 × k=17 的
   理论值附近（单拷贝签名对祖先的 J≈0.6，拷贝间 ≈0.43），单测锁定。
 - 堆回（pile-back）不做重比对：拷贝间 indel 会破坏无锚平移的保真度，堆回只

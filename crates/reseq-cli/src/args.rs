@@ -261,6 +261,20 @@ pub struct DupConfig {
     pub tandem_bp: i64,
     pub cpu: usize,
     pub verbose: bool,
+    /// 分组后端："internal"（MinHash，默认）| "jcvi"（LAST + catalog tandem）
+    pub backend: String,
+    /// jcvi python 解释器（空 → $RESEQ2GENE_JCVI_PYTHON / $RESEQ2GENE_PYTHON / python3）
+    pub jcvi_python: String,
+    /// jcvi 工作目录（默认临时目录）
+    pub jcvi_workdir: Option<PathBuf>,
+    /// jcvi --tandem_Nmax：注释行序基因秩距离
+    pub jcvi_nmax: usize,
+    /// jcvi --percent_overlap（比对长度占较小体长的百分比）
+    pub jcvi_percent_overlap: u32,
+    /// 比对 evalue 上限（透传 catalog tandem）
+    pub jcvi_evalue: String,
+    /// 保留 jcvi 中间产物目录
+    pub jcvi_keep_work: bool,
 }
 
 impl Default for DupConfig {
@@ -279,6 +293,13 @@ impl Default for DupConfig {
                 .map(|n| n.get())
                 .unwrap_or(1),
             verbose: false,
+            backend: "internal".into(),
+            jcvi_python: String::new(),
+            jcvi_workdir: None,
+            jcvi_nmax: 10,
+            jcvi_percent_overlap: 10,
+            jcvi_evalue: "0.01".into(),
+            jcvi_keep_work: false,
         }
     }
 }
@@ -497,6 +518,19 @@ reseq2gene dupscan — 扫描参考注释中的串联/邻位重复基因（可�
   --dup-tandem-bp INT   tandem 分类间隙上限（默认 50000）
   --cpu INT          线程数（默认全部可用核）
   -v, --verbose      详细日志
+
+jcvi 后端（--backend jcvi，需 conda 环境：jcvi + last）:
+  比对用 LAST（CDS all-vs-all，jcvi ortholog 同款参数但不做 P98 anchor
+  过滤——串联拷贝间常低于 98%，该过滤会清零），分组用 jcvi 'catalog tandem'
+  （MCScan 式：秩窗口 + hitlen/evalue 门），tandem/proximal 分类与 min_sim
+  由本项目按坐标与内部签名补全；产物 TSV 与 internal 后端完全同契约。
+  --jcvi-python PATH  python 解释器（默认 $RESEQ2GENE_JCVI_PYTHON 或
+                      $RESEQ2GENE_PYTHON 或 python3；其同级 bin 需有 lastdb/lastal）
+  --jcvi-workdir DIR  中间文件目录（默认临时目录，跑完即删）
+  --jcvi-nmax INT     catalog tandem --tandem_Nmax（默认 10，单位=注释行序基因秩）
+  --jcvi-percent-overlap INT  比对长度 ≥ min(体长)×P%（默认 10）
+  --jcvi-evalue STR   连边 evalue 上限（默认 0.01）
+  --jcvi-keep-work    保留中间产物（调试）
 
 产物（TSV 契约 '#dup-groups v1'）:
   group_id  seqid  lo  hi  class(tandem|proximal)  min_sim  members(comma)
@@ -1137,6 +1171,22 @@ fn parse_dupscan_args<I: IntoIterator<Item = String>>(args: I) -> Result<DupConf
                 cfg.tandem_bp = num("--dup-tandem-bp", next_val("--dup-tandem-bp")?)? as i64
             }
             "--cpu" => cfg.cpu = num("--cpu", next_val("--cpu")?)?,
+            "--backend" => {
+                let v = next_val("--backend")?;
+                if v != "internal" && v != "jcvi" {
+                    return Err(ParseError(format!("--backend 取 internal|jcvi: {v}")));
+                }
+                cfg.backend = v;
+            }
+            "--jcvi-python" => cfg.jcvi_python = next_val("--jcvi-python")?,
+            "--jcvi-workdir" => cfg.jcvi_workdir = Some(PathBuf::from(next_val("--jcvi-workdir")?)),
+            "--jcvi-nmax" => cfg.jcvi_nmax = num("--jcvi-nmax", next_val("--jcvi-nmax")?)?,
+            "--jcvi-percent-overlap" => {
+                cfg.jcvi_percent_overlap =
+                    num("--jcvi-percent-overlap", next_val("--jcvi-percent-overlap")?)? as u32
+            }
+            "--jcvi-evalue" => cfg.jcvi_evalue = next_val("--jcvi-evalue")?,
+            "--jcvi-keep-work" => cfg.jcvi_keep_work = true,
             other => {
                 return Err(ParseError(format!(
                     "dupscan 未知选项: {other}（dupscan --help 查看用法）"
@@ -1440,5 +1490,38 @@ mod tests {
             "ref.gff3"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn dupscan_backend_flags() {
+        let Cli::Dupscan(c) = cli(&[
+            "dupscan",
+            "--ref",
+            "r.fa",
+            "--gff",
+            "r.gff",
+            "--backend",
+            "jcvi",
+            "--jcvi-nmax=5",
+            "--jcvi-evalue",
+            "1e-5",
+            "--jcvi-keep-work",
+        ])
+        .unwrap()
+        else {
+            panic!("expected dupscan");
+        };
+        assert_eq!(c.backend, "jcvi");
+        assert_eq!(c.jcvi_nmax, 5);
+        assert_eq!(c.jcvi_evalue, "1e-5");
+        assert!(c.jcvi_keep_work);
+        // 默认仍是 internal，不引入外部依赖
+        let Cli::Dupscan(c) =
+            cli(&["dupscan", "--ref", "r.fa", "--gff", "r.gff"]).unwrap()
+        else {
+            panic!("expected dupscan");
+        };
+        assert_eq!(c.backend, "internal");
+        assert!(cli(&["dupscan", "--ref", "r", "--gff", "g", "--backend", "mcscan"]).is_err());
     }
 }

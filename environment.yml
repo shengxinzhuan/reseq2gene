@@ -11,3 +11,5 @@ dependencies:
   - gffread=0.12.9
   # 评估（可选）
   - gffcompare=0.12.10
+  # dupscan --backend jcvi（可选外部共线性后端）不装进本环境：
+  # 见 environment-jcvi.yml（jcvi + LAST 单独一个 env，--jcvi-python 指过去）

@@ -1,0 +1,15 @@
+# dupscan --backend jcvi 的可选环境（主环境 reseq2gene 不含 Python 比对栈）
+# 创建：conda env create -f environment-jcvi.yml
+# 使用：reseq2gene dupscan --backend jcvi --jcvi-python \
+#         $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python
+# 或 export RESEQ2GENE_JCVI_PYTHON=<该路径>
+name: reseq2gene-jcvi
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  # 与集群上实测通过（jcvi 1.6.6 + LAST 1652）的组合一致；
+  # LAST 的 lastdb/lastal 随 python 同级 bin 目录被发现
+  - python=3.10
+  - jcvi=1.6.6
+  - last=1652

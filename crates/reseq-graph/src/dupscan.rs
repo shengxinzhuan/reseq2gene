@@ -87,6 +87,10 @@ pub struct DupStats {
     pub tandem_groups: usize,
     pub proximal_groups: usize,
     pub grouped_genes: usize,
+    /// jcvi 后端：`catalog tandem` 返回的家族数（内部又按 seqid 分段）
+    pub jcvi_families: usize,
+    /// jcvi 后端：fam.txt 中回映射失败的成员名个数（整行丢弃）
+    pub jcvi_unknown_ids: usize,
 }
 
 /// 单基因签名：bottom-k 哈希（升序、定容）+ CDS 总长。
@@ -96,7 +100,7 @@ struct Sig {
 }
 
 #[inline]
-fn mix64(x: u64) -> u64 {
+pub(crate) fn mix64(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -105,7 +109,7 @@ fn mix64(x: u64) -> u64 {
 
 /// MinHash 插入：保持升序、截断到 cap；返回是否进入集合。
 #[inline]
-fn bottom_push(vals: &mut Vec<u64>, cap: usize, h: u64) {
+pub(crate) fn bottom_push(vals: &mut Vec<u64>, cap: usize, h: u64) {
     if vals.len() == cap {
         let last = *vals.last().unwrap();
         if h >= last {
@@ -119,7 +123,7 @@ fn bottom_push(vals: &mut Vec<u64>, cap: usize, h: u64) {
 }
 
 /// bottom-k Jaccard 估计。
-fn jac(a: &[u64], b: &[u64]) -> f64 {
+pub(crate) fn jac(a: &[u64], b: &[u64]) -> f64 {
     let mut i = 0usize;
     let mut j = 0usize;
     let mut inter = 0usize;
@@ -150,14 +154,15 @@ fn jac(a: &[u64], b: &[u64]) -> f64 {
     }
 }
 
-/// 核心扫描：refs + CDS（任意分组序）→ gang 列表（按 seqid/lo 排序）+ 统计。
-pub fn scan(refs: &[RefRecord], cds: &[Cds], p: &DupParams) -> (Vec<DupGroup>, DupStats) {
-    let mut st = DupStats::default();
+/// 基因表行：(parent 名, ref_idx, CDS 区间集)
+pub(crate) type GeneRow = (String, usize, Vec<(i64, i64)>);
+
+/// 基因表：CDS 按 (seqid, parent) 聚合成 GeneRow。
+/// 首现序输出（确定性）；越界/倒序 CDS 剔除。internal 与 jcvi 后端共用。
+pub(crate) fn build_gene_table(refs: &[RefRecord], cds: &[Cds]) -> Vec<GeneRow> {
     let seq_idx: HashMap<&str, usize> =
         refs.iter().enumerate().map(|(i, r)| (r.accession.as_str(), i)).collect();
-    // 基因 = parent 聚合的 CDS 区间集
-    type Gene = (String, usize, Vec<(i64, i64)>); // (parent, ref_idx, ivals)
-    let mut genes: Vec<Gene> = Vec::new();
+    let mut genes: Vec<GeneRow> = Vec::new();
     let mut gidx: HashMap<(&str, &str), usize> = HashMap::new();
     for c in cds {
         let Some(&ri) = seq_idx.get(c.seqid.as_str()) else { continue };
@@ -171,6 +176,14 @@ pub fn scan(refs: &[RefRecord], cds: &[Cds], p: &DupParams) -> (Vec<DupGroup>, D
         });
         genes[gi].2.push((c.start, c.end));
     }
+    genes
+}
+
+/// 核心扫描：refs + CDS（任意分组序）→ gang 列表（按 seqid/lo 排序）+ 统计。
+pub fn scan(refs: &[RefRecord], cds: &[Cds], p: &DupParams) -> (Vec<DupGroup>, DupStats) {
+    let mut st = DupStats::default();
+    // 基因 = parent 聚合的 CDS 区间集
+    let genes: Vec<GeneRow> = build_gene_table(refs, cds);
     st.genes = genes.len();
 
     // 并行算签名

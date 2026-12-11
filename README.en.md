@@ -246,7 +246,7 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
   divided by the sample λ: ≈1 for one diploid copy, ≈n for n collapsed copies,
   ≈0 when the sample lacks that copy; `-` when λ is unknown).
 
-Measured (Ref-A reference 386 Mb / 27,381 genes, same PE150 data, `--cpu 64`,
+Measured (real reference under the anonymized codename Ref-A: 386 Mb / 27,381 genes, same PE150 data, `--cpu 64`,
 all features): dupscan takes **1.5 s / 524 MB**, finding **368 gangs (317
 tandem / 51 proximal) across 795 genes (3.0%)**. With `--dup-groups` the full
 run takes **15 min 28 s / 43.2 GB** (guard run of the default path: 16 min 07
@@ -271,6 +271,30 @@ het +400 over baseline remain inside the same-slot-ambiguity scope whose fix
 is copy-private-k-mer origin attribution (D3b candidate). The exemption's
 semantics are pinned by unit tests and the synthetic e2e, and the predicate
 does bite where inter-copy spacing is small relative to contig length.
+
+### Optional jcvi backend (`--backend jcvi`)
+
+The internal backend only compares inside "same chromosome + proximity window";
+more divergent or far-window paralogous expansions can use external
+collinearity evidence through a separate conda env (`environment-jcvi.yml`:
+jcvi + LAST):
+
+```bash
+conda env create -f environment-jcvi.yml
+reseq2gene dupscan --ref ref.fa --gff ref.gff3 -o groups.tsv \
+    --backend jcvi --jcvi-python $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python
+reseq2gene assembly ... --dup-groups groups.tsv -o out     # downstream unchanged
+```
+
+Division of labour: LAST does the CDS all-vs-all (same parameters jcvi's
+ortholog uses, but **skipping** its P98 anchor filter — tandem copies often sit
+below 98% identity and that filter zeroes the evidence); jcvi's
+`catalog tandem` groups them with MCScan-style proximity criteria (annotation
+rank window + hitlen/evalue gates); this project handles safe id mapping,
+tandem/proximal coordinate classification and min_sim (internal MinHash
+signatures), emitting the **same TSV contract** — the consumer chain needs no
+changes. On the synthetic fixture both backends produce a byte-identical gang
+TSV; see below for the full-Ref-A comparison.
 
 ## Step 2: predict (optional)
 
@@ -391,7 +415,8 @@ base/exon/intron/locus metrics plus gene-level CDS coverage.
 
 ## Benchmarks
 
-A plant genome + related-species resequencing data (PE 150 bp, ~19×):
+A plant genome + related-species resequencing data (PE 150 bp, ~19×; the reference is collaborator data, referred
+to throughout by the anonymized codename Ref-A):
 
 - reference 386 Mb, 27,381 genes; pseudo-genome 356 MB, 482 records;
 - 2,000 candidate conservative genes → 1,805 after ORF filtering
@@ -454,8 +479,9 @@ filling.
   decided by the training set and the sequence itself.
 - Low-complexity/tandem-repeat regions lack region-unique k-mers and may fail
   to anchor or be conservatively skipped; `dupscan` + `--dup-groups` mitigate
-  annotation-detectable tandem/proximal copies (distinct collinearity needs an
-  external backend). Pile-back shares the gang consensus — real differences
+  annotation-detectable tandem/proximal copies (the internal backend stays
+  within the proximity window; `--backend jcvi` adds collinearity-based
+  grouping for more divergent or far-window families). Pile-back shares the gang consensus — real differences
   between copies (a copy already on its own neofunctionalized track) cannot be
   phased out of short reads and are flagged `dup_share=shared` in the manifest.
   `dup_dosage` is an uncorrected placement-depth/λ hint, not a CNV call.

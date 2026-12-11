@@ -204,7 +204,7 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
   同号 = 同一份共识来源）与 `dup_dosage`（成员体上保留摆放的 k-mer 覆盖均值 /
   样本 λ：双等位 ≈1，n 拷贝塌缩 ≈n，样本缺失该拷贝 ≈0；λ 未知输出 `-`）。
 
-实测（Ref-A 参考 386 Mb / 27,381 基因，同一 PE150 数据，`--cpu 64` 全功能）：
+实测（匿名代号 Ref-A 的真实参考，386 Mb / 27,381 基因，同一 PE150 数据，`--cpu 64` 全功能）：
 dupscan 耗时 **1.5 s / 524 MB**，检出 **368 个 gang（tandem 317 / proximal
 51）涉及 795 个基因（3.0%）**。开启 `--dup-groups` 后总墙钟 **15 min 28 s /
 43.2 GB**（默认路径守护轮 16 min 07 s，12 项冻结 md5 **全同 ✓**）：region
@@ -222,6 +222,25 @@ dupscan 耗时 **1.5 s / 524 MB**，检出 **368 个 gang（tandem 317 / proxima
 purged +117 / het +400 因此仍在**同槽位歧义**范围内，解法是"拷贝私有 k-mer
 起源归属"（D3b 候选）；豁免机制本身由单测与合成 e2e 钉死语义，在拷贝间距
 小、contig 长的物种上即有牙齿。
+
+### 可选 jcvi 后端（`--backend jcvi`）
+
+内部后端只看"同染色体 + 邻近窗口"，更高分歧或窗口外的旁系扩张可以走外部
+共线性证据（独立环境，`environment-jcvi.yml`：jcvi + LAST）：
+
+```bash
+conda env create -f environment-jcvi.yml
+reseq2gene dupscan --ref ref.fa --gff ref.gff3 -o groups.tsv \
+    --backend jcvi --jcvi-python $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python
+reseq2gene assembly ... --dup-groups groups.tsv -o out     # 下游用法完全不变
+```
+
+分工：LAST 做 CDS all-vs-all（与 jcvi ortholog 同款参数，但**不**走它的
+P98 anchor 过滤——串联拷贝间常 <98%，该过滤会把证据清零）；jcvi
+`catalog tandem` 以 MCScan 式邻近判据分组（注释秩窗口 + hitlen/evalue 门）；
+本项目负责安全 id 映射、tandem/proximal 坐标分类与 min_sim 补全（内部
+MinHash 签名），输出与内部后端**同一 TSV 契约**，消费链零改动。合成夹具上
+双后端判出的 gang 逐字节一致；Ref-A 全量对比见下表。
 
 ## 第二步：predict（可选）
 
@@ -334,7 +353,7 @@ busco -i out_predict/proteins.faa -m proteins \
 
 ## 实测
 
-某植物基因组 + 近缘种重测序数据（PE 150 bp，约 19×）：
+某植物基因组 + 近缘种重测序数据（PE 150 bp，约 19×；合作数据，全文以匿名代号 Ref-A 指代该参考）：
 
 - 参考 386 Mb，27,381 个基因；伪基因组 356 MB，482 条记录；
 - 2,000 个候选保守基因 → ORF 过滤后 1,805 个（8,219 CDS，2.24 Mb）；
@@ -385,8 +404,8 @@ C 82.2%。
 - 伪基因组中未被 reads 覆盖的位置仍是 N，对应基因可能只有部分序列。
 - 只训练/预测 CDS，不预测 UTR；没有 RNA-seq，剪接位点由训练集和序列决定。
 - 低复杂度/串联重复区缺少区内唯一 k-mer，可能无法锚定或被保守地跳过；
-  `dupscan` + `--dup-groups` 可缓解注释内可检出的串联/邻位拷贝（远端共线性
-  需外部后端）。堆回共享的是 gang 共识——拷贝间真实存在的差异（不同拷贝已
+  `dupscan` + `--dup-groups` 可缓解注释内可检出的串联/邻位拷贝（内部后端限
+  邻近窗口，更高分歧/窗口外的可挂 `--backend jcvi` 共线性后端）。堆回共享的是 gang 共识——拷贝间真实存在的差异（不同拷贝已
   走上不同功能轨迹）无法从短 reads 分相，manifest 以 `dup_share=shared` 标记；
   `dup_dosage` 是摆放覆盖/λ 的提示值，未做 GC/组成校正，别当 CNV 调用用。
 - 参考与样本间的大片段重排/倒位不建模，contig 只会放到参考对应位置。
