@@ -110,6 +110,9 @@ pub struct Config {
     pub allele_max_cov_frac: f64,
     /// 额外输出第二套等位伪染色体。
     pub alt_pseudo: bool,
+    /// 串联/邻位重复分组契约（`reseq2gene dupscan` 产物）；给出后 gene 区
+    /// 按 gang 合并画布、堆回成员（见 reseq-graph::dupscan）。
+    pub dup_groups: Option<PathBuf>,
     pub verbose: bool,
 }
 
@@ -179,6 +182,7 @@ impl Default for Config {
             coverage_peak: None,
             allele_max_cov_frac: 0.70,
             alt_pseudo: false,
+            dup_groups: None,
             verbose: false,
         }
     }
@@ -241,10 +245,49 @@ impl Default for PredictConfig {
     }
 }
 
+/// `reseq2gene dupscan`：参考注释内的串联/邻位重复基因扫描（独立小步骤）。
+#[derive(Debug, Clone)]
+pub struct DupConfig {
+    pub reference: PathBuf,
+    pub gff: PathBuf,
+    pub output: PathBuf,
+    /// DNA canonical k-mer 长度
+    pub k: usize,
+    /// MinHash sketch 宽度
+    pub sketch: usize,
+    pub min_jaccard: f64,
+    pub window_genes: usize,
+    pub window_bp: i64,
+    pub tandem_bp: i64,
+    pub cpu: usize,
+    pub verbose: bool,
+}
+
+impl Default for DupConfig {
+    fn default() -> Self {
+        Self {
+            reference: PathBuf::new(),
+            gff: PathBuf::new(),
+            output: PathBuf::from("reseq_dupgroups.tsv"),
+            k: 17,
+            sketch: 32,
+            min_jaccard: 0.35,
+            window_genes: 10,
+            window_bp: 500_000,
+            tandem_bp: 50_000,
+            cpu: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            verbose: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Cli {
     Assembly(Box<Config>),
     Predict(Box<PredictConfig>),
+    Dupscan(Box<DupConfig>),
 }
 pub const TOP_HELP: &str = "\
 reseq2gene — 近缘种引导的编码区招募 + 基因预测
@@ -252,19 +295,22 @@ reseq2gene — 近缘种引导的编码区招募 + 基因预测
 用法:
   reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] --ref REF.fa --gff REF.gff3 [选项] -o OUT
   reseq2gene predict  <assembly_out> --ref-gff REF.gff3 [选项]
+  reseq2gene dupscan  --ref REF.fa --gff REF.gff3 -o groups.tsv
 
 步骤:
   assembly   用 reads 构建 contig，并通过近缘种参考的唯一 k-mer / 蛋白锚点
              定位到参考基因区，输出样本编码区序列与伪染色体（target_pseudo.fa）
   predict    用保守参考基因训练样本特异 Augustus 模型，再预测整条伪染色体，
              输出基因结构的 GFF3/GTF（可选；无 GPU 时的默认 CPU 流程）
+  dupscan    扫描参考注释中的串联/邻位重复基因，输出分组契约 TSV，供
+             assembly --dup-groups 做 gang 级共识（可选预处理）
 
 输入约定:
   assembly 需要同时提供近缘种基因组（--ref）与注释（--gff）；
   位置参数为样本 reads：1 个 = 单端，2 个 = 双端 R1/R2。
   也兼容 --left/--right/--single 显式写法。
 
-运行 `reseq2gene assembly --help` 或 `reseq2gene predict --help` 查看详细选项。
+运行 `reseq2gene assembly --help` / `predict --help` / `dupscan --help` 查看详细选项。
 ";
 
 pub const ASSEMBLY_HELP: &str = "\
@@ -359,6 +405,9 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --coverage-peak FLOAT    样本 k-mer 覆盖峰 λ；默认自动读取 assembly_stats.json
   --allele-max-cov-frac F  等位 contig 覆盖度上限占 λ 的比例（默认 0.70）
   --alt-pseudo       额外输出第二套等位伪染色体（target_pseudo_alt.*）
+  --dup-groups TSV   串联/邻位重复分组（`reseq2gene dupscan` 产物）：同组基因
+                     的 gene 区在参考坐标上合并为一个域做共识，再切片堆回各
+                     成员；缓解拷贝间锚点证据相同造成的投票不一致与误 purge
   产物: OUT.target_regions.fa / OUT.target_genes.fa /
         OUT.target_placements.tsv / OUT.target_summary.json /
         OUT.target_gene_manifest.tsv（每基因状态/覆盖/一致性）
@@ -416,6 +465,43 @@ reseq2gene predict — 训练样本特异 Augustus 模型并预测伪基因组�
   augustus_config/species/<species>/
   predictions.gff3 / predictions.gtf / predict_summary.json
   parts/（按 pseudo record 切分）与 predictions_parts/（单条预测）
+";
+
+pub const DUPSCAN_HELP: &str = "\
+reseq2gene dupscan — 扫描参考注释中的串联/邻位重复基因（可选预处理）
+
+用法:
+  reseq2gene dupscan --ref REF.fa --gff REF.gff3 -o groups.tsv [选项]
+
+动机:
+  串联/邻位拷贝的基因彼此近同：招募阶段两者的锚点证据几乎相同，逐位点各自
+  画布投票会制造同位两版碱基的不一致（投影 N / 假杂合爆炸），且等位清理会
+  把真实旁系当冗余错杀。dupscan 把它们归并成 gang，assembly --dup-groups 用
+  gang 级共识招募，再按参考坐标堆回各成员。
+
+算法（无外部依赖，确定性）:
+  GFF CDS 按 parent 聚合成基因 → 每条基因取 canonical DNA k-mer 的
+  bottom-k MinHash 签名 → 只在'同染色体 + 邻近窗口'内两两比较 Jaccard →
+  连通分量 ≥2 成组；成员间隙 ≤ tandem_bp 记 tandem，否则 proximal。
+  （全基因组远端共线性由可选 jcvi 后端负责，见 docs/references.md）
+
+选项:
+  --ref FASTA        参考基因组（必需）
+  --gff FILE         GFF3/GTF 注释（必需）
+  -o, --output PATH  输出分组 TSV（默认 reseq_dupgroups.tsv）
+  --dup-k INT        DNA k-mer 长度（默认 17；分歧大可下调）
+  --dup-sketch INT   MinHash 宽度（默认 32）
+  --dup-min-jaccard F  建组最小相似度（默认 0.35）
+  --dup-window-genes INT  向后看的基因数（默认 10）
+  --dup-window-bp INT   窗口坐标上限（默认 500000）
+  --dup-tandem-bp INT   tandem 分类间隙上限（默认 50000）
+  --cpu INT          线程数（默认全部可用核）
+  -v, --verbose      详细日志
+
+产物（TSV 契约 '#dup-groups v1'）:
+  group_id  seqid  lo  hi  class(tandem|proximal)  min_sim  members(comma)
+  members 为注释里的 CDS parent 名（transcript id）；assembly 端按 GFF
+  层级（CDS→mRNA→gene）映射回基因，同基因的不同转录本归并。
 ";
 
 #[derive(Debug)]
@@ -746,6 +832,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .map_err(|_| ParseError(format!("--allele-max-cov-frac 需要数值: {v}")))?;
             }
             "--alt-pseudo" => cfg.alt_pseudo = true,
+            "--dup-groups" => cfg.dup_groups = Some(PathBuf::from(next_val("--dup-groups")?)),
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
                 cfg.count_backend = match v.as_str() {
@@ -845,6 +932,7 @@ pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseEr
             Ok(Cli::Assembly(Box::new(cfg)))
         }
         "predict" => Ok(Cli::Predict(Box::new(parse_predict_args(it)?))),
+        "dupscan" => Ok(Cli::Dupscan(Box::new(parse_dupscan_args(it)?))),
         other if other.starts_with('-') => {
             // 旧用法：reseq2gene --left ... / reseq2gene --single ...
             let rest: Vec<String> = std::iter::once(other.to_string()).chain(it).collect();
@@ -854,7 +942,7 @@ pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseEr
             Ok(Cli::Assembly(Box::new(cfg)))
         }
         other => Err(ParseError(format!(
-            "未知子命令: {other}（可用: assembly, predict；--help 查看用法）"
+            "未知子命令: {other}（可用: assembly, predict, dupscan；--help 查看用法）"
         ))),
     }
 }
@@ -995,6 +1083,76 @@ fn parse_predict_args<I: IntoIterator<Item = String>>(args: I) -> Result<Predict
         return Err(ParseError(
             "--force 与 --skip-train 不能同时使用（--force 会重建模型）".into(),
         ));
+    }
+    Ok(cfg)
+}
+
+fn parse_dupscan_args<I: IntoIterator<Item = String>>(args: I) -> Result<DupConfig, ParseError> {
+    let mut cfg = DupConfig::default();
+    let mut it = args.into_iter().peekable();
+
+    while let Some(arg) = it.next() {
+        let (key, inline_val) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let mut next_val = |what: &str| -> Result<String, ParseError> {
+            if let Some(v) = inline_val.clone() {
+                return Ok(v);
+            }
+            it.next()
+                .ok_or_else(|| ParseError(format!("{what} 缺少取值")))
+        };
+        let num = |what: &str, v: String| -> Result<usize, ParseError> {
+            v.parse().map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
+        };
+        match key.as_str() {
+            "-h" | "--help" => {
+                print!("{DUPSCAN_HELP}");
+                std::process::exit(0);
+            }
+            "--version" => {
+                println!("reseq2gene {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-v" | "--verbose" => cfg.verbose = true,
+            "--ref" | "--reference" => cfg.reference = PathBuf::from(next_val("--ref")?),
+            "--gff" => cfg.gff = PathBuf::from(next_val("--gff")?),
+            "-o" | "--output" => cfg.output = PathBuf::from(next_val("-o")?),
+            "--dup-k" => cfg.k = num("--dup-k", next_val("--dup-k")?)?,
+            "--dup-sketch" => cfg.sketch = num("--dup-sketch", next_val("--dup-sketch")?)?,
+            "--dup-min-jaccard" => {
+                let v = next_val("--dup-min-jaccard")?;
+                cfg.min_jaccard = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--dup-min-jaccard 需要数值: {v}")))?;
+            }
+            "--dup-window-genes" => {
+                cfg.window_genes = num("--dup-window-genes", next_val("--dup-window-genes")?)?
+            }
+            "--dup-window-bp" => {
+                cfg.window_bp = num("--dup-window-bp", next_val("--dup-window-bp")?)? as i64
+            }
+            "--dup-tandem-bp" => {
+                cfg.tandem_bp = num("--dup-tandem-bp", next_val("--dup-tandem-bp")?)? as i64
+            }
+            "--cpu" => cfg.cpu = num("--cpu", next_val("--cpu")?)?,
+            other => {
+                return Err(ParseError(format!(
+                    "dupscan 未知选项: {other}（dupscan --help 查看用法）"
+                )))
+            }
+        }
+    }
+
+    if cfg.reference.as_os_str().is_empty() || cfg.gff.as_os_str().is_empty() {
+        return Err(ParseError("dupscan 需要同时提供 --ref 与 --gff".into()));
+    }
+    if cfg.k < 4 || cfg.k > 31 {
+        return Err(ParseError(format!("--dup-k 必须在 [4,31]: {}", cfg.k)));
+    }
+    if cfg.sketch < 8 {
+        return Err(ParseError(format!("--dup-sketch 至少 8: {}", cfg.sketch)));
     }
     Ok(cfg)
 }

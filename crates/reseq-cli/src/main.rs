@@ -592,7 +592,41 @@ fn run() -> Result<(), Box<dyn Error>> {
     match parse_cli(std::env::args())? {
         Cli::Assembly(cfg) => run_assembly(*cfg),
         Cli::Predict(p) => predict::run(*p),
+        Cli::Dupscan(d) => run_dupscan(*d),
     }
+}
+
+/// 独立小步骤：扫参考注释出 gang 分组契约（dupscan 文档见 DUPSCAN_HELP）。
+fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.cpu.max(1))
+        .build_global();
+    let t0 = Instant::now();
+    let refs = target::read_reference(&cfg.reference)?;
+    let cds = protein::parse_cds(&cfg.gff)?;
+    let p = reseq_graph::dupscan::DupParams {
+        k: cfg.k,
+        sketch: cfg.sketch,
+        min_jaccard: cfg.min_jaccard,
+        window_genes: cfg.window_genes,
+        window_bp: cfg.window_bp,
+        tandem_bp: cfg.tandem_bp,
+    };
+    let (groups, st) = reseq_graph::dupscan::scan(&refs, &cds, &p);
+    reseq_graph::dupscan::write_groups(&cfg.output, &groups)?;
+    eprintln!(
+        "[reseq2gene] dupscan: {} 基因（签名跳过 {}），{} 条边 → {} 个 gang（tandem {} / proximal {}），涉及 {} 基因；{:.2}s → {}",
+        st.genes,
+        st.genes_skipped_short,
+        st.edges,
+        st.groups,
+        st.tandem_groups,
+        st.proximal_groups,
+        st.grouped_genes,
+        t0.elapsed().as_secs_f64(),
+        cfg.output.display(),
+    );
+    Ok(())
 }
 
 fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {

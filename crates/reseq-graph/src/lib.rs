@@ -4,6 +4,7 @@ pub mod allele;
 pub mod bucket;
 pub mod builder;
 pub mod cleanup;
+pub mod dupscan;
 pub mod gapfill;
 pub mod localasm;
 pub mod novel_allele;

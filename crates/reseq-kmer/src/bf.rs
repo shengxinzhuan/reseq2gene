@@ -46,9 +46,9 @@ impl BloomGate {
     /// 容量取 m = n·(-1.44·log2 q)，k = round(m/n·ln2)（向上取 2 的幂位数组）。
     pub fn new(keys_hint: usize, fp: f64) -> Self {
         // 双过滤器串联：总 fp ≈ q² → q = √fp
-        let fp = (fp.clamp(1e-6, 0.1) as f64).sqrt();
+        let fp = fp.clamp(1e-6, 0.1).sqrt();
         let fp = fp.max(1e-4);
-        let bits_per_item = (1.4427 * -fp.log2()).max(4.0);
+        let bits_per_item = (core::f64::consts::LOG2_E * -fp.log2()).max(4.0);
         let bits = (keys_hint as f64 * bits_per_item) as usize;
         let bits = bits.next_power_of_two().max(1 << 16);
         let k = ((bits as f64 / keys_hint.max(1) as f64) * core::f64::consts::LN_2)

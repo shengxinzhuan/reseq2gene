@@ -12,6 +12,7 @@ use std::path::Path;
 use crate::counter::{CompactCounter, ShardedCounter};
 
 /// 直方图分析只需要"计数直方图 + distinct 总数"，单表与分片表都实现。
+#[allow(clippy::len_without_is_empty)] // distinct 数：空表与 1 键表在分析里语义相同
 pub trait HistSource {
     fn histogram(&self, max_bin: usize) -> Vec<u64>;
     fn len(&self) -> usize;
