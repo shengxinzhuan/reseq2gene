@@ -594,7 +594,74 @@ fn run() -> Result<(), Box<dyn Error>> {
         Cli::Predict(p) => predict::run(*p),
         Cli::Dupscan(d) => run_dupscan(*d),
         Cli::Panorth(p) => run_panorth(*p),
+        Cli::Panloci(l) => run_panloci(*l),
     }
+}
+
+/// pangenome 第二步：orth 边 ∪ 种内 gang → union-find 全局泛基因座表。
+fn run_panloci(cfg: args::PanlociConfig) -> Result<(), Box<dyn Error>> {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.cpu.max(1))
+        .build_global();
+    let t0 = Instant::now();
+    let python = if !cfg.jcvi_python.is_empty() {
+        cfg.jcvi_python.clone()
+    } else {
+        std::env::var("RESEQ2GENE_JCVI_PYTHON")
+            .ok()
+            .or_else(|| std::env::var("RESEQ2GENE_PYTHON").ok())
+            .unwrap_or_else(|| "python3".into())
+    };
+    let species: Vec<reseq_graph::panorth::SpeciesInput> = cfg
+        .species
+        .iter()
+        .map(|s| reseq_graph::panorth::SpeciesInput {
+            name: s.name.clone(),
+            genome: s.genome.clone(),
+            gff: s.gff.clone(),
+        })
+        .collect();
+    let dup = reseq_graph::dupscan::DupParams {
+        k: cfg.k,
+        sketch: cfg.sketch,
+        min_jaccard: cfg.min_jaccard,
+        window_genes: cfg.window_genes,
+        window_bp: cfg.window_bp,
+        tandem_bp: cfg.tandem_bp,
+    };
+    let jcvi = reseq_graph::dupjcvi::JcviParams {
+        python,
+        workdir: cfg.jcvi_workdir.clone(),
+        nmax: cfg.jcvi_nmax,
+        percent_overlap: cfg.jcvi_percent_overlap,
+        evalue: cfg.jcvi_evalue.clone(),
+        keep_work: cfg.jcvi_keep_work,
+        sim: dup.clone(),
+        threads: cfg.cpu.max(1),
+    };
+    let p = reseq_graph::panloci::PanlociParams { dup, backend: cfg.backend.clone(), jcvi };
+    let (loci, st) = reseq_graph::panloci::run_panloci(&species, &cfg.orth, &p)?;
+    reseq_graph::panloci::write_loci(&cfg.output, &loci)?;
+    let stat_path = cfg.output.with_extension("stat.tsv");
+    reseq_graph::panloci::write_loci_stat(&stat_path, &loci)?;
+    eprintln!(
+        "[reseq2gene] panloci[{}]: {} 物种（基因 {}/gang {}），orth 边 {}/{}（回映射失败 {}），dup 成员缺失 {} → {} 个 pan-locus（跨物种 {}，多成员 {}）；{:.2}s → {} + {}",
+        cfg.backend,
+        cfg.species.len(),
+        st.genes.iter().map(usize::to_string).collect::<Vec<_>>().join("/"),
+        st.gangs.iter().map(usize::to_string).collect::<Vec<_>>().join("/"),
+        st.orth_used,
+        st.orth_used + st.orth_unmapped,
+        st.orth_unmapped,
+        st.dup_unmapped,
+        st.loci,
+        st.multi_species,
+        st.multi_member,
+        t0.elapsed().as_secs_f64(),
+        cfg.output.display(),
+        stat_path.display(),
+    );
+    Ok(())
 }
 
 /// pangenome 第一步：多基因组两两直系同源（LAST + RBH，见 PANORTH_HELP）。

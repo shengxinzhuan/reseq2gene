@@ -33,7 +33,7 @@ use reseq_common::error::CommonError;
 use crate::builder::revcomp_seq;
 use crate::dupjcvi::run;
 use crate::protein::Cds;
-use crate::target::{parse_attrs, read_reference};
+use crate::target::{parse_attrs, read_reference, RefRecord};
 
 /// 一个参与 pangenome 分析的基因组 + 注释。
 #[derive(Debug, Clone)]
@@ -120,27 +120,33 @@ fn translate_cds_seq(dna: &[u8], skip: usize) -> Vec<u8> {
     out
 }
 
-/// 单个物种：基因组 + GFF → gene 级蛋白列表。
-///
-/// 转录本 = CDS 按 parent 聚合（plus 沿坐标升序拼接；minus 降序 + 逐段
-/// revcomp，skip = 最上游段的 phase）；gene = parent 沿 GFF 层级
-/// （mRNA → gene）解析后的显示名，多转录本取最长。输出顺序 = GFF gene 行
-/// 出现序（扁平注释 = CDS parent 首现序），确定性。
+/// 单个物种：基因组 + GFF → gene 级蛋白列表（IO 壳，核心见 [`gene_proteins`]）。
 pub fn species_proteins(genome: &Path, gff: &Path) -> Result<Vec<GeneProt>, CommonError> {
     let refs = read_reference(genome)?;
-    let seq_idx: HashMap<&str, usize> = refs
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (r.accession.as_str(), i))
-        .collect();
     let cds = crate::protein::parse_cds(gff)?;
-
-    // ---- GFF 层级：gene 行（显示名 + 基因体）、mRNA→gene ----
     let mut text = String::new();
     {
         use std::io::Read;
         reseq_common::io_util::open_maybe_gz(gff)?.read_to_string(&mut text)?;
     }
+    Ok(gene_proteins(&refs, &text, &cds))
+}
+
+/// 核心（无 IO；`panloci` 复用同一入口避免二次读基因组）：
+/// 基因组序列 + GFF 文本 + CDS 列表 → gene 级蛋白列表。
+///
+/// 转录本 = CDS 按 parent 聚合（plus 沿坐标升序拼接；minus 降序 + 逐段
+/// revcomp，skip = 最上游段的 phase）；gene = parent 沿 GFF 层级
+/// （mRNA → gene）解析后的显示名，多转录本取最长。输出顺序 = GFF gene 行
+/// 出现序（扁平注释 = CDS parent 首现序），确定性。
+pub fn gene_proteins(refs: &[RefRecord], text: &str, cds: &[Cds]) -> Vec<GeneProt> {
+    let seq_idx: HashMap<&str, usize> = refs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.accession.as_str(), i))
+        .collect();
+
+    // ---- GFF 层级：gene 行（显示名 + 基因体）、mRNA→gene ----
     let mut tx2gene: HashMap<String, String> = HashMap::new();
     let mut gene_disp: HashMap<String, String> = HashMap::new();
     let mut gene_body: HashMap<String, (String, i64, i64)> = HashMap::new();
@@ -185,7 +191,7 @@ pub fn species_proteins(genome: &Path, gff: &Path) -> Result<Vec<GeneProt>, Comm
 
     // ---- 转录本级蛋白 ----
     let mut by_parent: HashMap<String, Vec<&Cds>> = HashMap::new();
-    for c in &cds {
+    for c in cds {
         if c.parent.is_empty() {
             continue;
         }
@@ -211,7 +217,7 @@ pub fn species_proteins(genome: &Path, gff: &Path) -> Result<Vec<GeneProt>, Comm
         let seq = &refs[si].seq;
         let minus = sorted[0].minus;
         let mut dna: Vec<u8> = Vec::new();
-        let mut skip = 0usize;
+        let skip: usize;
         let mut hull = (i64::MAX, i64::MIN);
         let mut ok = true;
         for c in &sorted {
@@ -274,7 +280,7 @@ pub fn species_proteins(genome: &Path, gff: &Path) -> Result<Vec<GeneProt>, Comm
     }
     let mut out: Vec<(usize, GeneProt)> = best.into_values().collect();
     out.sort_by_key(|(order, g)| (*order, g.name.clone()));
-    Ok(out.into_iter().map(|(_, g)| g).collect())
+    out.into_iter().map(|(_, g)| g).collect()
 }
 
 /// BlastTab 有效比对行（query/subject 已回映射为全局基因下标）。

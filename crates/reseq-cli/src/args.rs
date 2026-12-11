@@ -379,12 +379,66 @@ pub(crate) fn parse_species_token(tok: &str, idx: usize) -> Result<PanSpecies, P
     })
 }
 
+/// `reseq2gene panloci`：orth 边 ∪ 种内 dup gang → pan-locus 总表。
+#[derive(Debug, Clone)]
+pub struct PanlociConfig {
+    pub species: Vec<PanSpecies>,
+    /// `#pan-orth v1` 契约（panorth 产物）
+    pub orth: PathBuf,
+    pub output: PathBuf,
+    /// gang 后端："internal" | "jcvi"（其余 dup/jcvi 参数与 dupscan 同义同默认）
+    pub backend: String,
+    pub k: usize,
+    pub sketch: usize,
+    pub min_jaccard: f64,
+    pub window_genes: usize,
+    pub window_bp: i64,
+    pub tandem_bp: i64,
+    pub jcvi_python: String,
+    pub jcvi_workdir: Option<PathBuf>,
+    pub jcvi_nmax: usize,
+    pub jcvi_percent_overlap: u32,
+    pub jcvi_evalue: String,
+    pub jcvi_keep_work: bool,
+    pub cpu: usize,
+    pub verbose: bool,
+}
+
+impl Default for PanlociConfig {
+    fn default() -> Self {
+        let d = DupConfig::default();
+        Self {
+            species: Vec::new(),
+            orth: PathBuf::new(),
+            output: PathBuf::from("reseq_panloci.tsv"),
+            backend: d.backend,
+            k: d.k,
+            sketch: d.sketch,
+            min_jaccard: d.min_jaccard,
+            window_genes: d.window_genes,
+            window_bp: d.window_bp,
+            tandem_bp: d.tandem_bp,
+            jcvi_python: d.jcvi_python,
+            jcvi_workdir: d.jcvi_workdir,
+            jcvi_nmax: d.jcvi_nmax,
+            jcvi_percent_overlap: d.jcvi_percent_overlap,
+            jcvi_evalue: d.jcvi_evalue,
+            jcvi_keep_work: d.jcvi_keep_work,
+            cpu: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            verbose: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Cli {
     Assembly(Box<Config>),
     Predict(Box<PredictConfig>),
     Dupscan(Box<DupConfig>),
     Panorth(Box<PanConfig>),
+    Panloci(Box<PanlociConfig>),
 }
 pub const TOP_HELP: &str = "\
 reseq2gene — 近缘种引导的编码区招募 + 基因预测
@@ -394,6 +448,7 @@ reseq2gene — 近缘种引导的编码区招募 + 基因预测
   reseq2gene predict  <assembly_out> --ref-gff REF.gff3 [选项]
   reseq2gene dupscan  --ref REF.fa --gff REF.gff3 -o groups.tsv
   reseq2gene panorth  --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 -o orth.tsv
+  reseq2gene panloci  --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 --orth orth.tsv -o loci.tsv
 
 步骤:
   assembly   用 reads 构建 contig，并通过近缘种参考的唯一 k-mer / 蛋白锚点
@@ -404,6 +459,8 @@ reseq2gene — 近缘种引导的编码区招募 + 基因预测
              assembly --dup-groups 做 gang 级共识（可选预处理）
   panorth    多基因组两两直系同源（LAST + RBH），输出 #pan-orth v1 契约，
              pangenome 流程第一步（panloci/assembly --species 消费）
+  panloci    union-find(orth 边 ∪ 种内 dup gang 边) 合并全局泛基因座，
+             输出 #pan-loci v1 主表 + PAV 统计表（pangenome 第二步）
 
 输入约定:
   assembly 需要同时提供近缘种基因组（--ref）与注释（--gff）；
@@ -651,6 +708,38 @@ reseq2gene panorth — 多基因组两两直系同源（LAST + RBH，pangenome �
   sp_a  gene_a  sp_b  gene_b  pident  bits
   无向边按 --species 输入序归一（a<b），全表按 (a, gene_a, b, gene_b) 排序，
   确定性。供 panloci --orth 与 assembly --species --pan-orth 消费。
+";
+
+pub const PANLOCI_HELP: &str = "\
+reseq2gene panloci — 全局泛基因座：union-find(orth 边 ∪ 种内 dup gang 边)
+
+用法:
+  reseq2gene panloci --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 \\
+      --orth orth.tsv -o loci.tsv [选项]
+
+动机:
+  RBH 天生一对一：串联旁系互抢 best hit，跨物种多拷贝关系会断链。dupscan
+  掌握种内拷贝，panorth 掌握跨种直系，union-find 把两类边拼成完整的
+  pan-locus（同一基因座在各基因组里的全部成员）。locus 编号按成员规范键
+  全序分配，与 --species 输入顺序无关（置换不变，可复现）。
+
+选项:
+  --species SPEC         与 panorth 相同的物种输入（须同一批物种名）
+  --orth PATH            #pan-orth v1 契约（panorth -o 产物）
+  -o, --output PATH      输出主表（默认 reseq_panloci.tsv；统计表自动落在
+                         同目录同名 .stat.tsv）
+  --dup-backend S        gang 后端 internal|jcvi（默认 internal；参数族与
+                         dupscan 完全一致：--dup-k/--dup-sketch/
+                         --dup-min-jaccard/--dup-window-genes/
+                         --dup-window-bp/--dup-tandem-bp/--jcvi-*）
+  --cpu INT              线程数（jcvi 后端比对用）
+  -v, --verbose          详细日志
+
+产物（TSV 契约 '#pan-loci v1'）:
+  locus_id  species  gene  seqid  lo  hi  src(orth|dup|single)
+  每成员一行；L 编号置换不变。附表 '#pan-loci-stat v1'：
+  locus_id  n_species  n_members  present(sp,逗号)  members(sp:gene;分号)
+  ——多态性/PAV 直接可读（n_species < 物种数 = 该物种缺失）。
 ";
 
 #[derive(Debug)]
@@ -1083,6 +1172,7 @@ pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseEr
         "predict" => Ok(Cli::Predict(Box::new(parse_predict_args(it)?))),
         "dupscan" => Ok(Cli::Dupscan(Box::new(parse_dupscan_args(it)?))),
         "panorth" => Ok(Cli::Panorth(Box::new(parse_panorth_args(it)?))),
+        "panloci" => Ok(Cli::Panloci(Box::new(parse_panloci_args(it)?))),
         other if other.starts_with('-') => {
             // 旧用法：reseq2gene --left ... / reseq2gene --single ...
             let rest: Vec<String> = std::iter::once(other.to_string()).chain(it).collect();
@@ -1092,7 +1182,7 @@ pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseEr
             Ok(Cli::Assembly(Box::new(cfg)))
         }
         other => Err(ParseError(format!(
-            "未知子命令: {other}（可用: assembly, predict, dupscan, panorth；--help 查看用法）"
+            "未知子命令: {other}（可用: assembly, predict, dupscan, panorth, panloci；--help 查看用法）"
         ))),
     }
 }
@@ -1399,6 +1489,101 @@ fn parse_panorth_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanConf
     }
     if !(cfg.min_id >= 0.0 && cfg.min_id <= 100.0) {
         return Err(ParseError(format!("--rbh-min-id 必须在 [0,100]: {}", cfg.min_id)));
+    }
+    if cfg.cpu == 0 {
+        return Err(ParseError("--cpu 必须 ≥1".into()));
+    }
+    Ok(cfg)
+}
+
+fn parse_panloci_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanlociConfig, ParseError> {
+    let mut cfg = PanlociConfig::default();
+    let mut it = args.into_iter().peekable();
+
+    while let Some(arg) = it.next() {
+        let (key, inline_val) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with('-') => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut next_val = |what: &str| -> Result<String, ParseError> {
+            if let Some(v) = inline_val.clone() {
+                return Ok(v);
+            }
+            it.next()
+                .ok_or_else(|| ParseError(format!("{what} 缺少取值")))
+        };
+        let num = |what: &str, v: String| -> Result<usize, ParseError> {
+            v.parse().map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
+        };
+        match key.as_str() {
+            "-h" | "--help" => {
+                print!("{PANLOCI_HELP}");
+                std::process::exit(0);
+            }
+            "--version" => {
+                println!("reseq2gene {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-v" | "--verbose" => cfg.verbose = true,
+            "--species" => {
+                let tok = next_val("--species")?;
+                cfg.species.push(parse_species_token(&tok, cfg.species.len())?);
+            }
+            "--orth" => cfg.orth = PathBuf::from(next_val("--orth")?),
+            "-o" | "--output" => cfg.output = PathBuf::from(next_val("-o")?),
+            "--dup-backend" | "--backend" => {
+                let v = next_val("--backend")?;
+                if v != "internal" && v != "jcvi" {
+                    return Err(ParseError(format!("--backend 取 internal|jcvi: {v}")));
+                }
+                cfg.backend = v;
+            }
+            "--dup-k" => cfg.k = num("--dup-k", next_val("--dup-k")?)?,
+            "--dup-sketch" => cfg.sketch = num("--dup-sketch", next_val("--dup-sketch")?)?,
+            "--dup-min-jaccard" => {
+                let v = next_val("--dup-min-jaccard")?;
+                cfg.min_jaccard = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--dup-min-jaccard 需要数值: {v}")))?;
+            }
+            "--dup-window-genes" => {
+                cfg.window_genes = num("--dup-window-genes", next_val("--dup-window-genes")?)?
+            }
+            "--dup-window-bp" => {
+                cfg.window_bp = num("--dup-window-bp", next_val("--dup-window-bp")?)? as i64
+            }
+            "--dup-tandem-bp" => {
+                cfg.tandem_bp = num("--dup-tandem-bp", next_val("--dup-tandem-bp")?)? as i64
+            }
+            "--jcvi-python" => cfg.jcvi_python = next_val("--jcvi-python")?,
+            "--jcvi-workdir" => cfg.jcvi_workdir = Some(PathBuf::from(next_val("--jcvi-workdir")?)),
+            "--jcvi-nmax" => cfg.jcvi_nmax = num("--jcvi-nmax", next_val("--jcvi-nmax")?)?,
+            "--jcvi-percent-overlap" => {
+                cfg.jcvi_percent_overlap =
+                    num("--jcvi-percent-overlap", next_val("--jcvi-percent-overlap")?)? as u32
+            }
+            "--jcvi-evalue" => cfg.jcvi_evalue = next_val("--jcvi-evalue")?,
+            "--jcvi-keep-work" => cfg.jcvi_keep_work = true,
+            "--cpu" => cfg.cpu = num("--cpu", next_val("--cpu")?)?,
+            other => {
+                return Err(ParseError(format!(
+                    "panloci 未知选项: {other}（panloci --help 查看用法）"
+                )))
+            }
+        }
+    }
+
+    if cfg.species.len() < 2 {
+        return Err(ParseError(format!(
+            "panloci 需要至少 2 个 --species（实得 {}）",
+            cfg.species.len()
+        )));
+    }
+    if cfg.orth.as_os_str().is_empty() {
+        return Err(ParseError("panloci 需要 --orth（panorth 产物契约）".into()));
+    }
+    if cfg.k < 4 || cfg.k > 31 {
+        return Err(ParseError(format!("--dup-k 必须在 [4,31]: {}", cfg.k)));
     }
     if cfg.cpu == 0 {
         return Err(ParseError("--cpu 必须 ≥1".into()));
@@ -1772,5 +1957,37 @@ mod tests {
         .is_err());
         assert!(cli(&["panorth", "--species", "a:a", "--species", "b:b", "--rbh-min-id", "120"])
             .is_err());
+    }
+
+    #[test]
+    fn panloci_flags_reuse_dup_family() {
+        let Cli::Panloci(c) = cli(&[
+            "panloci",
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--orth",
+            "orth.tsv",
+            "-o",
+            "loci.tsv",
+            "--dup-backend",
+            "jcvi",
+            "--dup-k=21",
+            "--jcvi-nmax",
+            "6",
+        ])
+        .unwrap()
+        else {
+            panic!("expected panloci");
+        };
+        assert_eq!(c.species.len(), 2);
+        assert_eq!(c.orth, PathBuf::from("orth.tsv"));
+        assert_eq!(c.output, PathBuf::from("loci.tsv"));
+        assert_eq!(c.backend, "jcvi");
+        assert_eq!(c.k, 21);
+        assert_eq!(c.jcvi_nmax, 6);
+        assert!(cli(&["panloci", "--species", "a:a", "--species", "b:b"]).is_err()); // 缺 --orth
+        assert!(cli(&["panloci", "--species", "a:a", "--orth", "o"]).is_err()); // 物种不足
     }
 }

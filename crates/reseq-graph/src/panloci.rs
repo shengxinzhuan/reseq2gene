@@ -1,0 +1,592 @@
+//! `reseq2gene panloci`：跨物种同源图 = union-find（orth 边 ∪ 种内 dup gang 边）。
+//!
+//! 输入：`--species` 列表 + [`crate::panorth`] 的 `#pan-orth v1` 契约。
+//! 每个物种内部先跑 [`crate::dupscan`]（internal 或 jcvi 后端）拿种内 gang，
+//! 然后与正系边一起做并查集：节点 = (species, gene)，连通分量 = pan-locus
+//! （泛基因座）。这补上了 RBH 的结构性缺口——串联旁系在 winner-take-all 下
+//! 跨物种只剩单边，拷贝之间的边由 gang 提供，两边拼出完整基因座。
+//!
+//! 编号确定性：locus 按成员规范键 `(sp_name, seqid, lo, gene)` 的最小值全序
+//! 分配 `L{n}`——与 `--species` 输入顺序无关（置换不变）。
+//!
+//! 产物契约 `#pan-loci v1`（列间真实 TAB；供 assembly --pan-loci 消费）：
+//! ```text
+//! #pan-loci v1
+//! #  locus_id  species  gene    seqid  lo      hi      src
+//! L1   spA      gA0      chr1    5000   8000    orth
+//! ```
+//! src = orth（有正系边）| dup（仅种内 gang）| single（孤儿基因）。
+//! 另有 `*.stat.tsv`（`#pan-loci-stat v1`）：locus × 物种存在性/成员，PAV 视图。
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+
+use reseq_common::error::CommonError;
+
+use crate::dupjcvi::{scan_jcvi, JcviParams};
+use crate::dupscan::{resolve_members_to_genes, scan, DupGroup, DupParams};
+use crate::panorth::{gene_proteins, OrthEdge, SpeciesInput};
+use crate::protein::parse_cds;
+use crate::target::read_reference;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocusSrc {
+    /// 至少参与一条跨物种正系边
+    Orth,
+    /// 仅通过种内 dup gang 入座
+    Dup,
+    /// 既无正系也无 gang：单基因独座
+    Single,
+}
+
+impl LocusSrc {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocusSrc::Orth => "orth",
+            LocusSrc::Dup => "dup",
+            LocusSrc::Single => "single",
+        }
+    }
+    fn parse(s: &str) -> Result<Self, CommonError> {
+        match s {
+            "orth" => Ok(LocusSrc::Orth),
+            "dup" => Ok(LocusSrc::Dup),
+            "single" => Ok(LocusSrc::Single),
+            other => Err(CommonError::Param(format!("pan-loci src: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocusMember {
+    pub species: String,
+    pub gene: String,
+    pub seqid: String,
+    pub lo: i64,
+    pub hi: i64,
+    pub src: LocusSrc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanLocus {
+    pub id: usize,
+    pub members: Vec<LocusMember>,
+}
+
+impl PanLocus {
+    /// 成员规范序：(物种名, seqid, lo, gene)。
+    fn member_key(m: &LocusMember) -> (&str, &str, i64, &str) {
+        (&m.species, &m.seqid, m.lo, &m.gene)
+    }
+    fn canon_sort(&mut self) {
+        self.members.sort_by(|a, b| Self::member_key(a).cmp(&Self::member_key(b)));
+    }
+    fn min_key(&self) -> (&str, &str, i64, &str) {
+        Self::member_key(self.members.iter().min_by(|a, b| Self::member_key(a).cmp(&Self::member_key(b))).unwrap())
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PanlociStats {
+    /// 每物种基因数
+    pub genes: Vec<usize>,
+    /// 每物种 gang 数（resolve 之后）
+    pub gangs: Vec<usize>,
+    /// 两端都回映射成功的正系边数
+    pub orth_used: usize,
+    /// 因基因名对不上被丢弃的正系边数
+    pub orth_unmapped: usize,
+    /// 因基因名对不上被丢弃的 gang 成员次数
+    pub dup_unmapped: usize,
+    pub loci: usize,
+    /// 出现在 ≥2 物种的 locus 数
+    pub multi_species: usize,
+    /// 成员 ≥2 的 locus 数
+    pub multi_member: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PanlociParams {
+    pub dup: DupParams,
+    /// "internal" | "jcvi"
+    pub backend: String,
+    /// backend=jcvi 时生效
+    pub jcvi: JcviParams,
+}
+
+impl Default for PanlociParams {
+    fn default() -> Self {
+        Self {
+            dup: DupParams::default(),
+            backend: "internal".into(),
+            jcvi: JcviParams::default(),
+        }
+    }
+}
+
+/// 并查集（路径压缩；11 万节点规模线性足够）
+struct Uf {
+    parent: Vec<usize>,
+}
+
+impl Uf {
+    fn new(n: usize) -> Self {
+        Self { parent: (0..n).collect() }
+    }
+    fn find(&mut self, x: usize) -> usize {
+        let mut root = x;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        let mut cur = x;
+        while self.parent[cur] != root {
+            let nxt = self.parent[cur];
+            self.parent[cur] = root;
+            cur = nxt;
+        }
+        root
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            // 大者下标挂小者：结果与 union 顺序无关（配合规范编号）
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            self.parent[hi] = lo;
+        }
+    }
+}
+
+/// 纯装配：基因表（per 物种，顺序 = names）+ gang（per 物种）+ 正系边
+/// （a/b = names 下标）→ pan-locus 列表（已编号、成员已规范序）。无 IO。
+pub fn assemble_loci(
+    names: &[String],
+    genes: &[Vec<crate::panorth::GeneProt>],
+    gangs: &[Vec<DupGroup>],
+    orth: &[OrthEdge],
+    st: &mut PanlociStats,
+) -> Vec<PanLocus> {
+    let n_total: usize = genes.iter().map(|v| v.len()).sum();
+    let mut offsets = vec![0usize; names.len() + 1];
+    for (i, v) in genes.iter().enumerate() {
+        offsets[i + 1] = offsets[i] + v.len();
+    }
+    let mut gid_of: Vec<HashMap<&str, usize>> = Vec::with_capacity(names.len());
+    for (si, v) in genes.iter().enumerate() {
+        let mut m = HashMap::with_capacity(v.len());
+        for (li, g) in v.iter().enumerate() {
+            m.insert(g.name.as_str(), offsets[si] + li);
+        }
+        gid_of.push(m);
+    }
+    let mut uf = Uf::new(n_total);
+    let mut has_orth = vec![false; n_total];
+    let mut has_dup = vec![false; n_total];
+
+    // gang 与物种的对应靠数组下标（DupGroup 契约本身单参考）
+    for (si, groups) in gangs.iter().enumerate() {
+        for group in groups {
+            let mut resolved: Vec<usize> = Vec::with_capacity(group.members.len());
+            for mname in &group.members {
+                match gid_of[si].get(mname.as_str()) {
+                    Some(&gid) => resolved.push(gid),
+                    None => st.dup_unmapped += 1,
+                }
+            }
+            if resolved.len() < 2 {
+                continue;
+            }
+            for &g in &resolved {
+                has_dup[g] = true;
+            }
+            for w in resolved.windows(2) {
+                uf.union(w[0], w[1]);
+            }
+        }
+    }
+    for e in orth {
+        let qa = gid_of[e.a].get(e.gene_a.as_str()).copied();
+        let sb = gid_of[e.b].get(e.gene_b.as_str()).copied();
+        match (qa, sb) {
+            (Some(q), Some(s)) => {
+                uf.union(q, s);
+                has_orth[q] = true;
+                has_orth[s] = true;
+                st.orth_used += 1;
+            }
+            _ => st.orth_unmapped += 1,
+        }
+    }
+
+    // 分量收集
+    let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
+    for gid in 0..n_total {
+        comps.entry(uf.find(gid)).or_default().push(gid);
+    }
+    let mut loci: Vec<PanLocus> = Vec::with_capacity(comps.len());
+    for members in comps.into_values() {
+        let mut ms: Vec<LocusMember> = Vec::with_capacity(members.len());
+        for &gid in &members {
+            // species 段查找：offsets 单调，线性 ≤32 步
+            let mut si = 0usize;
+            while si + 1 < names.len() && gid >= offsets[si + 1] {
+                si += 1;
+            }
+            let g = &genes[si][gid - offsets[si]];
+            ms.push(LocusMember {
+                species: names[si].clone(),
+                gene: g.name.clone(),
+                seqid: g.seqid.clone(),
+                lo: g.lo,
+                hi: g.hi,
+                src: if has_orth[gid] {
+                    LocusSrc::Orth
+                } else if has_dup[gid] {
+                    LocusSrc::Dup
+                } else {
+                    LocusSrc::Single
+                },
+            });
+        }
+        let mut locus = PanLocus { id: 0, members: ms };
+        locus.canon_sort();
+        loci.push(locus);
+    }
+    // 编号：按成员规范键最小值全序（与输入顺序无关）
+    loci.sort_by(|a, b| a.min_key().cmp(&b.min_key()));
+    for (i, l) in loci.iter_mut().enumerate() {
+        l.id = i + 1;
+        st.loci += 1;
+        let sps: std::collections::HashSet<&str> =
+            l.members.iter().map(|m| m.species.as_str()).collect();
+        if sps.len() > 1 {
+            st.multi_species += 1;
+        }
+        if l.members.len() > 1 {
+            st.multi_member += 1;
+        }
+    }
+    loci
+}
+
+/// 主入口：读 orth 契约 → 逐物种（基因组+注释）抽 gang 与基因表 → 装配。
+pub fn run_panloci(
+    species: &[SpeciesInput],
+    orth_path: &Path,
+    p: &PanlociParams,
+) -> Result<(Vec<PanLocus>, PanlociStats), CommonError> {
+    if species.len() < 2 {
+        return Err(CommonError::Param("panloci 需要至少 2 个 --species".into()));
+    }
+    let names: Vec<String> = species.iter().map(|s| s.name.clone()).collect();
+    for (i, a) in names.iter().enumerate() {
+        for b in &names[i + 1..] {
+            if a == b {
+                return Err(CommonError::Param(format!("物种名重复: {a}")));
+            }
+        }
+    }
+    let orth = crate::panorth::read_orth(orth_path, &names)?;
+
+    let mut st = PanlociStats::default();
+    let mut gene_sets: Vec<Vec<crate::panorth::GeneProt>> = Vec::with_capacity(species.len());
+    let mut gang_sets: Vec<Vec<DupGroup>> = Vec::with_capacity(species.len());
+    for sp in species {
+        // 一套基因组只读一次：gang 与基因表共用 refs/cds
+        let refs = read_reference(&sp.genome)?;
+        let cds = parse_cds(&sp.gff)?;
+        let mut text = String::new();
+        {
+            use std::io::Read;
+            reseq_common::io_util::open_maybe_gz(&sp.gff)?.read_to_string(&mut text)?;
+        }
+        let gps = gene_proteins(&refs, &text, &cds);
+        let (mut groups, _ds) = if p.backend == "jcvi" {
+            let mut jp = p.jcvi.clone();
+            jp.sim = p.dup.clone();
+            jp.threads = p.jcvi.threads.max(1);
+            scan_jcvi(&refs, &cds, &jp)?
+        } else {
+            scan(&refs, &cds, &p.dup)
+        };
+        let mut dropped = 0usize;
+        groups = resolve_members_to_genes(&sp.gff, &groups, &mut dropped)?;
+        st.genes.push(gps.len());
+        st.gangs.push(groups.len());
+        gene_sets.push(gps);
+        gang_sets.push(groups);
+    }
+    let loci = assemble_loci(&names, &gene_sets, &gang_sets, &orth, &mut st);
+    Ok((loci, st))
+}
+
+fn create_with_parent(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(d) = path.parent() {
+        if !d.as_os_str().is_empty() {
+            std::fs::create_dir_all(d)?;
+        }
+    }
+    std::fs::File::create(path)
+}
+
+/// 写 `#pan-loci v1` 主表（成员逐行）。
+pub fn write_loci(path: &Path, loci: &[PanLocus]) -> Result<(), CommonError> {
+    let mut w = std::io::BufWriter::new(create_with_parent(path)?);
+    writeln!(w, "#pan-loci v1")?;
+    writeln!(w, "#\tlocus_id\tspecies\tgene\tseqid\tlo\thi\tsrc")?;
+    for l in loci {
+        for m in &l.members {
+            writeln!(
+                w,
+                "L{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                l.id, m.species, m.gene, m.seqid, m.lo, m.hi, m.src.as_str()
+            )?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// 写 PAV 视角统计表（与主表同 stem + `.stat.tsv`）：
+/// locus_id / n_species / n_members / present(逗号物种) / members(sp:gene;…)
+pub fn write_loci_stat(path: &Path, loci: &[PanLocus]) -> Result<(), CommonError> {
+    let mut w = std::io::BufWriter::new(create_with_parent(path)?);
+    writeln!(w, "#pan-loci-stat v1")?;
+    writeln!(w, "#\tlocus_id\tn_species\tn_members\tpresent\tmembers")?;
+    for l in loci {
+        let mut seen: Vec<&str> = Vec::new();
+        for m in &l.members {
+            if !seen.contains(&m.species.as_str()) {
+                seen.push(&m.species);
+            }
+        }
+        let mem = l
+            .members
+            .iter()
+            .map(|m| format!("{}:{}", m.species, m.gene))
+            .collect::<Vec<_>>()
+            .join(";");
+        writeln!(
+            w,
+            "L{}\t{}\t{}\t{}\t{}",
+            l.id,
+            seen.len(),
+            l.members.len(),
+            seen.join(","),
+            mem
+        )?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// 读主表（assembly --pan-loci 消费）。物种名须能按当前 names 定位。
+pub fn read_loci(path: &Path, names: &[String]) -> Result<Vec<PanLocus>, CommonError> {
+    let text = std::fs::read_to_string(path)?;
+    let mut version_checked = false;
+    let mut by_id: HashMap<usize, PanLocus> = HashMap::new();
+    let mut order: Vec<usize> = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            if !version_checked {
+                if line.trim_end() != "#pan-loci v1" {
+                    return Err(CommonError::Param(format!(
+                        "pan-loci 契约版本不符（需要 '#pan-loci v1'）: {line}"
+                    )));
+                }
+                version_checked = true;
+            }
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 7 {
+            return Err(CommonError::Param(format!("pan-loci 行字段数错误: {line}")));
+        }
+        let Some(id) = f[0].strip_prefix('L').and_then(|s| s.parse::<usize>().ok()) else {
+            return Err(CommonError::Param(format!("pan-loci locus id: {}", f[0])));
+        };
+        if names.iter().all(|n| *n != f[1]) {
+            return Err(CommonError::Param(format!(
+                "pan-loci 物种名不在当前 --species 列表: {}",
+                f[1]
+            )));
+        }
+        let (Ok(lo), Ok(hi)) = (f[4].parse::<i64>(), f[5].parse::<i64>()) else {
+            return Err(CommonError::Param(format!("pan-loci 坐标列: {line}")));
+        };
+        let m = LocusMember {
+            species: f[1].to_string(),
+            gene: f[2].to_string(),
+            seqid: f[3].to_string(),
+            lo,
+            hi,
+            src: LocusSrc::parse(f[6])?,
+        };
+        by_id.entry(id).or_insert_with(|| {
+            order.push(id);
+            PanLocus { id, members: Vec::new() }
+        }).members.push(m);
+    }
+    let mut loci: Vec<PanLocus> = order.iter().filter_map(|i| by_id.remove(i)).collect();
+    for l in &mut loci {
+        l.canon_sort();
+    }
+    Ok(loci)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dupscan::DupClass;
+    use crate::panorth::GeneProt;
+
+    fn gp(name: &str, seqid: &str, lo: i64, hi: i64) -> GeneProt {
+        GeneProt {
+            name: name.into(),
+            seqid: seqid.into(),
+            lo,
+            hi,
+            prot: b"M".to_vec(),
+        }
+    }
+    fn gang(seqid: &str, lo: i64, hi: i64, members: &[&str]) -> DupGroup {
+        DupGroup {
+            id: 0,
+            seqid: seqid.into(),
+            lo,
+            hi,
+            class: DupClass::Tandem,
+            members: members.iter().map(|s| s.to_string()).collect(),
+            min_sim: 0.9,
+        }
+    }
+
+    fn fixture() -> (Vec<String>, Vec<Vec<GeneProt>>, Vec<Vec<DupGroup>>, Vec<OrthEdge>) {
+        // spA: 串联对 gA0/gA1 + 单拷贝 covA + 孤儿 onlyA
+        // spB: 串联对 gB0/gB1 + 单拷贝 covB
+        let names = vec!["spA".to_string(), "spB".to_string()];
+        let genes = vec![
+            vec![gp("gA0", "cA", 100, 600), gp("gA1", "cA", 700, 1200), gp("covA", "cA", 2000, 2500), gp("onlyA", "cA", 3000, 3400)],
+            vec![gp("gB0", "cB", 150, 650), gp("gB1", "cB", 900, 1400), gp("covB", "cB", 2100, 2600)],
+        ];
+        let gangs = vec![
+            vec![gang("cA", 100, 1200, &["gA0", "gA1"])],
+            vec![gang("cB", 150, 1400, &["gB0", "gB1"])],
+        ];
+        let orth = vec![
+            OrthEdge { a: 0, gene_a: "gA0".into(), b: 1, gene_b: "gB0".into(), pident: 97.0, bits: 800.0 },
+            OrthEdge { a: 0, gene_a: "covA".into(), b: 1, gene_b: "covB".into(), pident: 99.0, bits: 700.0 },
+        ];
+        (names, genes, gangs, orth)
+    }
+
+    #[test]
+    fn orth_and_dup_merge_into_shared_loci() {
+        let (names, genes, gangs, orth) = fixture();
+        let mut st = PanlociStats::default();
+        let loci = assemble_loci(&names, &genes, &gangs, &orth, &mut st);
+        assert_eq!(st.orth_used, 2);
+        assert_eq!(st.orth_unmapped, 0);
+        assert_eq!(st.dup_unmapped, 0);
+        assert_eq!(st.loci, 3, "串联联合座 + 共享单拷贝座 + 孤儿座");
+        assert_eq!(st.multi_species, 2);
+        // L 编号按最小成员键：spA:cA:100 的联合座第一
+        assert_eq!(loci[0].id, 1);
+        assert_eq!(
+            loci[0].members.iter().map(|m| (m.species.as_str(), m.gene.as_str(), m.src)).collect::<Vec<_>>(),
+            vec![
+                ("spA", "gA0", LocusSrc::Orth),
+                ("spA", "gA1", LocusSrc::Dup),
+                ("spB", "gB0", LocusSrc::Orth),
+                ("spB", "gB1", LocusSrc::Dup),
+            ]
+        );
+        // 单物种孤儿座
+        let orph = loci.iter().find(|l| l.members.len() == 1).unwrap();
+        assert_eq!(orph.members[0].src, LocusSrc::Single);
+        assert_eq!(orph.members[0].gene, "onlyA");
+    }
+
+    #[test]
+    fn loci_numbering_is_permutation_invariant() {
+        let (names, genes, gangs, orth) = fixture();
+        let mut st1 = PanlociStats::default();
+        let loci1 = assemble_loci(&names, &genes, &gangs, &orth, &mut st1);
+        // 物种输入顺序完全反转（orth 边下标随之交换）
+        let names2: Vec<String> = names.iter().rev().cloned().collect();
+        let genes2: Vec<Vec<GeneProt>> = genes.iter().rev().cloned().collect();
+        let gangs2: Vec<Vec<DupGroup>> = gangs.iter().rev().cloned().collect();
+        let orth2: Vec<OrthEdge> = orth
+            .iter()
+            .map(|e| OrthEdge {
+                a: names.len() - 1 - e.a,
+                gene_a: e.gene_a.clone(),
+                b: names.len() - 1 - e.b,
+                gene_b: e.gene_b.clone(),
+                pident: e.pident,
+                bits: e.bits,
+            })
+            .collect();
+        let mut st2 = PanlociStats::default();
+        let loci2 = assemble_loci(&names2, &genes2, &gangs2, &orth2, &mut st2);
+        let dump = |ls: &[PanLocus]| {
+            ls.iter()
+                .map(|l| {
+                    format!(
+                        "L{}\t{}",
+                        l.id,
+                        l.members
+                            .iter()
+                            .map(|m| format!("{}:{}:{}", m.species, m.gene, m.src.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(";")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(dump(&loci1), dump(&loci2));
+    }
+
+    #[test]
+    fn loci_tsv_roundtrip() {
+        let (names, genes, gangs, orth) = fixture();
+        let mut st = PanlociStats::default();
+        let loci = assemble_loci(&names, &genes, &gangs, &orth, &mut st);
+        let path = std::env::temp_dir().join(format!("panloci_rt_{}.tsv", std::process::id()));
+        write_loci(&path, &loci).unwrap();
+        let back = read_loci(&path, &names).unwrap();
+        assert_eq!(back, loci);
+        let stat = path.with_extension("stat.tsv");
+        write_loci_stat(&stat, &loci).unwrap();
+        let txt = std::fs::read_to_string(&stat).unwrap();
+        assert!(txt.contains("L1\t2\t4\tspA,spB\tspA:gA0;spA:gA1;spB:gB0;spB:gB1"), "{txt}");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&stat).unwrap();
+    }
+
+    #[test]
+    fn unmapped_members_are_counted_not_fatal() {
+        let (names, mut genes, gangs, mut orth) = fixture();
+        // 抹掉 spB 的 gB1：gang 成员与 orth 目标之一都不存在时按计数降级
+        genes[1].retain(|g| g.name != "gB1");
+        orth.push(OrthEdge {
+            a: 0,
+            gene_a: "gA0".into(),
+            b: 1,
+            gene_b: "ghost".into(),
+            pident: 90.0,
+            bits: 1.0,
+        });
+        let mut st = PanlociStats::default();
+        let loci = assemble_loci(&names, &genes, &gangs, &orth, &mut st);
+        assert_eq!(st.orth_unmapped, 1);
+        assert_eq!(st.dup_unmapped, 1);
+        // gA0 与 gB0 仍经 gang∩orth 连通；ghost 不产生成员
+        let l1 = &loci[0];
+        assert!(l1.members.iter().any(|m| m.gene == "gB0") && l1.members.iter().any(|m| m.gene == "gA1"));
+    }
+}
