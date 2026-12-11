@@ -113,6 +113,12 @@ pub struct Config {
     /// 串联/邻位重复分组契约（`reseq2gene dupscan` 产物）；给出后 gene 区
     /// 按 gang 合并画布、堆回成员（见 reseq-graph::dupscan）。
     pub dup_groups: Option<PathBuf>,
+    /// pangenome 输入（assembly）：`--species NAME=GENOME:GFF` 可重复。
+    /// 1 个 = `--ref/--gff` sugar（解析后归一化）；≥2 个 = 多参考模式，
+    /// 种内 gang 与跨物种堆回全部由 `--pan-loci`（panloci 产物）驱动。
+    pub species: Vec<PanSpecies>,
+    /// pan-loci 契约文件（`reseq2gene panloci` 产物，`#pan-loci v1`）。
+    pub pan_loci: Option<PathBuf>,
     pub verbose: bool,
 }
 
@@ -183,6 +189,8 @@ impl Default for Config {
             allele_max_cov_frac: 0.70,
             alt_pseudo: false,
             dup_groups: None,
+            species: Vec::new(),
+            pan_loci: None,
             verbose: false,
         }
     }
@@ -573,6 +581,13 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
 
 其它:
   -h, --help         显示帮助
+  --species NAME=FA:GFF  pangenome 多参考输入（可重复，顺序决定切片命名与
+                     pan 表列序；NAME 省略时按 sp1/sp2… 编号）。1 个 =
+                     --ref/--gff sugar；≥2 个 = 多参考模式：种内 gang 取自
+                     pan-loci，覆盖不足成员做跨物种共识堆回（manifest
+                     dup_share=xspecies），产物按物种切片 out.<sp>.target_*
+                     + 总表 out.pan_locus.tsv。与 --ref/--gff/--dup-groups 互斥
+  --pan-loci F       panloci 的 #pan-loci v1 产物（多参考 --species 必需）
   --version          显示版本
   -v, --verbose      详细日志
 ";
@@ -1071,6 +1086,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             }
             "--alt-pseudo" => cfg.alt_pseudo = true,
             "--dup-groups" => cfg.dup_groups = Some(PathBuf::from(next_val("--dup-groups")?)),
+            "--species" => {
+                let tok = next_val("--species")?;
+                let sp = parse_species_token(&tok, cfg.species.len())?;
+                validate_species_name(&sp.name)?;
+                cfg.species.push(sp);
+            }
+            "--pan-loci" => cfg.pan_loci = Some(PathBuf::from(next_val("--pan-loci")?)),
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
                 cfg.count_backend = match v.as_str() {
@@ -1129,10 +1151,73 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
         }
     }
 
+    normalize_species(&mut cfg)?;
     validate(&cfg)?;
 
     let _ = &mut it;
     Ok(cfg)
+}
+
+/// Assembly 的 pangenome 输入归一化：单物种 = `--ref/--gff` sugar（默认路径
+/// 行为零改动）；多物种要求 `--pan-loci`，并禁与 `--ref/--gff/--dup-groups`
+/// 混用（种内 gang 从 pan-loci 派生）。
+fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
+    if cfg.species.is_empty() {
+        return if cfg.pan_loci.is_some() {
+            Err(ParseError("--pan-loci 需与 --species 同时使用".into()))
+        } else {
+            Ok(())
+        };
+    }
+    if cfg.reference.is_some() || cfg.gff.is_some() {
+        return Err(ParseError("--species 与 --ref/--gff 互斥（pangenome 输入统一走 --species）".into()));
+    }
+    if cfg.dup_groups.is_some() {
+        return Err(ParseError("--species 与 --dup-groups 互斥：种内分组取自 --pan-loci".into()));
+    }
+    if cfg.species.len() > 32 {
+        return Err(ParseError(format!("--species 最多 32 个物种: {}", cfg.species.len())));
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for sp in &cfg.species {
+        if seen.contains(&sp.name.as_str()) {
+            return Err(ParseError(format!("--species 物种名重复: {}", sp.name)));
+        }
+        seen.push(&sp.name);
+    }
+    if cfg.species.len() == 1 {
+        if cfg.pan_loci.is_some() {
+            return Err(ParseError("单物种 --species 走默认路径，--pan-loci 无意义".into()));
+        }
+        let sp = cfg.species.pop().unwrap_or_else(|| unreachable!());
+        cfg.reference = Some(sp.genome);
+        cfg.gff = Some(sp.gff);
+        return Ok(());
+    }
+    if cfg.pan_loci.is_none() {
+        return Err(ParseError(
+            "多物种 --species 需要 --pan-loci（reseq2gene panloci 的产物）".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 物种名直接进产物文件名（out.<sp>.target_*）：禁路径分隔符、空白、控制符
+/// 与 `.`/`-` 前缀。
+pub(crate) fn validate_species_name(name: &str) -> Result<(), ParseError> {
+    let ok = !name.is_empty()
+        && !name.starts_with('.')
+        && !name.starts_with('-')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(ParseError(format!(
+            "非法物种名（禁路径分隔符/空白/. 前缀）: {name}"
+        )))
+    }
 }
 
 /// 解析 `reseq2gene <assembly|predict> ...`。
@@ -1162,9 +1247,9 @@ pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseEr
             let cfg = parse_args(
                 std::iter::once("reseq2gene".to_string()).chain(rest),
             )?;
-            if cfg.reference.is_none() || cfg.gff.is_none() {
+            if cfg.species.is_empty() && (cfg.reference.is_none() || cfg.gff.is_none()) {
                 return Err(ParseError(
-                    "assembly 需要同时提供近缘种参考基因组 --ref 与注释 --gff".into(),
+                    "assembly 需要同时提供近缘种参考基因组 --ref 与注释 --gff（多参考用 --species + --pan-loci）".into(),
                 ));
             }
             Ok(Cli::Assembly(Box::new(cfg)))
@@ -1957,6 +2042,48 @@ mod tests {
         .is_err());
         assert!(cli(&["panorth", "--species", "a:a", "--species", "b:b", "--rbh-min-id", "120"])
             .is_err());
+    }
+
+    #[test]
+    fn assembly_species_sugar_and_multiref() {
+        // 单物种 = --ref/--gff sugar（默认路径零改动）
+        let c = parse(&["--species", "A=a.fa:a.gff", "r.fq"]).unwrap();
+        assert_eq!(c.reference, Some(PathBuf::from("a.fa")));
+        assert_eq!(c.gff, Some(PathBuf::from("a.gff")));
+        assert!(c.species.is_empty());
+        // 多物种必须 --pan-loci
+        let e = parse(&["--species", "A=a.fa:a.gff", "--species", "B=b.fa:b.gff", "r.fq"]).unwrap_err();
+        assert!(e.to_string().contains("--pan-loci"), "{e}");
+        let c = parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+            "r.fq",
+        ])
+        .unwrap();
+        assert_eq!(c.species.len(), 2);
+        assert_eq!(c.species[1].name, "sp2");
+        assert_eq!(c.pan_loci, Some(PathBuf::from("l.tsv")));
+        // 混用/缺省/重复/非法名都被拒
+        assert!(parse(&["--species", "A=a.fa:a.gff", "--ref", "x.fa", "r.fq"]).is_err());
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l",
+            "--dup-groups",
+            "d",
+            "r.fq"
+        ])
+        .is_err());
+        assert!(parse(&["--pan-loci", "l.tsv", "r.fq"]).is_err());
+        assert!(parse(&["--species", "A=a.fa:a.gff", "--species", "A=c.fa:c.gff", "--pan-loci", "l", "r.fq"]).is_err());
+        assert!(parse(&["--species", "bad/n=a.fa:a.gff", "--pan-loci", "l", "r.fq"]).is_err());
     }
 
     #[test]

@@ -380,6 +380,135 @@ pub fn write_loci_stat(path: &Path, loci: &[PanLocus]) -> Result<(), CommonError
     Ok(())
 }
 
+/// 为 `target::xspecies_backfill` 构造输入：仅输出**跨物种**（≥2 个物种有
+/// 成员）的 locus；locus 按 id 数字序，成员按 (物种索引, 基因名) 全序并去重
+/// ——同一 (物种,基因) 在同一 locus 出现两次是上游 bug，去重保确定性。
+/// 物种名不在 `names` 里时整个 locus 跳过（读入表已经校验过，防御性处理）。
+pub type BackfillGroup = (String, Vec<(usize, String)>);
+
+pub fn group_for_backfill(loci: &[PanLocus], names: &[String]) -> Vec<BackfillGroup> {
+    let mut out: Vec<(usize, BackfillGroup, )> = Vec::new();
+    for l in loci {
+        let mut ms: Vec<(usize, String)> = Vec::new();
+        let mut ok = true;
+        for m in &l.members {
+            match names.iter().position(|n| *n == m.species) {
+                Some(i) => ms.push((i, m.gene.clone())),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        ms.sort();
+        ms.dedup();
+        let n_sp = ms.iter().map(|(i, _)| *i).collect::<std::collections::BTreeSet<usize>>().len();
+        if n_sp < 2 {
+            continue;
+        }
+        out.push((l.id, (format!("L{}", l.id), ms)));
+    }
+    out.sort_by_key(|(id, _)| *id);
+    out.into_iter().map(|(_, g)| g).collect()
+}
+
+/// pangenome 总表 `out.pan_locus.tsv`：locus × 逐物种的借还视图。
+/// 每个物种 4 列：`<sp>:gene`（成员名，多成员逗号连接；缺=MISSING）、
+/// `<sp>:share`（复用 manifest 语义 direct/shared/xspecies/none/absent）、
+/// `<sp>:covered`（成员体画布非 N 碱基合计）、`<sp>:copy`（拷贝数提示 =
+/// 成员体摆放 cov_mean/λ；缺失成员留空）。
+/// pan 总表单元格取数器：(物种索引, 成员) → (dup_share 值, 成员体覆盖, 剂量)。
+pub type PanCell<'a> = dyn Fn(usize, &LocusMember) -> (String, u64, Option<f64>) + 'a;
+
+pub fn write_pan_locus_tsv(
+    path: &Path,
+    names: &[String],
+    loci: &[PanLocus],
+    cell: &PanCell<'_>,
+) -> Result<(), CommonError> {
+    use std::io::Write;
+    let mut w = std::io::BufWriter::new(create_with_parent(path)?);
+    writeln!(w, "#pan-locus-table v1")?;
+    let mut head = String::from("locus_id\tn_species\tn_members");
+    for n in names {
+        head.push_str(&format!("\t{n}:gene\t{n}:share\t{n}:covered\t{n}:copy"));
+    }
+    writeln!(w, "{head}")?;
+    let mut loci: Vec<&PanLocus> = loci.iter().collect();
+    loci.sort_by_key(|l| l.id);
+    for l in loci {
+        let mut present: Vec<&str> = Vec::new();
+        for m in &l.members {
+            if !present.contains(&m.species.as_str()) {
+                present.push(&m.species);
+            }
+        }
+        let mut line = format!("L{}\t{}\t{}", l.id, present.len(), l.members.len());
+        for (si, n) in names.iter().enumerate() {
+            let mine: Vec<&LocusMember> = l.members.iter().filter(|m| m.species == *n).collect();
+            if mine.is_empty() {
+                line.push_str("\tMISSING\tabsent\t0\t-");
+                continue;
+            }
+            let genes = mine.iter().map(|m| m.gene.as_str()).collect::<Vec<_>>().join(",");
+            let mut shares = Vec::new();
+            let mut cov = 0u64;
+            let mut cps: Vec<String> = Vec::new();
+            for m in &mine {
+                let (sh, cv, cp) = cell(si, m);
+                shares.push(sh);
+                cov += cv;
+                cps.push(cp.map_or_else(|| "-".into(), |d| format!("{d:.2}")));
+            }
+            line.push_str(&format!("\t{genes}\t{}\t{cov}\t{}", shares.join(","), cps.join(",")));
+        }
+        writeln!(w, "{line}")?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// 从 pan-loci 拆出**某物种的种内分组**（assembly --species 的 Inline gang 输入，
+/// 语义等价 --dup-groups 文件）：同一 locus 内该物种成员 ≥2 才成组；成员跨
+/// seqid 时按 seqid 拆开（gang 域严格单序列的既有契约）。id 保留 locus 数字号。
+pub fn dup_groups_for_species(loci: &[PanLocus], species: &str) -> Vec<crate::dupscan::DupGroup> {
+    use crate::dupscan::{DupClass, DupGroup};
+    let mut ls: Vec<&PanLocus> = loci.iter().collect();
+    ls.sort_by_key(|l| l.id);
+    let mut out: Vec<DupGroup> = Vec::new();
+    for l in ls {
+        let mut mine: Vec<&LocusMember> = l.members.iter().filter(|m| m.species == species).collect();
+        if mine.len() < 2 {
+            continue;
+        }
+        mine.sort_by_key(|m| (m.seqid.as_str(), m.lo, m.gene.as_str()));
+        let mut i = 0usize;
+        while i < mine.len() {
+            let j = mine[i..]
+                .iter()
+                .position(|m| m.seqid != mine[i].seqid)
+                .map_or(mine.len(), |p| i + p);
+            let g = &mine[i..j];
+            if g.len() >= 2 {
+                out.push(DupGroup {
+                    id: l.id,
+                    seqid: g[0].seqid.clone(),
+                    lo: g.iter().map(|m| m.lo).min().unwrap_or(0),
+                    hi: g.iter().map(|m| m.hi).max().unwrap_or(0),
+                    class: DupClass::Tandem,
+                    members: g.iter().map(|m| m.gene.clone()).collect(),
+                    min_sim: 0.0,
+                });
+            }
+            i = j;
+        }
+    }
+    out
+}
+
 /// 读主表（assembly --pan-loci 消费）。物种名须能按当前 names 定位。
 pub fn read_loci(path: &Path, names: &[String]) -> Result<Vec<PanLocus>, CommonError> {
     let text = std::fs::read_to_string(path)?;
@@ -588,5 +717,53 @@ mod tests {
         // gA0 与 gB0 仍经 gang∩orth 连通；ghost 不产生成员
         let l1 = &loci[0];
         assert!(l1.members.iter().any(|m| m.gene == "gB0") && l1.members.iter().any(|m| m.gene == "gA1"));
+    }
+
+    #[test]
+    fn group_for_backfill_filters_and_orders() {
+        let (names, genes, gangs, orth) = fixture();
+        let mut st = PanlociStats::default();
+        let mut loci = assemble_loci(&names, &genes, &gangs, &orth, &mut st);
+        for l in &mut loci {
+            l.canon_sort();
+        }
+        let g = group_for_backfill(&loci, &names);
+        // 4 成员串联 joint locus + covA/covB 共享 locus 都是跨物种；onlyA 单物种被滤
+        assert_eq!(g.len(), 2, "joint + cov 两个跨物种 locus");
+        // 数字序：joint=L1?（编号按 min member key，fixture 顺序联合族在前）
+        for (lid, ms) in &g {
+            assert!(lid.starts_with('L'));
+            let mut sorted = ms.clone();
+            sorted.sort();
+            assert_eq!(sorted, *ms, "成员须 (物种索引,基因) 全序: {lid}");
+            assert!(ms.windows(2).any(|w| w[0].0 != w[1].0), "{lid} 至少两个物种");
+        }
+        let joint = &g[0].1;
+        assert_eq!(joint.len(), 4, "串联 joint locus 4 成员");
+        // 未知物种名 → 整 locus 跳过
+        let other = vec!["nope".to_string()];
+        assert!(group_for_backfill(&loci, &other).is_empty());
+    }
+
+    #[test]
+    fn dup_groups_for_species_splits_by_seqid_and_size() {
+        let (names, genes, gangs, orth) = fixture();
+        let mut st = PanlociStats::default();
+        let loci = assemble_loci(&names, &genes, &gangs, &orth, &mut st);
+        let gs = dup_groups_for_species(&loci, "spA");
+        assert_eq!(gs.len(), 1, "只有串联 joint locus 给出种内组");
+        assert_eq!(gs[0].members, vec!["gA0".to_string(), "gA1".to_string()]);
+        assert_eq!(dup_groups_for_species(&loci, "spB").len(), 1);
+        // 同 locus 同物种但两个 seqid、各 1 成员：不构成组
+        let cross = PanLocus {
+            id: 99,
+            members: vec![
+                LocusMember { species: "spA".into(), gene: "x1".into(), seqid: "c1".into(), lo: 1, hi: 2, src: LocusSrc::Orth },
+                LocusMember { species: "spA".into(), gene: "x2".into(), seqid: "c2".into(), lo: 1, hi: 2, src: LocusSrc::Orth },
+                LocusMember { species: "spB".into(), gene: "y1".into(), seqid: "c9".into(), lo: 5, hi: 9, src: LocusSrc::Single },
+            ],
+        };
+        assert!(dup_groups_for_species(std::slice::from_ref(&cross), "spA").is_empty());
+        assert!(dup_groups_for_species(std::slice::from_ref(&cross), "spB").is_empty());
     }
 }

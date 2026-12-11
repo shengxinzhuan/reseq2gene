@@ -475,10 +475,24 @@ pub struct DupAnnotation {
     pub purge_exempt: usize,
     /// `gang_backfill` 填写：(region idx, 基因名) → 从兄弟成员复制的碱基数
     pub copied: FxHashMap<(usize, String), u64>,
+    /// `xspecies_backfill` 填写（仅 pangenome 模式）：(region idx, 基因名) →
+    /// 从同 pan-locus **其它物种**成员画布借来的碱基数。跨物种借来的碱基带分歧，
+    /// manifest `dup_share=xspecies` 如实标注；种内堆回（`copied`）永远优先。
+    pub xfilled: FxHashMap<(usize, String), u64>,
     pub merge: DupMergeStats,
     /// 组内成员在注释/参考里定位不到 region 的个数（名称不符或 seqid 不符）
     pub unresolved_members: usize,
     pub filled: DupBackfillStats,
+    /// `xspecies_backfill` 汇总（仅 pangenome 模式会非零；summary 注入用）。
+    pub xfill_stat: XBackfillStats,
+}
+
+/// `xspecies_backfill` 的每物种汇总。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct XBackfillStats {
+    pub genes_filled: usize,
+    pub filled_bp: u64,
+    pub regions_touched: usize,
 }
 
 /// gang 成员数 ≥2（同 region 内）或跨 region（需要合并画布）都算"应用"。
@@ -847,6 +861,182 @@ pub fn gang_backfill(res: &mut TargetResult) -> DupBackfillStats {
     ann.filled = st.clone();
     stats.covered_bp = regions.iter().map(|r| r.covered).sum();
     st
+}
+
+/// 跨物种堆回（pangenome 模式第三段回填，见 assembly --species）：某成员在本
+/// 物种画布上覆盖不足（< max(100, 体长/2)，即种内堆回也没能救回来）时，在同
+/// pan-locus 的**其它物种**成员里选覆盖最高者为 xproxy，按其 5' 锚定、
+/// strand-aware 地平移，把画布碱基 **只填 N** 地移植进本成员画布。借来的碱基
+/// 带物种间分歧——manifest `dup_share=xspecies` 显式标注，绝不冒充直接证据。
+///
+/// `loci` 为按 locus 数字序、成员按 (物种索引, 基因名) 全序的分组（用
+/// `panloci::group_for_backfill` 构造，保证确定性）；基因名在某物种定位不到
+/// 时跳过不报错（注释版本差异容忍）。返回按物种的堆回统计。
+pub fn xspecies_backfill(
+    targets: &mut [TargetResult],
+    loci: &[(String, Vec<(usize, String)>)],
+) -> Vec<XBackfillStats> {
+    let mut sts = vec![XBackfillStats::default(); targets.len()];
+    let mut touched_sp = vec![false; targets.len()];
+    // 基因名 → (region, region 内序)：首个出现为准（build_regions 保同名唯一）
+    let mut idx: Vec<FxHashMap<String, (usize, usize)>> = Vec::with_capacity(targets.len());
+    for t in targets.iter() {
+        let mut m: FxHashMap<String, (usize, usize)> = FxHashMap::default();
+        for (ri, r) in t.regions.iter().enumerate() {
+            for (gi, g) in r.def.genes.iter().enumerate() {
+                m.entry(g.name.clone()).or_insert((ri, gi));
+            }
+        }
+        idx.push(m);
+    }
+    let coord = |five: i64, strand: char, k: i64| -> i64 {
+        if strand == '-' {
+            five - 1 - k
+        } else {
+            five + k
+        }
+    };
+    let cov_of = |r: &TargetRegion, g: &Gene| -> usize {
+        let len = r.seq.len();
+        let a = (g.start - r.def.start).max(0).min(len as i64) as usize;
+        let b = (g.end - r.def.start).max(0).min(len as i64) as usize;
+        r.seq[a..b].iter().filter(|&&c| c != b'N').count()
+    };
+    for (lid, members) in loci {
+        // 本 locus 全部成员的当前状态（先读后写：donor 集与 receiver 集互斥，
+        // 单趟顺序即确定）
+        let mut es: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+        for (sp, gene) in members {
+            let Some(&(ri, gi)) = idx.get(*sp).and_then(|m| m.get(gene.as_str())) else {
+                continue;
+            };
+            let r = &targets[*sp].regions[ri];
+            let g = &r.def.genes[gi];
+            es.push((*sp, ri, gi, cov_of(r, g), (g.end - g.start).max(1) as usize));
+        }
+        if es.len() < 2 {
+            continue;
+        }
+        for ei in 0..es.len() {
+            let (sp, ri, gi, cov, body) = es[ei];
+            if cov >= 100.max(body / 2) {
+                continue; // 直接证据足够：不借
+            }
+            let mut best: Option<(usize, usize, usize, usize)> = None; // (sp, ri, gi, cov)
+            for &(dsp, dri, dgi, dcov, dbody) in &es {
+                if dsp == sp || dcov < 100.max(dbody / 2) {
+                    continue;
+                }
+                match best {
+                    None => best = Some((dsp, dri, dgi, dcov)),
+                    Some(b) if dcov > b.3 => best = Some((dsp, dri, dgi, dcov)),
+                    _ => {}
+                }
+            }
+            let Some((d_sp, d_ri, d_gi, _)) = best else { continue };
+            // 读段：全部所需数据落为值，结束对画布的借用后再写
+            let (rname, dsts, copied) = {
+                let dr = &targets[d_sp].regions[d_ri];
+                let rt = &targets[sp].regions[ri];
+                let (dg, rg) = (&dr.def.genes[d_gi], &rt.def.genes[gi]);
+                let (d_org, d_len, t_org, t_len) =
+                    (dr.def.start, dr.seq.len(), rt.def.start, rt.seq.len());
+                let d5 = if dg.strand == '-' { dg.end } else { dg.start };
+                let t5 = if rg.strand == '-' { rg.end } else { rg.start };
+                let pbody = (dg.end - dg.start).max(1) as usize;
+                let blen = (rg.end - rg.start).max(0) as usize;
+                let mut dsts: Vec<(usize, u8)> = Vec::new();
+                for k in 0..blen.min(pbody) {
+                    let src = coord(d5, dg.strand, k as i64) - d_org;
+                    let dst = coord(t5, rg.strand, k as i64) - t_org;
+                    if src < 0 || dst < 0 || src as usize >= d_len || dst as usize >= t_len {
+                        continue;
+                    }
+                    let base = dr.seq[src as usize];
+                    if base == b'N' || rt.seq[dst as usize] != b'N' {
+                        continue; // 无共识可借 / 该位已有直接证据
+                    }
+                    dsts.push((dst as usize, base));
+                }
+                let copied = dsts.len() as u64;
+                (rg.name.clone(), dsts, copied)
+            };
+            if copied == 0 {
+                continue;
+            }
+            // 写段
+            {
+                let rmut = &mut targets[sp].regions[ri];
+                for (d, base) in dsts {
+                    rmut.seq[d] = base;
+                }
+                rmut.covered = rmut.seq.iter().filter(|&&b| b != b'N').count() as u64;
+            }
+            let st = &mut sts[sp];
+            st.genes_filled += 1;
+            st.filled_bp += copied;
+            st.regions_touched += 1;
+            touched_sp[sp] = true;
+            let nreg = targets[sp].regions.len();
+            let ann = targets[sp]
+                .dup
+                .get_or_insert_with(|| DupAnnotation {
+                    gang_of_region: vec![Vec::new(); nreg],
+                    ..DupAnnotation::default()
+                });
+            ann.xfilled.insert((ri, rname.clone()), copied);
+            ann.member.insert((ri, rname.clone()));
+            let gangs = &mut ann.gang_of_region[ri];
+            if !gangs.iter().any(|v| v == lid) {
+                gangs.push(lid.clone());
+            }
+        }
+    }
+    for (sp, t) in targets.iter_mut().enumerate() {
+        if touched_sp[sp] {
+            t.stats.covered_bp = t.regions.iter().map(|r| r.covered).sum();
+            if let Some(ann) = t.dup.as_mut() {
+                ann.xfill_stat = sts[sp];
+            }
+        }
+    }
+    sts
+}
+
+/// (region, 基因名) → (dup_share 值, 成员体画布覆盖, 剂量)：与 manifest 行
+/// 同一语义（shared > xspecies > none/direct；非成员 `-`），pan 总表复用。
+pub fn dup_share_of(t: &TargetResult, ri: usize, gene: &str) -> (String, u64, Option<f64>) {
+    let covered = match t.regions[ri].def.genes.iter().find(|g| g.name == gene) {
+        Some(g) => {
+            let r = &t.regions[ri];
+            let len = r.seq.len();
+            let a = (g.start - r.def.start).max(0).min(len as i64) as usize;
+            let b = (g.end - r.def.start).max(0).min(len as i64) as usize;
+            r.seq[a..b].iter().filter(|&&c| c != b'N').count() as u64
+        }
+        None => 0,
+    };
+    let Some(ann) = &t.dup else {
+        return ("-".to_string(), covered, None);
+    };
+    let key = (ri, gene.to_string());
+    let share = if ann.member.contains(&key) {
+        match ann.copied.get(&key) {
+            Some(&c) if c > 0 => "shared",
+            _ => {
+                if ann.xfilled.contains_key(&key) {
+                    "xspecies"
+                } else if covered == 0 {
+                    "none"
+                } else {
+                    "direct"
+                }
+            }
+        }
+    } else {
+        "-"
+    };
+    (share.to_string(), covered, ann.dosage.get(&key).copied())
 }
 
 /// gang 成员剂量估计：成员体上"保留摆放（post-purge primary）contig 的
@@ -2312,9 +2502,11 @@ pub fn write_gene_manifest(
             } else {
                 format!("{}_{}", base_id, *cnt)
             };
-            // --dup-groups 启用时追加四列：所属 gang（逗号连接多个=链式连通）、
+            // --dup-groups 启用时追加四列：所属 gang（--species 模式下来自
+            // pan-locus，值即 locus id；逗号连接多个=链式连通）、
             // 堆回语义（direct=直接证据覆盖 / shared=含兄弟成员借来的共识 /
-            // none=成员但无可用序列 / -=同域非成员（被吸收的邻居基因））、
+            // xspecies=同 pan-locus 跨物种借来的共识（仅 --species 模式，含
+            // 物种间分歧）/ none=成员但无可用序列 / -=同域非成员（被吸收的邻居基因））、
             // dup_hap=携带该成员 primary 摆放的 contig（同一 contig = 同一份
             // 共识来源，即"这份拷贝落在哪个单倍型集"）、dup_dosage=成员体上
             // 保留摆放 cov_mean 的覆盖均值 / λ（样本拷贝数提示；由 dup_dosage()
@@ -2329,7 +2521,9 @@ pub fn write_gene_manifest(
                     match ann.copied.get(&(ri, g.name.clone())) {
                         Some(&c) if c > 0 => "shared",
                         _ => {
-                            if covered == 0 {
+                            if ann.xfilled.contains_key(&(ri, g.name.clone())) {
+                                "xspecies"
+                            } else if covered == 0 {
                                 "none"
                             } else {
                                 "direct"
@@ -2952,6 +3146,8 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
                 "  \"dup_backfill_genes\": {bf_genes},\n",
                 "  \"dup_backfill_bp\": {bf_bp},\n",
                 "  \"dup_purge_exempt_pairs\": {exempt},\n",
+                "  \"dup_xspecies_genes\": {xg},\n",
+                "  \"dup_xspecies_bp\": {xbp},\n",
                 "  \"dup_hap_members\": {nhap}\n"
             ),
             applied = ann.merge.groups_applied,
@@ -2962,6 +3158,8 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
             bf_genes = ann.filled.genes_filled,
             bf_bp = ann.filled.filled_bp,
             exempt = ann.purge_exempt,
+            xg = ann.xfilled.len(),
+            xbp = ann.xfill_stat.filled_bp,
             nhap = ann.hap.len(),
         );
         if let Some(close) = text.rfind("}\n") {
@@ -3703,6 +3901,162 @@ mod tests {
                 assert_eq!(got, b"ACGT"[(k % 4) as usize], "k={k}");
             }
         }
+    }
+
+    fn canvas_region(start: i64, end: i64, genes: Vec<Gene>, seq: Vec<u8>) -> TargetRegion {
+        let covered = seq.iter().filter(|&&b| b != b'N').count() as u64;
+        TargetRegion {
+            def: RegionDef {
+                seqid_idx: 0,
+                start,
+                end,
+                genes,
+            },
+            seq,
+            depth_sum: 0,
+            covered,
+            placements: Vec::new(),
+        }
+    }
+
+    fn painted(len: usize, body: std::ops::Range<i64>, holes: std::ops::Range<i64>) -> Vec<u8> {
+        let mut seq = vec![b'N'; len];
+        for (i, p) in seq[body.start as usize..body.end as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            *p = b"ACGT"[i % 4];
+        }
+        for p in &mut seq[holes.start as usize..holes.end as usize] {
+            *p = b'N';
+        }
+        seq
+    }
+
+    fn xsp_loci() -> Vec<(String, Vec<(usize, String)>)> {
+        vec![("L7".to_string(), vec![(0, "dA".to_string()), (1, "rB".to_string())])]
+    }
+
+    /// 跨物种堆回：donor 在 sp0 画布（原点 0），receiver 在 sp1 画布（原点 500，
+    /// 坐标空间不同）——5' 锚定逐位对齐仍须精确；receiver 侧 annotation 自动补。
+    #[test]
+    fn xspecies_backfill_plus_fills_receiver() {
+        let mut ts = [
+            TargetResult {
+                regions: vec![canvas_region(0, 20_000, vec![gene("c", 1000, 3000, "dA", '+')],
+                    painted(20_000, 1000..3000, 1050..1060))],
+                stats: TargetStats::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+            },
+            TargetResult {
+                regions: vec![canvas_region(500, 20_500, vec![gene("c", 6000, 8000, "rB", '+')],
+                    vec![b'N'; 20_000])],
+                stats: TargetStats::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+            },
+        ];
+        let sts = xspecies_backfill(&mut ts, &xsp_loci());
+        assert_eq!(sts[1].genes_filled, 1);
+        assert_eq!(sts[1].filled_bp, 1990, "donor 的 10 碱基洞不传染");
+        let r = &ts[1].regions[0];
+        for k in 0..2000u64 {
+            let got = r.seq[5500 + k as usize]; // 6000 - 500（本画布原点）
+            if (50..60).contains(&k) {
+                assert_eq!(got, b'N', "k={k}");
+            } else {
+                assert_eq!(got, b"ACGT"[(k % 4) as usize], "k={k}");
+            }
+        }
+        assert_eq!(r.covered, 1990);
+        assert_eq!(ts[1].stats.covered_bp, 1990);
+        let ann = ts[1].dup.as_ref().unwrap();
+        assert_eq!(ann.xfilled.get(&(0, "rB".to_string())), Some(&1990));
+        assert!(ann.member.contains(&(0, "rB".to_string())), "receiver 须进成员集（manifest 出列）");
+        assert_eq!(ann.gang_of_region[0], vec!["L7".to_string()]);
+        assert_eq!(
+            ann.xfill_stat,
+            XBackfillStats { genes_filled: 1, filled_bp: 1990, regions_touched: 1 }
+        );
+        assert!(ts[0].dup.is_none(), "donor 侧不记账");
+    }
+
+    /// receiver 为 minus：按其自身 5'（end-1）反向镜像对齐。
+    #[test]
+    fn xspecies_backfill_minus_receiver_mirrors() {
+        let mut ts = [
+            TargetResult {
+                regions: vec![canvas_region(0, 20_000, vec![gene("c", 1000, 3000, "dA", '+')],
+                    painted(20_000, 1000..3000, 10..10))],
+                stats: TargetStats::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+            },
+            TargetResult {
+                regions: vec![canvas_region(0, 20_000, vec![gene("c", 6000, 8000, "rB", '-')],
+                    vec![b'N'; 20_000])],
+                stats: TargetStats::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+            },
+        ];
+        let sts = xspecies_backfill(&mut ts, &xsp_loci());
+        assert_eq!(sts[1].filled_bp, 2000);
+        let r = &ts[1].regions[0];
+        for k in 0..2000u64 {
+            let got = r.seq[7999 - k as usize]; // rB 5' 端 = end-1
+            assert_eq!(got, b"ACGT"[(k % 4) as usize], "k={k}");
+        }
+    }
+
+    /// receiver 已有直接证据的位置让位；dup_share_of / pan 总表语义一致。
+    #[test]
+    fn xspecies_backfill_respects_direct_evidence_and_manifest_semantics() {
+        let mut ts = [
+            TargetResult {
+                regions: vec![canvas_region(0, 20_000, vec![gene("c", 1000, 3000, "dA", '+')],
+                    painted(20_000, 1000..3000, 10..10))],
+                stats: TargetStats::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+            },
+            TargetResult {
+                regions: vec![canvas_region(0, 20_000, vec![gene("c", 6000, 8000, "rB", '+')],
+                    vec![b'N'; 20_000])],
+                stats: TargetStats::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+            },
+        ];
+        ts[1].regions[0].seq[6000] = b'X'; // receiver 5' 第一位直接证据
+        let sts = xspecies_backfill(&mut ts, &xsp_loci());
+        assert_eq!(sts[1].filled_bp, 1999);
+        assert_eq!(ts[1].regions[0].seq[6000], b'X');
+        assert_eq!(dup_share_of(&ts[1], 0, "rB").0, "xspecies");
+        assert_eq!(dup_share_of(&ts[1], 0, "rB").1, 2000, "1 直接 + 1999 借来");
+        assert_eq!(dup_share_of(&ts[0], 0, "dA").0, "-", "donor 无成员注解：非 dup 世界");
+        // 幂等：再跑一次不重复借（位已非 N）
+        let again = xspecies_backfill(&mut ts, &xsp_loci());
+        assert_eq!(again[1].filled_bp, 0);
     }
 
     /// manifest：dup=None 与默认列完全一致；dup=Some 时追加两列。

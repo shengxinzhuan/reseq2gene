@@ -782,13 +782,15 @@ fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// 基因区提取·B 段：参考/基因装载 → region 构建 → 摆放 → gapfill/局部组装 → dup 堆回。
-/// 不产出任何产物文件（writer 在 `write_target_artifacts`），便于多参考（pangenome）按物种循环。
-struct TargetPhase {
-    res: target::TargetResult,
-    tp: TargetParams,
+/// gang 分组来源：`--dup-groups` 文件 / pan-loci 内联分组（pangenome）/ 无。
+enum Grouping<'a> {
+    None,
+    File(&'a Path),
+    Inline(&'a [reseq_graph::dupscan::DupGroup]),
 }
 
+/// 基因区提取·B 段：参考/基因装载 → region 构建 → 摆放 → gapfill/局部组装 → dup 堆回。
+/// 不产出任何产物文件（writer 在 `write_target_artifacts`），便于多参考（pangenome）按物种循环。
 #[allow(clippy::too_many_arguments)]
 fn run_target_phase(
     cfg: &Config,
@@ -799,7 +801,8 @@ fn run_target_phase(
     t: &mut Instant,
     refs: &[target::RefRecord],
     gff_path: &Path,
-) -> Result<TargetPhase, Box<dyn Error>> {
+    grouping: Grouping<'_>,
+) -> Result<(target::TargetResult, TargetParams), Box<dyn Error>> {
     let genes = target::parse_gff(gff_path)?;
     eprintln!(
         "[reseq2gene] 基因区提取: 参考 {} 条序列, 注释基因 {} 个 (flank ±{} bp)",
@@ -810,11 +813,16 @@ fn run_target_phase(
     let (regions, skipped) = target::build_regions(&genes, refs, cfg.flank);
     let cds = protein::parse_cds(gff_path)?;
     eprintln!("[reseq2gene] CDS 记录 {} 条（蛋白招募）", cds.len());
-    // --dup-groups：把串联/邻位重复的 gene 区并为 gang 域（共识一次，堆回各成员）
-    let (regions, mut dup_ann) = match &cfg.dup_groups {
-        Some(path) => {
-            let groups = reseq_graph::dupscan::read_groups(path)?;
-            let (regs, ann) = target::merge_gang_regions(&regions, &groups, refs);
+    // --dup-groups / pan-loci 内联分组：把串联/邻位重复的 gene 区并为 gang 域
+    // （共识一次，堆回各成员）
+    let groups_opt: Option<Vec<reseq_graph::dupscan::DupGroup>> = match grouping {
+        Grouping::File(path) => Some(reseq_graph::dupscan::read_groups(path)?),
+        Grouping::Inline(gs) => Some(gs.to_vec()),
+        Grouping::None => None,
+    };
+    let (regions, mut dup_ann) = match groups_opt.as_deref() {
+        Some(groups) => {
+            let (regs, ann) = target::merge_gang_regions(&regions, groups, refs);
             eprintln!(
                 "[reseq2gene] dup-groups: {} 组应用（吸收非成员 region {}），region {} → {}，成员定位失败 {}（域级共识 + N-only 堆回）",
                 ann.merge.groups_applied,
@@ -1005,19 +1013,18 @@ fn run_target_phase(
         res.stats.pe_placements,
         skipped
     );
-    Ok(TargetPhase { res, tp })
+    Ok((res, tp))
 }
 
 /// 基因区提取·D 段：全套 target_* 产物 writer（与单物种旧格式一致）。
 fn write_target_artifacts(
     cfg: &Config,
     art: &Artifacts,
-    phase: &TargetPhase,
+    res: &target::TargetResult,
+    tp: &TargetParams,
     refs: &[target::RefRecord],
     unitigs: &[Unitig],
 ) -> Result<(), Box<dyn Error>> {
-    let res = &phase.res;
-    let tp = &phase.tp;
     target::write_region_fasta(&art.target_regions, res, refs)?;
     target::write_gene_fasta(&art.target_genes, res, refs)?;
     target::write_placements(&art.target_placements, res, refs)?;
@@ -1117,6 +1124,113 @@ fn write_target_artifacts(
 }
 
 
+/// assembly --species 驱动（pangenome）：Phase A 一次 → B 逐物种（种内 gang
+/// 取自 pan-loci）→ C 跨物种共识堆回（dup_share=xspecies）→ D 逐物种产物切片
+/// out.<sp>.target_* → 总表 out.pan_locus.tsv。重测序数据只有一份：组装/摆放
+/// 共用，每个参考只是"另一套要映射的基因坐标"。
+fn run_pan_assembly(
+    cfg: &Config,
+    unitigs: &[Unitig],
+    scaf_links: &[ScaffoldLink],
+    cached_reads: Option<&ReadCache>,
+    coverage_peak: f64,
+    t: &mut Instant,
+) -> Result<(), Box<dyn Error>> {
+    use std::collections::HashMap;
+    let names: Vec<String> = cfg.species.iter().map(|s| s.name.clone()).collect();
+    let loci_path = cfg
+        .pan_loci
+        .as_deref()
+        .expect("args 校验：多物种 --species 必带 --pan-loci");
+    let loci = reseq_graph::panloci::read_loci(loci_path, &names)?;
+    let multi = loci
+        .iter()
+        .filter(|l| {
+            let mut sps: Vec<&str> = l.members.iter().map(|m| m.species.as_str()).collect();
+            sps.sort_unstable();
+            sps.dedup();
+            sps.len() > 1
+        })
+        .count();
+    eprintln!(
+        "[reseq2gene] pangenome: {} 参考 ({}), pan-locus {} 个（跨物种 {}）",
+        names.len(),
+        names.join(", "),
+        loci.len(),
+        multi,
+    );
+    let xgroups = reseq_graph::panloci::group_for_backfill(&loci, &names);
+    eprintln!("[reseq2gene] xspecies: 候选跨物种 locus {} 个", xgroups.len());
+    // ---- B：逐物种顺序执行（任一时刻只驻留一个参考基因组）----
+    let mut targets: Vec<target::TargetResult> = Vec::with_capacity(cfg.species.len());
+    let mut tps: Vec<TargetParams> = Vec::with_capacity(cfg.species.len());
+    for sp in &cfg.species {
+        eprintln!("[reseq2gene] ── 物种 {} ──", sp.name);
+        let refs = target::read_reference(&sp.genome)?;
+        let groups = reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name);
+        let grouping = if groups.is_empty() {
+            Grouping::None
+        } else {
+            Grouping::Inline(&groups)
+        };
+        let (mut res, tp) = run_target_phase(
+            cfg, unitigs, scaf_links, cached_reads, coverage_peak, t, &refs, &sp.gff, grouping,
+        )?;
+        if let Some(ann) = res.dup.as_mut() {
+            // merge 内部标号 g{id} 的 id 即 locus 数字号（构造保证）→ 直接改 L{id}，
+            // manifest dup_group 列可溯源到 pan 总表
+            for v in ann.gang_of_region.iter_mut() {
+                for lab in v.iter_mut() {
+                    if let Some(n) = lab.strip_prefix('g').and_then(|x| x.parse::<usize>().ok()) {
+                        *lab = format!("L{n}");
+                    }
+                }
+            }
+        }
+        targets.push(res);
+        tps.push(tp);
+    }
+    // ---- C：跨物种共识堆回（只填 N；借碱基带物种间分歧，xspecies 显式标注）----
+    let xsts = target::xspecies_backfill(&mut targets, &xgroups);
+    if xsts.iter().any(|st| st.genes_filled > 0) {
+        log_stage(t, "xspecies");
+    }
+    for (sp, st) in names.iter().zip(&xsts) {
+        if st.genes_filled > 0 {
+            eprintln!(
+                "[reseq2gene] [{sp}] 跨物种堆回: 借基因={} 填补={} bp regions={}（只填 N，manifest dup_share=xspecies）",
+                st.genes_filled, st.filled_bp, st.regions_touched
+            );
+        }
+    }
+    // ---- D：逐物种产物切片（参考重载入，内存仍是一时刻一个基因组）----
+    let mut gene_ri: Vec<HashMap<String, usize>> = Vec::with_capacity(targets.len());
+    for tg in &targets {
+        let mut m: HashMap<String, usize> = HashMap::new();
+        for (ri, r) in tg.regions.iter().enumerate() {
+            for g in &r.def.genes {
+                m.entry(g.name.clone()).or_insert(ri);
+            }
+        }
+        gene_ri.push(m);
+    }
+    for (si, sp) in cfg.species.iter().enumerate() {
+        let refs = target::read_reference(&sp.genome)?;
+        let stem = std::path::PathBuf::from(format!("{}.{}", cfg.output.display(), sp.name));
+        let art_sp = artifact_paths(&stem)?;
+        write_target_artifacts(cfg, &art_sp, &targets[si], &tps[si], &refs, unitigs)?;
+    }
+    let pan_path = std::path::PathBuf::from(format!("{}.pan_locus.tsv", cfg.output.display()));
+    reseq_graph::panloci::write_pan_locus_tsv(&pan_path, &names, &loci, &|si, m| {
+        match gene_ri.get(si).and_then(|mm| mm.get(&m.gene)) {
+            Some(&ri) => target::dup_share_of(&targets[si], ri, &m.gene),
+            None => ("absent".to_string(), 0, None),
+        }
+    })?;
+    eprintln!("[reseq2gene] → {}", pan_path.display());
+    Ok(())
+}
+
 fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
     // 让 rayon 驱动的阶段（unitig / scaffold / target）也遵守 --cpu。
     let _ = rayon::ThreadPoolBuilder::new()
@@ -1153,9 +1267,22 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
 
     // ---- 7. 参考引导的基因区提取 ----
     // ---- 7. 参考引导的基因区提取 ----
-    if let (Some(ref_path), Some(gff_path)) = (&cfg.reference, &cfg.gff) {
+    if !cfg.species.is_empty() {
+        run_pan_assembly(
+            &cfg,
+            &unitigs,
+            &scaf_links,
+            cached_reads.as_ref(),
+            coverage_peak,
+            &mut t,
+        )?;
+    } else if let (Some(ref_path), Some(gff_path)) = (&cfg.reference, &cfg.gff) {
         let refs = target::read_reference(ref_path)?;
-        let phase = run_target_phase(
+        let grouping = match &cfg.dup_groups {
+            Some(p) => Grouping::File(p.as_path()),
+            None => Grouping::None,
+        };
+        let (res, tp) = run_target_phase(
             &cfg,
             &unitigs,
             &scaf_links,
@@ -1164,8 +1291,9 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
             &mut t,
             &refs,
             gff_path,
+            grouping,
         )?;
-        write_target_artifacts(&cfg, &art, &phase, &refs, &unitigs)?;
+        write_target_artifacts(&cfg, &art, &res, &tp, &refs, &unitigs)?;
     }
 
     // ---- 8. 输出 ----
