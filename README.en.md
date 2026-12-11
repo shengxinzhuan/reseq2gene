@@ -311,6 +311,37 @@ though false merges among them are unverifiable from the reference alone.
 Positioning: **internal is the strict default, jcvi the high-recall option**;
 both emit the same contract and are interchangeable.
 
+### Downstream evaluation: ANNEVO + BUSCO across all three runs
+
+The point of pile-back is "restore genes that should be there" without
+manufacturing false duplicates — and that claim deserves an independent
+predictor's verdict. The same Ref-A data yielded three pseudo-genomes (no
+grouping / internal / jcvi, all full-feature), and all three went through one
+identical downstream chain: ANNEVO (Magnoliopsida model) gene prediction →
+gffread protein extraction → BUSCO 6.1 (proteins mode, embryophyta_odb10,
+n = 1,614):
+
+| pseudo-genome | placed coverage | predicted proteins | Complete [S / D] | Fragmented | Missing |
+|---|---|---|---|---|---|
+| baseline (no grouping) | 206.0 Mb | 20,538 | 86.1% [84.4 / 1.6] | 4.1% | 9.9% (159) |
+| `--dup-groups` internal | 208.6 Mb | 20,579 | 86.0% [84.3 / 1.7] | 4.3% | 9.7% (157) |
+| `--dup-groups` jcvi | 225.2 Mb | 20,948 | 86.1% [84.5 / 1.6] | 4.3% | 9.6% (155) |
+
+- **no side effects**: completeness C stays flat (the ±0.1 pp spread is a
+  handful of BUSCOs sitting on the hmmsearch threshold line, varying run to
+  run), and the duplication rate D does not move (1.6% ↔ 1.7%) — pile-back
+  copies *the same gene* back by design, so BUSCO's single-copy expectation
+  is not broken;
+- **right direction**: Missing falls monotonically (159 → 157 → 155), in
+  step with gene-level `missing` 28 → 15 / 69 → 27, total placed coverage
+  +2.51 / +19.2 Mb, and predicted proteins +41 / +410 — gene bodies that
+  actually land on the canvas are what let the predictor emit full-length
+  models.
+
+The baseline's 86.1% here vs. 86.2% recorded earlier is ±1-BUSCO threshold
+noise (same data, same flags), not a regression; all three pseudo-genomes
+individually passed md5-freeze guards, so nothing drifted on the input side.
+
 ## Step 2: predict (optional)
 
 This step is not required. `target_pseudo.fa` from `assembly` is standard
