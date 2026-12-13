@@ -14,7 +14,7 @@
 //! 契约 `#phase v1`（每行 = 一条有摆放证据的 contig，全序）：
 //! ```text
 //! contig  assignment      ratio  anchors_spA len_spA ...
-//! NODE_3  owner:p.hap1    4.20   38  6100  0  0
+//! NODE_3  owner:spA       4.20   38  6100  0  0
 //! NODE_9  ambig:margin    1.43   22  4100  15 3000
 //! ```
 
@@ -206,7 +206,7 @@ fn sp_hit(cov: u64, span: u64) -> bool {
 }
 
 /// 一个 locus 在分相切片里的系谱判定：每系命中（[`sp_hit`]）的物种数。
-/// 返回 `(每系是否恰好 1, 文本 "P1/2|W1/2")`；无 lineage 标注时返回 (true,"")。
+/// 返回 `(每系是否恰好 1, 判定文本，如 "S1 1of2|S2 1of2")`；无 lineage 标注时返回 (true,"")。
 pub fn lineage_verdict(covered_by_sp: &[bool], lineages: &[(String, Vec<usize>)]) -> (bool, String) {
     let mut ok = true;
     let mut parts = Vec::with_capacity(lineages.len());
