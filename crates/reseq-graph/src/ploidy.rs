@@ -250,7 +250,7 @@ fn homologous(
         lonely_right: false,
         bucket: 0,
     };
-    let vpl = TargetPlacement {
+    let vpl = TargetPlacement { qstart: 0,
         contig: usize::MAX,
         start: s0 as i64,
         len: s1 - s0,
@@ -871,7 +871,7 @@ mod tests {
     }
 
     fn pl(contig: usize, start: i64, len: usize) -> TargetPlacement {
-        TargetPlacement {
+        TargetPlacement { qstart: 0,
             contig,
             start,
             len,

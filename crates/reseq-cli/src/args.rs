@@ -133,6 +133,17 @@ pub struct Config {
     pub ploidy: usize,
     /// 独立等位拷贝的最低剂量（默认 0.6，范围 [0.1,0.9]）。
     pub ploidy_min_dosage: f64,
+    /// 拼接受体蛋白招募通道 `--spliced`：未摆放 contig 交 miniprot 子进程
+    /// 比对（属内批钉死 missing=100% 零摆放——本通道专治种子层全灭）。
+    pub spliced: bool,
+    /// miniprot 可执行文件（裸名查 PATH；含目录按路径）。
+    pub miniprot_bin: String,
+    /// 喂 miniprot 的未摆放 contig 最短长度。
+    pub spliced_min_contig: usize,
+    /// cs 块最短 target 长度。
+    pub spliced_min_block: usize,
+    /// miniprot -G 最大内含子。
+    pub spliced_max_intron: i64,
     pub verbose: bool,
 }
 
@@ -210,6 +221,11 @@ impl Default for Config {
             phase_lineages: Vec::new(),
             ploidy: 0,
             ploidy_min_dosage: 0.6,
+            spliced: false,
+            miniprot_bin: "miniprot".into(),
+            spliced_min_contig: 300,
+            spliced_min_block: 24,
+            spliced_max_intron: 200_000,
             verbose: false,
         }
     }
@@ -587,6 +603,13 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --max-recall       recall-first：多数阈值降到 0.34（未显式指定 majority 时），
                      有覆盖就尽量输出碱基
   --protein-k INT    蛋白招募的氨基酸 k-mer（默认 5；0 关闭蛋白锚定）
+  --spliced          拼接受体蛋白招募（需要 miniprot）：零摆放 contig 交 miniprot
+                     比对，cs 无缺口断块投影——专治属内高分歧下的种子层全灭；
+                     默认关闭，关闭时全部产物逐字节不变
+  --miniprot-bin P   miniprot 可执行文件（默认查 PATH；含目录分隔按路径）
+  --spliced-min-contig INT  喂 miniprot 的最短未摆放 contig（默认 300）
+  --spliced-min-block INT   cs 无缺口块最短长度（默认 24）
+  --spliced-max-intron INT  miniprot -G 最大内含子（默认 200000）
   --fill-gaps       用 reads 共识填补 region 内的 N 缺口（需 reads 输入；
                      只填 N、不覆盖已有 contig 碱基，默认关闭）
   --fill-k INT      补洞锚定 k-mer（默认 0 = 使用 --target-seed-k）
@@ -1142,6 +1165,26 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .map_err(|_| ParseError(format!("--allele-max-cov-frac 需要数值: {v}")))?;
             }
             "--alt-pseudo" => cfg.alt_pseudo = true,
+            "--spliced" => cfg.spliced = true,
+            "--miniprot-bin" => cfg.miniprot_bin = next_val("--miniprot-bin")?,
+            "--spliced-min-contig" => {
+                let v = next_val("--spliced-min-contig")?;
+                cfg.spliced_min_contig = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--spliced-min-contig 需要整数: {v}")))?;
+            }
+            "--spliced-min-block" => {
+                let v = next_val("--spliced-min-block")?;
+                cfg.spliced_min_block = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--spliced-min-block 需要整数: {v}")))?;
+            }
+            "--spliced-max-intron" => {
+                let v = next_val("--spliced-max-intron")?;
+                cfg.spliced_max_intron = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--spliced-max-intron 需要整数: {v}")))?;
+            }
             "--dup-groups" => cfg.dup_groups = Some(PathBuf::from(next_val("--dup-groups")?)),
             "--species" => {
                 let tok = next_val("--species")?;
@@ -1865,6 +1908,39 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
             cfg.ploidy_min_dosage
         )));
     }
+    if cfg.spliced {
+        if cfg.gff.is_none() && cfg.species.is_empty() {
+            return Err(ParseError(
+                "--spliced 需要注释来源：单参考用 --ref+--gff，或 --species NAME=GENOME:GFF".into(),
+            ));
+        }
+        if !(100..=1_000_000).contains(&cfg.spliced_min_contig) {
+            return Err(ParseError(format!(
+                "--spliced-min-contig 必须在 [100,1000000]: {}",
+                cfg.spliced_min_contig
+            )));
+        }
+        if !(6..=100_000).contains(&cfg.spliced_min_block) {
+            return Err(ParseError(format!(
+                "--spliced-min-block 必须在 [6,100000]: {}",
+                cfg.spliced_min_block
+            )));
+        }
+        if !(1_000..=5_000_000).contains(&cfg.spliced_max_intron) {
+            return Err(ParseError(format!(
+                "--spliced-max-intron 必须在 [1000,5000000]: {}",
+                cfg.spliced_max_intron
+            )));
+        }
+    } else if cfg.miniprot_bin != "miniprot"
+        || cfg.spliced_min_contig != 300
+        || cfg.spliced_min_block != 24
+        || cfg.spliced_max_intron != 200_000
+    {
+        return Err(ParseError(
+            "--miniprot-bin/--spliced-min-*/--spliced-max-intron 只在 --spliced 开启时有意义".into(),
+        ));
+    }
     if cfg.phase && cfg.ploidy != 0 {
         return Err(ParseError(
             "--phase（跨画布互斥归属）与 --ploidy（同画布倍性召回）互斥".into(),
@@ -2253,6 +2329,33 @@ mod tests {
         assert!(parse(&["--ref", "r.fa", "--gff", "r.gff", "--phase", "r.fq"]).is_err());
         assert!(parse(&[&two[..], &["--phase", "--phase-margin", "0.5", "r.fq"]].concat()).is_err());
         assert!(parse(&[&two[..], &["--phase", "--phase-margin", "101", "r.fq"]].concat()).is_err());
+    }
+
+    #[test]
+    fn assembly_spliced_rules() {
+        let base = ["--ref", "r.fa", "--gff", "r.gff"];
+        // 默认关闭 + 默认参数
+        let c = parse(&[&base[..], &["reads.fq"]].concat()).unwrap();
+        assert!(!c.spliced);
+        assert_eq!(c.miniprot_bin, "miniprot");
+        assert_eq!(c.spliced_min_contig, 300);
+        // 开关 + 覆写
+        let c = parse(
+            &[&base[..], &["--spliced", "--miniprot-bin", "/opt/bin/miniprot", "--spliced-min-block", "48", "reads.fq"][..]].concat(),
+        )
+        .unwrap();
+        assert!(c.spliced);
+        assert_eq!(c.miniprot_bin, "/opt/bin/miniprot");
+        assert_eq!(c.spliced_min_block, 48);
+        // 伴生参数必须挂靠 --spliced
+        assert!(parse(&[&base[..], &["--spliced-min-block", "48", "reads.fq"][..]].concat()).is_err());
+        assert!(parse(&[&base[..], &["--miniprot-bin", "m", "reads.fq"][..]].concat()).is_err());
+        // 无注释输入无从建查询库 → 拒（单参考要 --gff）
+        assert!(parse(&["--spliced", "r.fq"]).is_err());
+        assert!(parse(&["--ref", "r.fa", "--spliced", "r.fq"]).is_err());
+        // 范围
+        assert!(parse(&[&base[..], &["--spliced", "--spliced-min-block", "3", "reads.fq"][..]].concat()).is_err());
+        assert!(parse(&[&base[..], &["--spliced", "--spliced-max-intron", "999", "reads.fq"][..]].concat()).is_err());
     }
 
     #[test]

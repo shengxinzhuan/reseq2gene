@@ -370,7 +370,7 @@ mod tests {
     fn score_placements_sums_across_regions() {
         // 聚合语义：同一 contig 跨 region 求和（手工拼最小 TargetResult）。
         use crate::target::{PlacementSource, TargetPlacement, TargetRegion};
-        let mk = |contig: usize, anchors: usize, len: usize| TargetPlacement {
+        let mk = |contig: usize, anchors: usize, len: usize| TargetPlacement { qstart: 0,
             contig,
             start: 0,
             len,

@@ -80,6 +80,8 @@ pub struct TargetParams {
     pub polyploid: usize,
     /// PE 链接救援要求的最少一致链接数（默认 2）。
     pub novel_min_links: usize,
+    /// 拼接受体蛋白通道（`--spliced`）；None = 关闭（默认路径逐字节不变）。
+    pub spliced: Option<crate::spliced::SplicedParams>,
 }
 
 impl TargetParams {
@@ -105,6 +107,7 @@ impl TargetParams {
             novel_min_orf_aa: 90,
             novel_min_links: 2,
             polyploid: 0,
+            spliced: None,
         }
     }
 }
@@ -138,6 +141,8 @@ pub enum PlacementSource {
     Dna,
     /// 蛋白（CDS 翻译 + 6 帧）锚定，抗同义/部分非同义突变。
     Protein,
+    /// 拼接受体蛋白比对块（`--spliced`：miniprot cs 断块，见 reseq-graph::spliced）。
+    Spliced,
     /// 由已锚定 contig 的 PE 链接招募。
     Pe,
     /// 无参考同源：仅由 PE 链接定位（物种特有插入/替换）。
@@ -151,6 +156,7 @@ impl PlacementSource {
         match self {
             PlacementSource::Dna => "dna",
             PlacementSource::Protein => "protein",
+            PlacementSource::Spliced => "spliced",
             PlacementSource::Pe => "pe",
             PlacementSource::PeNovel => "pe_novel",
             PlacementSource::Orf => "orf",
@@ -164,6 +170,10 @@ pub struct TargetPlacement {
     /// 在 region 坐标系中的起点（0 = region.start）。
     pub start: i64,
     pub len: usize,
+    /// 投影序列（flip 后）内该摆放覆盖的子区间偏移（默认 0 = 覆盖整条
+    /// contig）。spliced 块摆放记块起点：投影只吃 qstart..qstart+len 切片，
+    /// qstart=0 且 len=全长时与旧行为逐字节等价。
+    pub qstart: usize,
     pub flip: bool,
     pub anchors: usize,
     pub source: PlacementSource,
@@ -225,6 +235,11 @@ pub struct TargetStats {
     pub protein_placements: usize,
     pub pe_placements: usize,
     pub cds_used: usize,
+    // ---- spliced 通道（opt-in；关闭时 JSON 无这些键 = 逐字节不变）----
+    pub spliced_placements: usize,
+    pub spliced_contigs: usize,
+    pub spliced_queries: usize,
+    pub spliced_no_cs: usize,
     // ---- 等位清理 ----
     pub allele_groups: usize,
     pub purged_placements: usize,
@@ -1065,7 +1080,9 @@ pub fn dup_dosage(res: &mut TargetResult, contigs: &[Unitig]) {
         let body = (hi - lo).max(1) as f64;
         let mut sum = 0.0f64;
         for pl in &r.placements {
-            if matches!(pl.source, PlacementSource::Orf) {
+            // Orf 无参考坐标；Spliced 是多块分片投影，剂量口径混用会虚增——
+            // 两条通道都只进摆放/共识，不进 dup 剂量列。
+            if matches!(pl.source, PlacementSource::Orf | PlacementSource::Spliced) {
                 continue;
             }
             let ov = (pl.start + pl.len as i64).min(hi) - pl.start.max(lo);
@@ -1318,7 +1335,7 @@ pub fn extract_targets(
     refs: &[RefRecord],
     regions: Vec<RegionDef>,
     p: &TargetParams,
-) -> TargetResult {
+) -> Result<TargetResult, CommonError> {
     extract_targets_with_links(contigs, refs, regions, &[], &[], p, None)
 }
 
@@ -1340,7 +1357,7 @@ pub fn extract_targets_with_links(
     links: &[ScaffoldLink],
     p: &TargetParams,
     mut dup: Option<&mut DupAnnotation>,
-) -> TargetResult {
+) -> Result<TargetResult, CommonError> {
     let mut placements: Vec<Vec<TargetPlacement>> = vec![Vec::new(); regions.len()];
     // contig → (region, start, flip)：用于 PE 招募时判断邻居是否已放置
     let mut placed: FxHashMap<usize, (usize, i64, bool)> = FxHashMap::default();
@@ -1363,7 +1380,7 @@ pub fn extract_targets_with_links(
         })
         .collect();
     for (ci, rid, start, flip, anchors) in dna_hits {
-        placements[rid].push(TargetPlacement {
+        placements[rid].push(TargetPlacement { qstart: 0,
             contig: ci,
             start,
             len: contigs[ci].seq.len(),
@@ -1399,7 +1416,7 @@ pub fn extract_targets_with_links(
             })
             .collect();
         for (ci, rid, start, flip, anchors) in prot_hits {
-            placements[rid].push(TargetPlacement {
+            placements[rid].push(TargetPlacement { qstart: 0,
                 contig: ci,
                 start,
                 len: contigs[ci].seq.len(),
@@ -1409,6 +1426,29 @@ pub fn extract_targets_with_links(
             });
             placed.insert(ci, (rid, start, flip));
             stats.protein_placements += 1;
+        }
+    }
+
+    // ---- 2b. 拼接受体蛋白锚定（miniprot 子进程；opt-in）----
+    // 只投未摆放 contig：属内批钉死 missing=100% 零摆放，本通道的靶区就是
+    // 种子层全灭的证据真空区；DNA/蛋白/PE 既有摆放一概不动。
+    if let Some(sp) = &p.spliced {
+        let so = crate::spliced::run_spliced(refs, cds, &regions, contigs, &placed, sp)?;
+        stats.spliced_placements = so.pieces.len();
+        stats.spliced_contigs = so.n_contigs_placed;
+        stats.spliced_queries = so.n_queries;
+        stats.spliced_no_cs = so.n_no_cs;
+        for pc in so.pieces {
+            placements[pc.region].push(TargetPlacement {
+                qstart: pc.qstart,
+                contig: pc.contig,
+                start: pc.start,
+                len: pc.len,
+                flip: pc.flip,
+                anchors: (pc.len / 3).max(1),
+                source: PlacementSource::Spliced,
+            });
+            placed.insert(pc.contig, (pc.region, pc.start, pc.flip));
         }
     }
 
@@ -1459,7 +1499,7 @@ pub fn extract_targets_with_links(
                 else {
                     continue;
                 };
-                placements[rid].push(TargetPlacement {
+                placements[rid].push(TargetPlacement { qstart: 0,
                     contig: other,
                     start: start_exact,
                     len: len_other as usize,
@@ -1763,7 +1803,8 @@ pub fn extract_targets_with_links(
                 } else {
                     Cow::Borrowed(&u.seq)
                 };
-                for (i, &b) in s.iter().enumerate() {
+                let seg = &s[pl.qstart..(pl.qstart + pl.len).min(s.len())];
+                for (i, &b) in seg.iter().enumerate() {
                     let rp = pl.start + i as i64;
                     if rp < 0 || rp >= len as i64 {
                         continue;
@@ -1821,7 +1862,7 @@ pub fn extract_targets_with_links(
         .map(|r| (r.def.end - r.def.start).max(0) as u64)
         .sum();
     stats.covered_bp = out.iter().map(|r| r.covered).sum();
-    TargetResult {
+    Ok(TargetResult {
         regions: out,
         stats,
         purge,
@@ -1829,7 +1870,7 @@ pub fn extract_targets_with_links(
         novel_alt,
         novel_groups,
         dup: None,
-    }
+    })
 }
 
 /// 最长无终止密码子阅读框（aa），6 帧。用于"是否像编码序列"的粗筛。
@@ -2472,6 +2513,7 @@ pub fn write_gene_manifest(
             let mut placements = 0usize;
             let mut has_dna = false;
             let mut has_prot = false;
+            let mut has_spliced = false;
             let mut has_pe = false;
             for pl in &r.placements {
                 let ps = pl.start.max(a as i64);
@@ -2481,6 +2523,7 @@ pub fn write_gene_manifest(
                     match pl.source {
                         PlacementSource::Dna => has_dna = true,
                         PlacementSource::Protein => has_prot = true,
+                        PlacementSource::Spliced => has_spliced = true,
                         PlacementSource::Pe | PlacementSource::PeNovel => has_pe = true,
                         PlacementSource::Orf => {}
                     }
@@ -2492,6 +2535,9 @@ pub fn write_gene_manifest(
             }
             if has_prot {
                 sources.push("protein");
+            }
+            if has_spliced {
+                sources.push("spliced");
             }
             if has_pe {
                 sources.push("pe");
@@ -2611,9 +2657,10 @@ fn source_rank(s: PlacementSource) -> u8 {
     match s {
         PlacementSource::Dna => 0,
         PlacementSource::Protein => 1,
-        PlacementSource::Pe => 2,
-        PlacementSource::PeNovel => 3,
-        PlacementSource::Orf => 4,
+        PlacementSource::Spliced => 2,
+        PlacementSource::Pe => 3,
+        PlacementSource::PeNovel => 4,
+        PlacementSource::Orf => 5,
     }
 }
 
@@ -2644,7 +2691,8 @@ fn paint_placement(
     } else {
         Cow::Borrowed(&u.seq)
     };
-    for (i, &b) in s.iter().enumerate() {
+    let seg = &s[pl.qstart..(pl.qstart + pl.len).min(s.len())];
+    for (i, &b) in seg.iter().enumerate() {
         let p = origin + pl.start + i as i64;
         if p < lo || p >= hi {
             continue;
@@ -3172,6 +3220,25 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
             text.insert_str(close, &block);
         }
     }
+    // --spliced 启用时追加通道记账（默认路径 JSON 不变）
+    if p.spliced.is_some() {
+        let block = format!(
+            concat!(
+                ",\n",
+                "  \"spliced_placements\": {pl},\n",
+                "  \"spliced_contigs\": {cg},\n",
+                "  \"spliced_queries\": {q},\n",
+                "  \"spliced_no_cs\": {nc}\n"
+            ),
+            pl = s.spliced_placements,
+            cg = s.spliced_contigs,
+            q = s.spliced_queries,
+            nc = s.spliced_no_cs,
+        );
+        if let Some(close) = text.rfind("}\n") {
+            text.insert_str(close, &block);
+        }
+    }
     text
 }
 
@@ -3289,7 +3356,7 @@ mod tests {
         ];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets(&contigs, &refs, vec![region], &p);
+        let res = extract_targets(&contigs, &refs, vec![region], &p).unwrap();
         assert_eq!(res.regions.len(), 1);
         let r = &res.regions[0];
         assert_eq!(r.placements.len(), 2);
@@ -3327,7 +3394,7 @@ mod tests {
         let contigs = vec![mk(hap_a.clone()), mk(hap_b.clone())];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets(&contigs, &refs, vec![region], &p);
+        let res = extract_targets(&contigs, &refs, vec![region], &p).unwrap();
 
         assert_eq!(res.stats.allele_groups, 1, "{:?}", res.stats);
         assert_eq!(res.stats.purged_placements, 1);
@@ -3367,7 +3434,7 @@ mod tests {
         let contigs = vec![mk(sample.clone())];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets(&contigs, &refs, vec![region], &p);
+        let res = extract_targets(&contigs, &refs, vec![region], &p).unwrap();
         let r = &res.regions[0];
         assert_eq!(r.placements.len(), 1);
         let mut diff = 0;
@@ -3405,7 +3472,7 @@ mod tests {
         ];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets(&contigs, &refs, vec![region], &p);
+        let res = extract_targets(&contigs, &refs, vec![region], &p).unwrap();
 
         let dir = std::env::temp_dir().join(format!("reseq_pseudo_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3475,7 +3542,7 @@ mod tests {
         let contigs = vec![mk(unit)];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets(&contigs, &refs, vec![region], &p);
+        let res = extract_targets(&contigs, &refs, vec![region], &p).unwrap();
         assert_eq!(res.regions[0].placements.len(), 0, "重复拷贝应因歧义被拒绝");
     }
 
@@ -3544,7 +3611,7 @@ mod tests {
         let contigs = vec![mk(sample)];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets_with_links(&contigs, &refs, vec![region], &cds, &[], &p, None);
+        let res = extract_targets_with_links(&contigs, &refs, vec![region], &cds, &[], &p, None).unwrap();
         let r = &res.regions[0];
         assert_eq!(res.stats.dna_placements, 0, "DNA 锚定应失败");
         assert_eq!(res.stats.protein_placements, 1);
@@ -3592,7 +3659,7 @@ mod tests {
         }];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets_with_links(&[a, b.clone()], &refs, vec![region], &[], &links, &p, None);
+        let res = extract_targets_with_links(&[a, b.clone()], &refs, vec![region], &[], &links, &p, None).unwrap();
         let reg = &res.regions[0];
         assert_eq!(res.stats.dna_placements, 1);
         assert_eq!(res.stats.pe_placements, 1, "PE 招募应通过参考坐标校正");
@@ -3655,7 +3722,7 @@ mod tests {
         p.seed_k = 15;
         p.novel_min_len = 100;
         p.novel_min_orf_aa = 0;
-        let res = extract_targets_with_links(&[a, b], &refs, vec![region], &[], &links, &p, None);
+        let res = extract_targets_with_links(&[a, b], &refs, vec![region], &[], &links, &p, None).unwrap();
         assert_eq!(res.stats.dna_placements, 1);
         assert_eq!(res.stats.pe_placements, 0, "不应冒充参考同源 PE 招募");
         assert_eq!(res.stats.novel_pe, 1);
@@ -3686,7 +3753,7 @@ mod tests {
         p.seed_k = 15;
         p.novel_min_len = 200;
         p.novel_min_orf_aa = 90;
-        let res = extract_targets_with_links(&[b], &refs, vec![region], &[], &[], &p, None);
+        let res = extract_targets_with_links(&[b], &refs, vec![region], &[], &[], &p, None).unwrap();
         assert_eq!(res.stats.novel_orf, 1);
         assert_eq!(res.novel[0].contig, 0);
         assert_eq!(res.novel[0].region, None);
@@ -3715,7 +3782,7 @@ mod tests {
         p.seed_k = 15;
         p.novel_min_len = 200;
         p.novel_min_orf_aa = 90;
-        let res = extract_targets_with_links(&[mk(a), mk(b)], &refs, vec![region], &[], &[], &p, None);
+        let res = extract_targets_with_links(&[mk(a), mk(b)], &refs, vec![region], &[], &[], &p, None).unwrap();
         assert_eq!(res.stats.novel_orf, 1);
         assert_eq!(res.novel.len(), 1, "main novel must keep primary only");
         assert_eq!(res.novel_alt.len(), 1, "alt must be split out");
@@ -4113,7 +4180,7 @@ mod tests {
             ann.lambda = 15.0;
         }
         res.regions[0].placements = vec![
-            TargetPlacement {
+            TargetPlacement { qstart: 0,
                 contig: 0,
                 start: 1000,
                 len: 2000,
@@ -4121,7 +4188,7 @@ mod tests {
                 anchors: 5,
                 source: PlacementSource::Dna,
             },
-            TargetPlacement {
+            TargetPlacement { qstart: 0,
                 contig: 1,
                 start: 1050,
                 len: 2000,
@@ -4178,7 +4245,7 @@ mod tests {
         ];
         let mut p = TargetParams::defaults();
         p.seed_k = 15;
-        let res = extract_targets_with_links(&contigs, &refs, regs, &[], &[], &p, Some(&mut ann));
+        let res = extract_targets_with_links(&contigs, &refs, regs, &[], &[], &p, Some(&mut ann)).unwrap();
         assert_eq!(res.regions[0].placements.len(), 2, "两拷贝各自锚定");
         assert_eq!(ann.hap.get(&(0, "gA".to_string())), Some(&0));
         assert_eq!(ann.hap.get(&(0, "gB".to_string())), Some(&1));
@@ -4227,7 +4294,7 @@ mod tests {
             &[],
             &p,
             Some(&mut ann),
-        );
+        ).unwrap();
         assert_eq!(res.regions[0].placements.len(), 2, "两条拷贝都该留住");
         assert_eq!(res.purge.purged.len(), 0, "近同拷贝对不得被当等位删");
         assert!(
@@ -4239,7 +4306,7 @@ mod tests {
         assert_eq!(ann.hap.get(&(0, "gB".to_string())), Some(&1));
 
         // 对照：同一数据、同一 region，不给 dup 注解 → 该对就是会被 purge。
-        let res2 = extract_targets_with_links(&contigs, &refs, regions, &[], &[], &p, None);
+        let res2 = extract_targets_with_links(&contigs, &refs, regions, &[], &[], &p, None).unwrap();
         assert_eq!(res2.regions[0].placements.len(), 1, "对照 purge 掉一条");
         assert_eq!(res2.purge.purged.len(), 1);
         assert_eq!(res2.purge.purged[0].class, allele::PurgeClass::Allelic);

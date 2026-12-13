@@ -16,6 +16,7 @@ use reseq_graph::builder::{build_unitigs, SolidView};
 use reseq_graph::cleanup::{cleanup, CleanupParams};
 use reseq_graph::output;
 use reseq_graph::protein;
+use reseq_graph::spliced;
 use reseq_graph::scaffold::{
     scaffold_contigs, scaffold_from_pair_source, ScaffoldLink, ScaffoldParams, ScaffoldStats,
 };
@@ -802,6 +803,7 @@ fn run_target_phase(
     refs: &[target::RefRecord],
     gff_path: &Path,
     grouping: Grouping<'_>,
+    canvas_tag: Option<&str>,
 ) -> Result<(target::TargetResult, TargetParams), Box<dyn Error>> {
     let genes = target::parse_gff(gff_path)?;
     eprintln!(
@@ -862,6 +864,29 @@ fn run_target_phase(
     tp.novel_rescue = !cfg.no_novel;
     tp.novel_min_len = cfg.novel_min_len;
     tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
+    // G2：拼接受体蛋白通道（miniprot 子进程）——tmpdir/PAF 落盘按画布定向
+    if cfg.spliced {
+        let mut sp = spliced::SplicedParams {
+            bin: cfg.miniprot_bin.clone(),
+            cpu: cfg.cpu.max(1),
+            min_contig: cfg.spliced_min_contig,
+            min_block: cfg.spliced_min_block,
+            max_intron: cfg.spliced_max_intron,
+            ..spliced::SplicedParams::default()
+        };
+        sp.tmpdir = cfg
+            .output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let base = match canvas_tag {
+            Some(tag) => format!("{}.{}", cfg.output.display(), tag),
+            None => cfg.output.display().to_string(),
+        };
+        sp.out_paf = PathBuf::from(format!("{base}.spliced.paf"));
+        tp.spliced = Some(sp);
+    }
     let mut res = target::extract_targets_with_links(
         unitigs,
         refs,
@@ -870,8 +895,17 @@ fn run_target_phase(
         scaf_links,
         &tp,
         dup_ann.as_mut(),
-    );
+    )?;
     res.dup = dup_ann;
+    if let Some(sp) = &tp.spliced {
+        eprintln!(
+            "[reseq2gene] spliced: miniprot 摆放块={} 本通道放置 contig={} 查询库={} 蛋白 PAF→{}",
+            res.stats.spliced_placements,
+            res.stats.spliced_contigs,
+            res.stats.spliced_queries,
+            sp.out_paf.display()
+        );
+    }
     // 剂量列：purge 后的 primary 摆放 cov_mean / λ（摆放不随后续阶段变化）
     target::dup_dosage(&mut res, unitigs);
     res.stats.genes_skipped_unknown_seqid = skipped;
@@ -1305,6 +1339,7 @@ fn run_pan_assembly(
         };
         let (mut res, tp) = run_target_phase(
             cfg, unitigs, scaf_links, cached_reads, coverage_peak, t, &refs, &sp.gff, grouping,
+            Some(&sp.name),
         )?;
         if let Some(ann) = res.dup.as_mut() {
             // merge 内部标号 g{id} 的 id 即 locus 数字号（构造保证）→ 直接改 L{id}，
@@ -1492,6 +1527,7 @@ fn run_pan_assembly(
             };
             let (mut res, tp) = run_target_phase(
                 cfg, &f_unitigs, &f_links, cached_reads, coverage_peak, t, &refs, &sp.gff, grouping,
+                Some(&sp.name),
             )?;
             if let Some(ann) = res.dup.as_mut() {
                 for v in ann.gang_of_region.iter_mut() {
@@ -1602,6 +1638,7 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
             &refs,
             gff_path,
             grouping,
+            None,
         )?;
         write_target_artifacts(&cfg, &art, &res, &tp, &refs, &unitigs)?;
         if cfg.ploidy > 0 {

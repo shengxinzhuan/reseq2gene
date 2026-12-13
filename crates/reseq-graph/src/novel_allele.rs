@@ -136,9 +136,10 @@ fn source_rank(s: PlacementSource) -> u8 {
     match s {
         PlacementSource::Dna => 0,
         PlacementSource::Protein => 1,
-        PlacementSource::Pe => 2,
-        PlacementSource::PeNovel => 3,
-        PlacementSource::Orf => 4,
+        PlacementSource::Spliced => 2,
+        PlacementSource::Pe => 3,
+        PlacementSource::PeNovel => 4,
+        PlacementSource::Orf => 5,
     }
 }
 

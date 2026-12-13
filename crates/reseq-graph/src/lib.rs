@@ -16,6 +16,7 @@ pub mod phase;
 pub mod ploidy;
 pub mod protein;
 pub mod scaffold;
+pub mod spliced;
 pub mod stats;
 pub mod target;
 pub mod types;
