@@ -74,6 +74,10 @@ pub struct TargetParams {
     pub novel_min_len: usize,
     /// ORF 救援所需的最长无终止密码子阅读框（aa，默认 90；0 关闭 ORF 通道）。
     pub novel_min_orf_aa: usize,
+    /// 声明倍性 P（0 = 二倍体语义）。≥3 时 `--ploidy` 召回启用，且 purge 的
+    /// 覆盖门随之重参数化：等位分支可合法携带 1..P−1 份拷贝，二倍体先验
+    /// （单条等位 ≈ λ/2）会误删高剂量真等位（详见 allele::comparable_pair）。
+    pub polyploid: usize,
     /// PE 链接救援要求的最少一致链接数（默认 2）。
     pub novel_min_links: usize,
 }
@@ -100,6 +104,7 @@ impl TargetParams {
             novel_min_len: 200,
             novel_min_orf_aa: 90,
             novel_min_links: 2,
+            polyploid: 0,
         }
     }
 }
@@ -1675,6 +1680,7 @@ pub fn extract_targets_with_links(
             max_shift: p.allele_max_shift,
             coverage_peak: p.sample_coverage_peak,
             max_cov_frac: p.allele_max_cov_frac,
+            polyploid: p.polyploid,
         },
         dup.as_ref().map(|_| &gang_slices[..]),
     );

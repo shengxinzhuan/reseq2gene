@@ -857,6 +857,8 @@ fn run_target_phase(
     tp.allele_max_shift = cfg.allele_max_shift;
     tp.sample_coverage_peak = coverage_peak;
     tp.allele_max_cov_frac = cfg.allele_max_cov_frac;
+    // G1：倍性召回时 purge 覆盖门按 P 重参数化（0 = 二倍体语义，字节不变）。
+    tp.polyploid = cfg.ploidy;
     tp.novel_rescue = !cfg.no_novel;
     tp.novel_min_len = cfg.novel_min_len;
     tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
@@ -1017,6 +1019,88 @@ fn run_target_phase(
 }
 
 /// 基因区提取·D 段：全套 target_* 产物 writer（与单物种旧格式一致）。
+/// G1：`--ploidy P` 位点召回旁路（单参考）。证据 = 幸存摆放 ∪ purge 快照，
+/// 四律判定见 reseq_graph::ploidy 模块注释。旁路语义：`out.target_*` 全套
+/// 共识产物照常先行落盘，本函数只新增 ploidy 表/等位 fasta 两文件并给
+/// summary JSON 注入 ploidy_* 键（条件块制式，默认路径 JSON 不变）。
+fn run_ploidy_single(
+    cfg: &Config,
+    art: &Artifacts,
+    res: &target::TargetResult,
+    refs: &[target::RefRecord],
+    unitigs: &[Unitig],
+    coverage_peak: f64,
+) -> Result<(), Box<dyn Error>> {
+    use reseq_graph::ploidy::{self, PloidyParams, Verdict};
+    let pp = PloidyParams {
+        ploidy: cfg.ploidy,
+        min_dosage: cfg.ploidy_min_dosage,
+        // 体域 = def 收缩 flank（区域由 gene±flank 合并而来；合并区多出的基因间
+        // 段是共线内容，由同源池兜住），侧翼共线性不入剂量。
+        body_shrink: cfg.flank.max(0),
+        ..PloidyParams::default()
+    };
+    // 真参考窗口字节（同源池比对专用；`TargetRegion.seq` 是样本共识不可用）。
+    let refwin = |ri: usize| -> Option<Vec<u8>> {
+        let r = res.regions.get(ri)?;
+        let rec = refs.get(r.def.seqid_idx)?;
+        let a = r.def.start.max(0) as usize;
+        let b = (r.def.end.max(0) as usize).min(rec.seq.len());
+        let win = (r.def.end - r.def.start).max(0) as usize;
+        (b - a >= win).then(|| rec.seq[a..a + win].to_ascii_uppercase())
+    };
+    let (recalls, lam_est) =
+        ploidy::recall_regions(&res.regions, &res.purge, unitigs, &pp, coverage_peak, refwin);
+    let names: Vec<String> = refs.iter().map(|r| r.accession.clone()).collect();
+    let tsv = std::path::PathBuf::from(format!("{}.ploidy.tsv", cfg.output.display()));
+    let fa = std::path::PathBuf::from(format!("{}.ploidy_alleles.fa", cfg.output.display()));
+    let (nrow, nrec) = ploidy::write_ploidy_tsv(&tsv, &names, &res.regions, &recalls, &pp)?;
+    let nfa = ploidy::write_ploidy_alleles(&fa, &names, &res.regions, &recalls)?;
+    let cnt = |v: Verdict| recalls.iter().filter(|r| r.verdict == v).count();
+    eprintln!(
+        "[reseq2gene] ploidy: P={} λ̂={:.1}｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}｜等位序列 {}（表 {} 行）",
+        cfg.ploidy,
+        lam_est,
+        cnt(Verdict::Recalled),
+        cnt(Verdict::Collapsed),
+        cnt(Verdict::Single),
+        cnt(Verdict::LowDepth),
+        cnt(Verdict::Absence),
+        cnt(Verdict::Ambig),
+        nfa,
+        nrow,
+    );
+    if let Ok(js) = std::fs::read_to_string(&art.target_summary) {
+        let block = format!(
+            concat!(
+                ",\n",
+                "  \"ploidy_ploidy\": {p},\n",
+                "  \"ploidy_lambda\": {ce:.2},\n",
+                "  \"ploidy_loci\": {n},\n",
+                "  \"ploidy_recalled\": {r},\n",
+                "  \"ploidy_collapsed\": {c},\n",
+                "  \"ploidy_ambig\": {a},\n",
+                "  \"ploidy_min_dosage\": {md}\n"
+            ),
+            p = cfg.ploidy,
+            ce = lam_est,
+            n = nrow,
+            r = cnt(Verdict::Recalled),
+            c = cnt(Verdict::Collapsed),
+            a = cnt(Verdict::Ambig),
+            md = cfg.ploidy_min_dosage,
+        );
+        if let Some(close) = js.rfind("}\n") {
+            let mut js = js;
+            js.insert_str(close, &block);
+            std::fs::write(&art.target_summary, js)?;
+        }
+    }
+    eprintln!("[reseq2gene] → {} / {}", tsv.display(), fa.display());
+    let _ = nrec;
+    Ok(())
+}
+
 fn write_target_artifacts(
     cfg: &Config,
     art: &Artifacts,
@@ -1422,6 +1506,9 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
             grouping,
         )?;
         write_target_artifacts(&cfg, &art, &res, &tp, &refs, &unitigs)?;
+        if cfg.ploidy > 0 {
+            run_ploidy_single(&cfg, &art, &res, &refs, &unitigs, coverage_peak)?;
+        }
     }
 
     // ---- 8. 输出 ----

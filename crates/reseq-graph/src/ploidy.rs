@@ -12,23 +12,47 @@
 //! 分簇（错配位点计数入账）；比对不可判（窗口不相交或低复杂度）→ 证据上
 //! 无法区分，**合并**并如实记 `fragmented`。
 //!
+//! 体域（body）：深度积分、分簇剂量与共识域都限定在参考基因体
+//! `[def.start+body_shrink, def.end−body_shrink]`（`body_shrink` 即 CLI 的
+//! flank 扩展量）；侧翼共线性与位点拷贝数无关，只用于锚定，不入剂量——
+//! 这是端到端夹具实测暴露的第一课（共线侧翼 4 份全深度，若计入则一切
+//! 位点看起来等深）。体交叠 < `min_overlap_bp` 的摆放按无体证据丢弃。
+//!
+//! 同源共享池（homologous）：体域内与**真参考序列**重叠 ≥ `min_overlap_bp`
+//! 且一致性 ≥ 0.995 的摆放 = 纯合内容（全部拷贝都在参考等位上，或者是参考
+//! 等位本身）。参考窗口字节从 [`RefRecord`] 直取——**绝不能用
+//! `TargetRegion.seq`**：它是摆放列投票的样本共识（杂合块投票不过线即 N，
+//! 真等位臂反而和它逐位一致，把等位臂判成纯合——夹具实测第三课）。它**不参与分簇与合并级联**——共线内容零鉴别力，一旦入簇，
+//! "不可判→合并"铁律会把多态位点的真等位一律塌平（夹具实测第二课）。
+//! 池的剂量读数进 `homol` 列如实展示；池何时就是位点的全部真相（纯合位点
+//! → 单分簇 `collapsed×d`）、何时与分簇读数矛盾（铁律 4 顶出 `ambig`），
+//! 由下面两条联合裁决，池内容不冒充等位。
+//!
 //! 不谎报四律（逐条单测钉死）：
 //! 1. **序列相同不可分**：一致拷贝天然是同一分簇，只出 1 条序列 +
 //!    `collapsed×m` 剂量标注——覆盖证明"有几份"，证明不了"各自长啥样"；
-//! 2. **剂量门槛**：分簇剂量 `d_i = depth_i / c_est` 须 ≥ `min_dosage`
-//!    才计独立拷贝（默认 0.6，对齐多数投票 min_majority 的保守语义）；
-//! 3. **k ≤ P**：独立簇数超声明倍性即与声明矛盾——6 条清楚的分簇 vs P=4
-//!    不会被静默截成 4 条"召回"，而是 `ambig`（深度上界 P+0.5 与铁律 4 的
-//!    整数化和必 ≥ 簇数共同把这种矛盾顶出来；截断代码仅作防御带保留）；
-//! 4. **整数化自洽**：`Σ round(d_i) − round(D) ≥ 2` 判 `ambig`，只进表
-//!    不出序列（分簇剂量互相打架 = 证据不干净，宁缺毋滥）。
+//! 2. **剂量门槛**：分簇剂量 `d_i` = 簇内体域覆盖加权**平均深度 ÷ 单拷贝
+//!    深度**（期望的整数份数）须 ≥ `min_dosage` 才计独立拷贝（默认 0.6，
+//!    对齐多数投票 min_majority 的保守语义）。用平均而非窗口加权和：鉴别
+//!    区只覆盖基因体一部分时，加权和把 2 份拷贝报成零点几份（丢份=谎报的
+//!    另一向）；窗口加权读数保留为 `D` 专司铁律 4 交叉验证；
+//! 3. **k ≤ P**：位点拷贝读数（Σ分簇剂量，纯合位点取池读数）超过 `P+0.5`
+//!    即与声明矛盾 → `ambig`——6 条清楚的分簇 vs P=4 不会被静默截成 4 条
+//!    "召回"（和必 ≥ 簇数，铁律 3/4 共同顶出矛盾；截断代码仅作防御带保留）；
+//! 4. **整数化自洽**：`|Σ round(d_i) + 池补 − round(D)| ≥ 2` 判 `ambig`，只进表
+//!    不出序列。池补 = `round(池) 与 (D−Σround) 取小`：池列与分簇列的交集在
+//!    kmer 层面不可判，池最多补到窗口读数的缺口——交集不重复计（分簇饱和时
+//!    池计 0），独立参考等位不漏计（缺口由池填），补不满仍差 ≥2 = 真有不可见
+//!    拷贝源，判二义不出序列。
 //!
 //! 剂量标尺自校准：二倍体先验（λ/2）在自多倍体样本上系统性低估拷贝数
 //! （直根三倍体的覆盖峰在 3c，按 2D/λ 会得 2≠3），故单拷贝深度
-//! `c_est := q75(有证据位点的深度) / P`——上四分位对缺失（PAV 把中位数往
-//! 下拉）稳健，上凸污染由铁律 3 的 ambig 上界兜住。位点深度
-//! `D = Σ len 加权 cov_mean`（与 `dup_dosage` 同族公式，λ 语义不同已注明）。
-//! 深度不足判 `lowdepth`（q<0.6·P）/`absence`（q<0.25·P），缺失不虚构。
+//! `λ̂ := q75(有证据位点的体域**列均深**) / P`——列均深对覆盖宽度免疫（臂只
+//! 盖分歧块不再拉低标定），上四分位对缺失（PAV 把中位数往下拉）稳健，上凸污染由
+//! 铁律 3 的 ambig 上界兜住。位点窗口读数
+//! `D = 体域列均深 ÷ λ̂`（多等位共列积分天然求和；与 `dup_dosage` 同族同量纲，
+//! λ 为多倍体自校准值已注明）。深度不足判 `lowdepth`（<0.6·P）/`absence`
+//! （<0.25·P），缺失不虚构。
 
 use std::io::Write;
 use std::path::Path;
@@ -55,6 +79,9 @@ pub struct PloidyParams {
     pub min_majority: f64,
     /// 低复杂度门（8-mer 多样性），同 purge；不过门的比对视为不可判。
     pub min_complexity: f64,
+    /// 体域收缩量 = CLI flank 扩展量（0 = 整窗即体域）；深度/剂量/共识只在
+    /// `[start+shrink, end−shrink]` 内计。收缩后体 < 60bp 时退回整窗。
+    pub body_shrink: i64,
 }
 
 impl Default for PloidyParams {
@@ -66,6 +93,7 @@ impl Default for PloidyParams {
             max_shift: 10,
             min_majority: 0.6,
             min_complexity: 0.5,
+            body_shrink: 0,
         }
     }
 }
@@ -79,9 +107,9 @@ pub enum Verdict {
     Collapsed,
     /// 单拷贝。
     Single,
-    /// 位点深度 < 0.6·P·c_est：缺份如实报（PAV/低覆盖不可分）。
+    /// 位点拷贝读数 < 0.6·P：缺份如实报（PAV/低覆盖不可分）。
     LowDepth,
-    /// 位点深度 < 0.25·P·c_est：判缺失，零拷贝。
+    /// 位点拷贝读数 < 0.25·P：判缺失，零拷贝。
     Absence,
     /// 铁律 3/4 触发：只进表不出序列。
     Ambig,
@@ -107,7 +135,7 @@ pub struct AllelePart {
     pub contigs: Vec<usize>,
     /// len 加权覆盖深度合计（原始量纲）。
     pub depth: f64,
-    /// 剂量 d = depth / c_est（期望为整数份数）。
+    /// 剂量 d = 列均深 / λ̂（期望为整数份数）。
     pub dosage: f64,
     /// 与其他分簇的错配位点合计（区分证据量）。
     pub het_sites: usize,
@@ -124,8 +152,11 @@ pub struct LocusRecall {
     pub verdict: Verdict,
     /// 计入召回的等位分簇数（铁律 3 截断后）。
     pub n_alleles: usize,
-    /// 位点总剂量 D / c_est（≈拷贝数）。
+    /// 位点拷贝读数（分簇剂量和；纯合位点 = 同源池读数；无分簇时退回窗口
+    /// 读数 D/λ̂）。
     pub dosage_total: f64,
+    /// 同源共享内容剂量读数（≈拷贝数；池被当作唯一分簇消费时为 0）。
+    pub homol_d: f64,
     /// 保留分簇（剂量降序，A1 = 最高）。
     pub parts: Vec<AllelePart>,
     pub n_direct: usize,
@@ -133,6 +164,7 @@ pub struct LocusRecall {
 }
 
 /// 内部证据项：摆放几何 + 来源类。
+#[derive(Clone)]
 struct Ev {
     pl: TargetPlacement,
     purged: bool,
@@ -149,11 +181,88 @@ fn bidx(b: u8) -> Option<usize> {
     }
 }
 
-/// 摆放与位点窗的交叠长度（region 局部坐标，防出窗部分计深度）。
-fn clip_len(pl: &TargetPlacement, win_len: i64) -> f64 {
-    let lo = pl.start.max(0);
-    let hi = (pl.start + pl.len as i64).min(win_len);
-    (hi - lo).max(0) as f64
+/// 体域（region 局部坐标）：窗口按 `body_shrink` 两端收缩；收缩过度退回整窗。
+/// 体域覆盖列并集长度（调用方负责先裁好区间）。
+fn cov_union(ivs: Vec<(i64, i64)>) -> i64 {
+    let mut ivs = ivs;
+    ivs.sort_unstable();
+    let mut bp: i64 = 0;
+    let mut cur: Option<(i64, i64)> = None;
+    for iv in ivs {
+        match cur {
+            Some((a, b)) if iv.0 <= b => cur = Some((a, b.max(iv.1))),
+            _ => {
+                if let Some((a, b)) = cur {
+                    bp += b - a;
+                }
+                cur = Some(iv);
+            }
+        }
+    }
+    if let Some((a, b)) = cur {
+        bp += b - a;
+    }
+    bp
+}
+
+fn body_span(reg: &TargetRegion, p: &PloidyParams) -> (i64, i64) {
+    let win = reg.def.end - reg.def.start;
+    let s = p.body_shrink.max(0);
+    if win - 2 * s >= p.min_overlap_bp as i64 {
+        (s, win - s)
+    } else {
+        (0, win)
+    }
+}
+
+/// 摆放与体域 [lo,hi) 的交叠长度（region 局部坐标，防出体部分计深度）。
+fn bclip(pl: &TargetPlacement, lo: i64, hi: i64) -> f64 {
+    ((pl.start + pl.len as i64).min(hi) - pl.start.max(lo)).max(0) as f64
+}
+
+/// 摆放与参考窗序列的同源性：体域交叠内平移对齐一致度 ≥0.995 且有效碱基
+/// ≥ `min_overlap_bp` → 纯合内容（所有拷贝都在参考等位上）。
+/// `refwin` = 真参考窗口字节（0 基 = def.start）。注意不是 `TargetRegion.seq`
+/// （那是样本列投票共识，杂合区自我相似会把等位臂误判成纯合）。
+fn homologous(
+    u: &Unitig,
+    pl: &TargetPlacement,
+    refwin: &[u8],
+    lo: i64,
+    hi: i64,
+    p: &PloidyParams,
+) -> bool {
+    if !matches!(pl.source, PlacementSource::Dna) || bclip(pl, lo, hi) < p.min_overlap_bp as f64 {
+        return false;
+    }
+    let s0 = lo.max(0) as usize;
+    let s1 = (hi as usize).min(refwin.len());
+    if s1 <= s0 {
+        return false;
+    }
+    let v = Unitig {
+        seq: refwin[s0..s1].to_vec(),
+        cov_min: 0,
+        cov_mean: 0.0,
+        cov_max: 0,
+        n_kmers: (s1 - s0).saturating_sub(24),
+        lonely_left: false,
+        lonely_right: false,
+        bucket: 0,
+    };
+    let vpl = TargetPlacement {
+        contig: usize::MAX,
+        start: s0 as i64,
+        len: s1 - s0,
+        flip: false,
+        anchors: 0,
+        source: PlacementSource::Dna,
+    };
+    // 参考序列无复杂度概念之外的比对通道：借用同一 pair_identity 制式。
+    match pair_identity(u, pl, &v, &vpl, 0.0, p.min_overlap_bp, 0.0, p.max_shift) {
+        Some((ident, valid, _)) => valid >= p.min_overlap_bp && ident >= 0.995,
+        None => false,
+    }
 }
 
 fn uf_find(uf: &mut [usize], mut x: usize) -> usize {
@@ -200,15 +309,19 @@ fn gather_ev(
     ev
 }
 
-/// 全位点召回。返回 `(逐 region 结果, c_est)`：两遍制——先扫每点深度定
-/// 标尺（q75/P），再逐点分簇判定。`coverage_peak_fallback`：有证据位点
+/// 全位点召回。返回 `(逐 region 结果, λ̂)`：两遍制——先扫每点列均深定
+/// 标尺（q75/P，k-mer 覆盖量纲），再逐点分簇判定。`coverage_peak_fallback`：有证据位点
 /// 少于 3 个时退回 λ/2 先验（λ 未知则 1.0，表内如实低深度）。
+/// `refwin(i)` 提供第 i 个 region 的真参考窗口字节（同源池比对专用；返回
+/// None = 无参考可比，同源池语义关闭）。**不可**用 `regions[i].seq` 代替：
+/// 那是摆放列投票的样本共识，杂合位点上等位臂与它逐位一致会被误判纯合。
 pub fn recall_regions(
     regions: &[TargetRegion],
     purge: &PurgeResult,
     contigs: &[Unitig],
     p: &PloidyParams,
     coverage_peak_fallback: f64,
+    refwin: impl Fn(usize) -> Option<Vec<u8>>,
 ) -> (Vec<LocusRecall>, f64) {
     // purged 按 region 预分组（一次线性扫描）。
     let mut by_region: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
@@ -219,19 +332,29 @@ pub fn recall_regions(
     }
     let refs: Vec<&[usize]> = by_region.iter().map(Vec::as_slice).collect();
 
-    // pass 1：每点深度。
+    // pass 1：每点体域**列均深**（÷证据覆盖列并集，见模块文档铁律 4 注）：
+    // 只覆盖分歧块的位点按全体域折算会系统性低估深度、污染标定。
     let mut depths: Vec<f64> = Vec::with_capacity(regions.len());
     for ri in 0..regions.len() {
         let ev = gather_ev(regions, ri, &refs, purge);
-        let win = regions[ri].def.end - regions[ri].def.start;
-        depths.push(
-            ev.iter()
-                .map(|e| contigs[e.pl.contig].cov_mean * clip_len(&e.pl, win))
-                .sum(),
-        );
+        let (bl, bh) = body_span(&regions[ri], p);
+        let mut total = 0.0f64;
+        let mut ivs: Vec<(i64, i64)> = Vec::new();
+        for e in &ev {
+            let w = bclip(&e.pl, bl, bh);
+            if w < p.min_overlap_bp as f64 {
+                continue;
+            }
+            total += contigs[e.pl.contig].cov_mean * w;
+            ivs.push((e.pl.start.max(bl), (e.pl.start + e.pl.len as i64).min(bh)));
+        }
+        depths.push(match cov_union(ivs) {
+            u if u > 0 => total / u as f64,
+            _ => 0.0,
+        });
     }
     let mut nz: Vec<f64> = depths.iter().copied().filter(|d| *d > 0.0).collect();
-    let c_est = if nz.len() >= 2 {
+    let lam_est = if nz.len() >= 2 {
         nz.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
         // nearest-rank q75：小样本偏上取值，宁高估单拷贝深度（分簇剂量偏小
         // → 少报方向）也不低估（→ 多报方向）。
@@ -247,16 +370,15 @@ pub fn recall_regions(
     let mut out = Vec::with_capacity(regions.len());
     for ri in 0..regions.len() {
         let ev = gather_ev(regions, ri, &refs, purge);
-        let win = regions[ri].def.end - regions[ri].def.start;
-        let mut rec = recall_one(ri, &ev, contigs, win, c_est, p);
+        let rw = refwin(ri);
+        let mut rec = recall_one(ri, &ev, contigs, &regions[ri], rw.as_deref(), lam_est, p);
         // 召回成功后补分簇共识（Recalled 才有序列，口径见 write 侧）。
         if rec.verdict == Verdict::Recalled {
+            let (bl, bh) = body_span(&regions[ri], p);
             let cons: Vec<Option<Vec<u8>>> = rec
                 .parts
                 .iter()
-                .map(|pt| {
-                    Some(part_consensus(pt, &ev, contigs, win, p.min_majority))
-                })
+                .map(|pt| Some(part_consensus(pt, &ev, contigs, bl, bh, p.min_majority)))
                 .collect();
             for (pt, c) in rec.parts.iter_mut().zip(cons) {
                 pt.consensus = c;
@@ -264,19 +386,20 @@ pub fn recall_regions(
         }
         out.push(rec);
     }
-    (out, c_est)
+    (out, lam_est)
 }
 
-/// 分簇列投票共识：只统计该分簇成员摆放，逐列多数否则 N（同主共识制式，
-/// 但**不含 gapfill/local-asm 补洞层**——等位序列只由直接摆放证据投票）。
+/// 分簇列投票共识：只统计该分簇成员摆放，体域内逐列多数否则 N（同主共识
+/// 制式，但**不含 gapfill/local-asm 补洞层**——等位序列只由直接摆放证据投票）。
 fn part_consensus(
     part: &AllelePart,
     ev: &[Ev],
     contigs: &[Unitig],
-    win_len: i64,
+    lo: i64,
+    hi: i64,
     min_majority: f64,
 ) -> Vec<u8> {
-    let len = win_len.max(0) as usize;
+    let len = (hi - lo).max(0) as usize;
     let mut counts: Vec<[u32; 4]> = vec![[0u32; 4]; len];
     for e in ev {
         if !part.contigs.contains(&e.pl.contig) {
@@ -289,8 +412,8 @@ fn part_consensus(
             std::borrow::Cow::Borrowed(&u.seq[..])
         };
         for (i, &b) in s.iter().enumerate() {
-            let rp = e.pl.start + i as i64;
-            if rp < 0 || rp >= win_len {
+            let rp = e.pl.start + i as i64 - lo;
+            if rp < 0 || rp >= len as i64 {
                 continue;
             }
             if let Some(bi) = bidx(b) {
@@ -311,46 +434,113 @@ fn part_consensus(
     seq
 }
 
-/// 单点召回：分簇 → 不可判合并 → 剂量 → 四律判定。
+/// 单点召回：同源池 → 分簇 → 不可判合并 → 剂量 → 四律判定。
 fn recall_one(
     region: usize,
     ev: &[Ev],
     contigs: &[Unitig],
-    win_len: i64,
-    c_est: f64,
+    reg: &TargetRegion,
+    refwin: Option<&[u8]>,
+    lam_cov: f64,
     p: &PloidyParams,
 ) -> LocusRecall {
+    let lam_cov = lam_cov.max(1e-9); // 单拷贝深度（k-mer 覆盖量纲，同 dup_dosage 的 λ）
     let n_direct = ev.iter().filter(|e| !e.purged).count();
     let n_purged = ev.len() - n_direct;
+    let (bl, bh) = body_span(reg, p);
+    // 体域无证据的摆放（体交叠 < min_overlap_bp）：只证明侧翼共线性，对剂量、
+    // 分簇、铁律 4 全部不可用——先丢弃，防止共线碎片把真等位拖进合并级联。
+    let ev: Vec<Ev> = ev
+        .iter()
+        .filter(|e| bclip(&e.pl, bl, bh) >= p.min_overlap_bp as f64)
+        .cloned()
+        .collect();
+    // 窗口读数 D：铁律 4 交叉验证与无分簇位点的兜底读数。分母取证据**实际
+    // 覆盖**的体域列并集而非全体域——等位臂只盖分歧块时按全窗折算会把 4 份
+    // 读成 1 份、铁律 4 全线假阳性（夹具实测第四课）。多等位共列时积分天然
+    // 求和（各等位的 kmer 深度都真实落在同一列），读数 = 列均深 ÷ 单拷贝深。
     let total_depth: f64 = ev
         .iter()
-        .map(|e| contigs[e.pl.contig].cov_mean * clip_len(&e.pl, win_len))
+        .map(|e| contigs[e.pl.contig].cov_mean * bclip(&e.pl, bl, bh))
         .sum();
-    let dosage_total = total_depth / c_est;
-    let empty = |verdict: Verdict| LocusRecall {
+    let mut ivs: Vec<(i64, i64)> = ev
+        .iter()
+        .map(|e| (e.pl.start.max(bl), (e.pl.start + e.pl.len as i64).min(bh)))
+        .filter(|(a, b)| b > a)
+        .collect();
+    ivs.sort_unstable();
+    let mut cov_bp: i64 = 0;
+    let mut cur: Option<(i64, i64)> = None;
+    for iv in ivs {
+        match cur {
+            Some((a, b)) if iv.0 <= b => cur = Some((a, b.max(iv.1))),
+            _ => {
+                if let Some((a, b)) = cur {
+                    cov_bp += b - a;
+                }
+                cur = Some(iv);
+            }
+        }
+    }
+    if let Some((a, b)) = cur {
+        cov_bp += b - a;
+    }
+    let d_win = if cov_bp > 0 {
+        (total_depth / cov_bp as f64) / lam_cov
+    } else {
+        0.0
+    };
+    // ---- 同源池：体域内 ≥60bp 与真参考一致 ≥0.995 → 纯合内容，不入分簇 ----
+    let hom: Vec<bool> = if let Some(rw) = refwin {
+        ev.iter()
+            .map(|e| homologous(&contigs[e.pl.contig], &e.pl, rw, bl, bh, p))
+            .collect()
+    } else {
+        vec![false; ev.len()]
+    };
+    let mut hom_w = 0.0f64;
+    let mut hom_sum = 0.0f64;
+    let mut hom_ids: Vec<usize> = Vec::new();
+    for (i, e) in ev.iter().enumerate() {
+        if hom[i] {
+            let w = bclip(&e.pl, bl, bh);
+            hom_sum += contigs[e.pl.contig].cov_mean * w;
+            hom_w += w;
+            hom_ids.push(e.pl.contig);
+        }
+    }
+    hom_ids.sort_unstable();
+    hom_ids.dedup();
+    let homol_d = if hom_w > 0.0 {
+        hom_sum / hom_w / lam_cov
+    } else {
+        0.0
+    };
+    let pool_present = hom_w > 0.0;
+    let empty = |verdict: Verdict, homol: f64| LocusRecall {
         region,
         verdict,
         n_alleles: 0,
-        dosage_total,
+        dosage_total: d_win,
+        homol_d: homol,
         parts: Vec::new(),
         n_direct,
         n_purged,
     };
-    let expect = p.ploidy as f64 * c_est;
-    if total_depth <= 0.0 || total_depth < 0.25 * expect {
-        return empty(Verdict::Absence);
-    }
-    if dosage_total > p.ploidy as f64 + 0.5 {
-        return empty(Verdict::Ambig); // 铁律 3 上界：深度超声明倍性
-    }
 
-    // ---- 分簇：零错配可比对 → 同簇 ----
+    // ---- 分簇：零错配可比对 → 同簇（同源摆放不参与，见模块文档）----
     let n = ev.len();
     let mut uf: Vec<usize> = (0..n).collect();
     let mut comparable: Vec<(usize, usize)> = Vec::new(); // 成功比对的摆放对
     let mut het_pairs: Vec<(usize, usize, usize)> = Vec::new(); // (i,j,错配数)
     for i in 0..n {
+        if hom[i] {
+            continue;
+        }
         for j in i + 1..n {
+            if hom[j] {
+                continue;
+            }
             let (a, b) = (&ev[i].pl, &ev[j].pl);
             if !(matches!(a.source, PlacementSource::Dna)
                 && matches!(b.source, PlacementSource::Dna))
@@ -378,13 +568,18 @@ fn recall_one(
             }
         }
     }
-    for x in 0..n {
-        uf_find(&mut uf, x);
+    for (x, &is_hom) in hom.iter().enumerate() {
+        if !is_hom {
+            uf_find(&mut uf, x);
+        }
     }
 
     // ---- 组件（含 fragmented 合并标志）----
     let mut comps: Vec<(Vec<usize>, bool)> = Vec::new(); // (members, fragmented)
     for (i, &r) in uf.iter().enumerate() {
+        if hom[i] {
+            continue;
+        }
         match comps.iter_mut().find(|(m, _)| m[0] == r) {
             Some((m, _)) => m.push(i),
             None => comps.push((vec![i], false)),
@@ -418,13 +613,16 @@ fn recall_one(
         comps[ai].1 = true;
     }
 
-    // ---- 剂量 + 跨簇错配计数 ----
+    // ---- 剂量（拷贝份数口径：簇体域加权平均深度 ÷ 单拷贝深度）+ 跨簇错配计数 ----
     let mut parts: Vec<AllelePart> = Vec::new();
     for (members, fragmented) in &comps {
-        let depth: f64 = members
-            .iter()
-            .map(|i| contigs[ev[*i].pl.contig].cov_mean * clip_len(&ev[*i].pl, win_len))
-            .sum();
+        let mut psum = 0.0f64;
+        let mut wsum = 0.0f64;
+        for &i in members {
+            let w = bclip(&ev[i].pl, bl, bh);
+            psum += contigs[ev[i].pl.contig].cov_mean * w;
+            wsum += w;
+        }
         let het_sites: usize = het_pairs
             .iter()
             .filter(|(i, j, _)| {
@@ -436,10 +634,13 @@ fn recall_one(
         let mut ids: Vec<usize> = members.iter().map(|i| ev[*i].pl.contig).collect();
         ids.sort_unstable();
         ids.dedup();
+        // 体交叠为零的摆放不可能在此（<min_overlap_bp 已整体弃证）；兜底记
+        // 0 剂量（无体域证据 = 无从谈份数），由门槛自然出局。
+        let dosage = if wsum > 0.0 { psum / wsum / lam_cov } else { 0.0 };
         parts.push(AllelePart {
             contigs: ids,
-            depth,
-            dosage: depth / c_est,
+            depth: psum,
+            dosage,
             het_sites,
             fragmented: *fragmented,
             consensus: None,
@@ -458,15 +659,45 @@ fn recall_one(
             .then(a.contigs[0].cmp(&b.contigs[0]))
     });
 
+    // 全位点纯合（零鉴别分簇、同源池覆盖全位点）：池即参考等位，单分簇入账。
+    let pool_only = kept.is_empty() && pool_present;
+    if pool_only {
+        kept.push(AllelePart {
+            contigs: hom_ids,
+            depth: hom_sum,
+            dosage: homol_d,
+            het_sites: 0,
+            fragmented: false,
+            consensus: None,
+        });
+    }
+    let d_locus = if !kept.is_empty() {
+        kept.iter().map(|pt| pt.dosage).sum()
+    } else {
+        d_win
+    };
+    let col_hom = if pool_only { 0.0 } else { homol_d };
+    if d_locus < 0.25 * p.ploidy as f64 {
+        return empty(Verdict::Absence, homol_d); // 深度不足声明的四分之一：判缺失
+    }
+    if d_locus > p.ploidy as f64 + 0.5 {
+        return empty(Verdict::Ambig, homol_d); // 铁律 3 上界：读数超声明倍性
+    }
+
     // ---- 判定（铁律 4 用截断前的完整证据集评，截断是呈现层的事）----
-    let mut verdict = if kept.len() >= 2 {
-        let sum_round: f64 = kept.iter().map(|pt| pt.dosage.round().max(0.0)).sum();
-        // 整数化互洽：分簇份数之和 vs 总份数，两个读数差 ≥2 → ambig
-        if (sum_round - dosage_total.round()).abs() >= 2.0 {
-            Verdict::Ambig
-        } else {
-            Verdict::Recalled
-        }
+    // 自洽核对的池入账（夹具实测第五课）：池（纯合列）可能全是分簇拷贝的
+    // 交集（L1：分簇读数已饱和 D，池一份都不另计），也可能含独立参考等位
+    // （L4：分簇读数低于 D 的部分由池补足）。列与拷贝的映射在 kmer 层面
+    // 不可判，取保守形式：池最多补到 D 的缺口，超出即交集、不足即疑缺。
+    let mut sum_round: f64 = kept.iter().map(|pt| pt.dosage.round().max(0.0)).sum();
+    if pool_present {
+        sum_round += homol_d.round().max(0.0).min((d_win.round() - sum_round).max(0.0));
+    }
+    let law4 = !pool_only && (sum_round - d_win.round()).abs() >= 2.0;
+    let mut verdict = if law4 {
+        Verdict::Ambig
+    } else if kept.len() >= 2 {
+        Verdict::Recalled
     } else {
         match kept.first() {
             Some(pt) if pt.dosage > 1.5 => Verdict::Collapsed,
@@ -477,20 +708,21 @@ fn recall_one(
     if matches!(
         verdict,
         Verdict::Recalled | Verdict::Collapsed | Verdict::Single
-    ) && total_depth < 0.6 * expect
+    ) && d_locus < 0.6 * p.ploidy as f64
     {
         verdict = Verdict::LowDepth;
     }
+    if verdict == Verdict::Ambig {
+        return empty(Verdict::Ambig, homol_d);
+    }
     kept.truncate(p.ploidy);
     let n_alleles = kept.len();
-    if verdict == Verdict::Ambig {
-        return empty(Verdict::Ambig);
-    }
     LocusRecall {
         region,
         verdict,
         n_alleles,
-        dosage_total,
+        dosage_total: d_locus,
+        homol_d: col_hom,
         parts: kept,
         n_direct,
         n_purged,
@@ -508,7 +740,10 @@ pub fn write_ploidy_tsv(
     let f = crate::phase::create_with_parent(path)?;
     let mut w = std::io::BufWriter::new(f);
     writeln!(w, "#ploidy v1")?;
-    writeln!(w, "#columns\tregion\tseqid\tstart\tend\tploidy\tn_alleles\tdosage_total\tverdict\thet_sites\talleles\tevidence\tfragmented")?;
+    writeln!(
+        w,
+        "#columns\tregion\tseqid\tstart\tend\tploidy\tn_alleles\tdosage_total\tverdict\thet_sites\talleles\tevidence\tfragmented\thomol"
+    )?;
     let mut n_recalled = 0usize;
     for rec in recalls {
         let r = &regions[rec.region];
@@ -528,7 +763,7 @@ pub fn write_ploidy_tsv(
         n_recalled += (rec.verdict == Verdict::Recalled) as usize;
         writeln!(
             w,
-            "locus{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\tdirect:{}/purged:{}\t{}",
+            "locus{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\tdirect:{}/purged:{}\t{}\t{}",
             rec.region + 1,
             name,
             r.def.start,
@@ -542,6 +777,11 @@ pub fn write_ploidy_tsv(
             rec.n_direct,
             rec.n_purged,
             u8::from(frag),
+            if rec.homol_d > 0.0 {
+                format!("{:.2}", rec.homol_d)
+            } else {
+                "-".to_string()
+            },
         )?;
     }
     w.flush()?;
@@ -637,6 +877,17 @@ mod tests {
         }
     }
 
+    fn region_with_seq(
+        start: i64,
+        end: i64,
+        placements: Vec<TargetPlacement>,
+        seq: Vec<u8>,
+    ) -> TargetRegion {
+        let mut r = region(start, end, placements);
+        r.seq = seq;
+        r
+    }
+
     /// 确定性 xorshift 伪随机"编码风"序列（保证 8-mer 复杂度过门）。
     fn seq_of(seed: u64, len: usize) -> Vec<u8> {
         const A: [u8; 4] = [b'A', b'C', b'G', b'T'];
@@ -672,8 +923,8 @@ mod tests {
         }
     }
 
-    /// 单点召回测试桥：注入固定 c_est（剂量单位 = cov×bp，标定单位一致）。
-    fn one(contigs: &[Unitig], mut reg: TargetRegion, c_est: f64, p: &PloidyParams) -> LocusRecall {
+    /// 单点召回测试桥：注入固定 λ_cov（单拷贝列均深，k-mer 覆盖量纲）。
+    fn one(contigs: &[Unitig], mut reg: TargetRegion, lam_cov: f64, p: &PloidyParams) -> LocusRecall {
         reg.placements.sort_by_key(|x| (x.start, std::cmp::Reverse(x.len), x.contig));
         let ev: Vec<Ev> = reg
             .placements
@@ -683,19 +934,123 @@ mod tests {
                 purged: false,
             })
             .collect();
-        recall_one(0, &ev, contigs, reg.def.end - reg.def.start, c_est, p)
+        recall_one(0, &ev, contigs, &reg, (!reg.seq.is_empty()).then_some(reg.seq.as_slice()), lam_cov, p)
+    }
+
+    #[test]
+    fn homologous_flank_does_not_collapse_alleles() {
+        // 夹具实测第一课：共线侧翼/纯合主体（同源）若进分簇级联，两真等位必被
+        // "不可判→合并"塌成 collapsed×k。v2：同源摆放入池不入簇 → 位点如实 recalled×2。
+        // λ_cov=1.0，体域=全窗（shrink 0）。
+        let refseq = seq_of(7, 300);
+        let a = mutate(&refseq, &[50, 80, 110]);
+        let b = mutate(&refseq, &[60, 90, 120]);
+        // 块外共线两条（[0,80)、[220,300) 各 80bp）= 同源内容（2 份）；
+        // 块内两条等位摆放（各 1 份）。
+        let mut r = region(
+            0,
+            300,
+            vec![pl(0, 0, 80), pl(3, 220, 80), pl(1, 80, 140), pl(2, 80, 140)],
+        );
+        r.seq = refseq.clone();
+        let c = [
+            unitig(&refseq[..80], 2.0),
+            unitig(&a[80..220], 1.0),
+            unitig(&b[80..220], 1.0),
+            unitig(&refseq[220..], 2.0),
+        ];
+        let rec = one(&c, r, 1.0, &params(4));
+        // λ_cov=1.0：等位剂量 = 列均深 1.0 ÷ 1.0 = 每簇 1 份。
+        assert_eq!(rec.verdict, Verdict::LowDepth, "{:?}", rec.verdict);
+        // 2 份等位各 1 拷贝 = 2/4 → 缺份降 lowdepth；两分簇独立保持（绝不因共线
+        // 内容被级联合并成 collapsed×4 谎报）；共线内容如实记 homol=2.00。
+        assert_eq!(rec.n_alleles, 2, "{:?}", rec.parts);
+        assert!(rec.parts.iter().all(|pt| (pt.dosage - 1.0).abs() < 1e-6), "{:?}", rec.parts);
+        assert!(!rec.parts.iter().any(|pt| pt.fragmented), "等位不得被级联拖并");
+        assert!((rec.homol_d - 2.0).abs() < 1e-6, "{:.3}", rec.homol_d);
+    }
+
+    #[test]
+    fn homologous_pool_reported_but_never_counted_as_allele() {
+        // 同源（== 参考）摆放只进 homol 列：n_alleles 不含它（它可能是交集，
+        // 铁律 1 禁止把它冒充成独立拷贝）。
+        let refseq = seq_of(9, 300);
+        let alt = mutate(&refseq, &[50, 120, 260]);
+        let r = region_with_seq(0, 300, vec![pl(0, 0, 300), pl(1, 0, 300)], refseq.clone());
+        let c = [unitig(&refseq, 1.0), unitig(&alt, 2.0)];
+        let rec = one(&c, r, 1.0, &params(4));
+        // alt 2 份 vs 同源 1 份：分簇读数 Σ=2，窗口读数 D=(1×300+2×300)/300=3，
+        // |2−3|=1 不触发铁律 4；2 < 0.6×4 → lowdepth，池如实 1.00 入账。
+        assert_eq!(rec.verdict, Verdict::LowDepth);
+        assert_eq!(rec.n_alleles, 1, "{:?}", rec.parts);
+        assert!((rec.homol_d - 1.0).abs() < 1e-6, "{:.3}", rec.homol_d);
+    }
+
+    #[test]
+    fn homologous_only_locus_collapses_honestly() {
+        // 全位点纯合 4 份（参考即等位）：零鉴别证据 → collapsed×4，序列不外发。
+        let refseq = seq_of(11, 300);
+        let r = region_with_seq(0, 300, vec![pl(0, 0, 300)], refseq.clone());
+        let c = [unitig(&refseq, 4.0)];
+        let rec = one(&c, r, 1.0, &params(4));
+        assert_eq!(rec.verdict, Verdict::Collapsed);
+        assert_eq!(rec.n_alleles, 1);
+        assert!((rec.dosage_total - 4.0).abs() < 1e-6, "{:.3}", rec.dosage_total);
+        assert_eq!(rec.homol_d, 0.0, "池被消费为唯一分簇时 homol 列置空不双计");
+    }
+
+    #[test]
+    fn body_shrink_excludes_flank_coverage_from_dosage() {
+        // 夹具实测第二课：flank 共线区 4 份全深度不得计入位点剂量。
+        // 体域 = [1000,2000)（shrink 1000，窗 3000），侧翼两条同源摆放 cov 4.0 各占 1000bp。
+        let refseq = seq_of(13, 3000);
+        // 20 个错配（ident 0.98 < 0.995）→ 真等位不是同源内容。
+        let body_alt = mutate(
+            &refseq[1000..2000],
+            &[50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 990],
+        );
+        let mut r = region(
+            0,
+            3000,
+            vec![
+                pl(0, 0, 1000),        // 左 flank（同源）
+                pl(1, 2000, 1000),     // 右 flank（同源）
+                pl(2, 1000, 1000),     // 体域 alt 单拷贝
+            ],
+        );
+        r.seq = refseq.clone();
+        let c = [
+            unitig(&refseq[..1000], 16.0),
+            unitig(&refseq[2000..], 16.0),
+            unitig(&body_alt, 4.0),
+        ];
+        let rec = one(
+            &c,
+            r,
+            4.0, // λ_cov = 单拷贝列均深（4.0 cov）
+            &PloidyParams {
+                ploidy: 4,
+                body_shrink: 1000,
+                ..Default::default()
+            },
+        );
+        // flank 两份 4.0 cov 若入池/入剂量：d_win≈12 → absence 界以上一片繁荣假象。
+        // v2：体域交叠为 0 → 证据丢弃；体域唯一读数 = alt 1 份 → lowdepth（缺 3 份如实）。
+        assert_eq!(rec.verdict, Verdict::LowDepth, "{:?}", rec.verdict);
+        assert!((rec.dosage_total - 1.0).abs() < 1e-6, "{:.3}", rec.dosage_total);
+        assert_eq!(rec.homol_d, 0.0);
     }
 
     #[test]
     fn recalled_two_equal_alleles() {
-        // P=4 双等位 2:2（cov 2.0 各 = 每簇 2 份，c_est=300=1 份深度）。
+        // P=4 双等位 2:2（cov 2.0 各 = 每簇 2 份，λ_cov=1.0）。
         let base = seq_of(7, 300);
         let alt = mutate(&base, &[50, 120, 260]);
         let c = [unitig(&base, 2.0), unitig(&alt, 2.0)];
         let rec = one(
             &c,
             region(0, 300, vec![pl(0, 0, 300), pl(1, 0, 300)]),
-            300.0,
+            1.0,
             &params(4),
         );
         assert_eq!(rec.verdict, Verdict::Recalled);
@@ -709,7 +1064,7 @@ mod tests {
         // 铁律 1：纯合位点 = 一条覆盖 P 份的 contig（cov 4.0，单摆放）。
         let base = seq_of(11, 300);
         let c = [unitig(&base, 4.0)];
-        let rec = one(&c, region(0, 300, vec![pl(0, 0, 300)]), 300.0, &params(4));
+        let rec = one(&c, region(0, 300, vec![pl(0, 0, 300)]), 1.0, &params(4));
         assert_eq!(rec.verdict, Verdict::Collapsed);
         assert_eq!(rec.n_alleles, 1);
         assert!((rec.parts[0].dosage - 4.0).abs() < 0.01);
@@ -717,7 +1072,7 @@ mod tests {
 
     #[test]
     fn subthreshold_partition_rejected() {
-        // 铁律 2：0.4 份噪声簇不独立入账（c_est=150）。
+        // 铁律 2：0.4 份噪声簇不独立入账（λ_cov=0.5）。
         let base = seq_of(13, 300);
         let noise_pos: Vec<usize> = (10..70).collect();
         let noise = mutate(&base, &noise_pos);
@@ -725,7 +1080,7 @@ mod tests {
         let rec = one(
             &c,
             region(0, 300, vec![pl(0, 0, 300), pl(1, 0, 300)]),
-            150.0,
+            0.5,
             &params(4),
         );
         assert_eq!(rec.n_alleles, 1);
@@ -744,7 +1099,7 @@ mod tests {
             c.push(unitig(&mutate(&base, &pos), 0.7));
             pls.push(pl(i, 0, 400));
         }
-        let rec = one(&c, region(0, 400, pls), 280.0, &params(4));
+        let rec = one(&c, region(0, 400, pls), 0.7, &params(4));
         assert_eq!(rec.verdict, Verdict::Ambig);
         assert_eq!(rec.n_alleles, 0);
         // 同一证据声明 P=6 → 自洽 recalled×6。
@@ -755,7 +1110,7 @@ mod tests {
                 400,
                 (0..6).map(|i| pl(i, 0, 400)).collect(),
             ),
-            280.0,
+            0.7,
             &params(6),
         );
         assert_eq!(rec6.verdict, Verdict::Recalled);
@@ -773,7 +1128,7 @@ mod tests {
             c.push(unitig(&mutate(&base, &pos), 1.4));
             pls.push(pl(i, 0, 400));
         }
-        let rec = one(&c, region(0, 400, pls), 400.0, &params(6));
+        let rec = one(&c, region(0, 400, pls), 1.0, &params(6));
         assert_eq!(rec.verdict, Verdict::Ambig);
         assert_eq!(rec.n_alleles, 0);
     }
@@ -783,7 +1138,7 @@ mod tests {
         // 铁律 3 上界对偶：深度 5.3 份 vs 声明 P=4（+0.5 线）→ ambig。
         let base = seq_of(21, 300);
         let c = [unitig(&base, 5.3)];
-        let rec = one(&c, region(0, 300, vec![pl(0, 0, 300)]), 300.0, &params(4));
+        let rec = one(&c, region(0, 300, vec![pl(0, 0, 300)]), 1.0, &params(4));
         assert_eq!(rec.verdict, Verdict::Ambig);
     }
 
@@ -796,7 +1151,7 @@ mod tests {
         let rec = one(
             &c,
             region(0, 300, vec![pl(0, 0, 300), pl(1, 0, 300)]),
-            300.0,
+            1.0,
             &params(4),
         );
         assert_eq!(rec.verdict, Verdict::Recalled);
@@ -808,14 +1163,14 @@ mod tests {
     fn empty_absent_and_lowdepth_honest() {
         let c = [unitig(&seq_of(29, 300), 1.0)];
         // 零摆放 → absence。
-        let r0 = one(&c, region(0, 300, Vec::new()), 300.0, &params(4));
+        let r0 = one(&c, region(0, 300, Vec::new()), 1.0, &params(4));
         assert_eq!(r0.verdict, Verdict::Absence);
         // 深度 <0.25·P·c → absence（P=4，cov0.5·300=150 <300·… 0.25·1200=300）。
         let cl = [unitig(&seq_of(31, 300), 0.5)];
-        let r1 = one(&cl, region(0, 300, vec![pl(0, 0, 300)]), 300.0, &params(4));
+        let r1 = one(&cl, region(0, 300, vec![pl(0, 0, 300)]), 1.0, &params(4));
         assert_eq!(r1.verdict, Verdict::Absence);
         // 单拷贝位点（声明 P=4）：1 份 = 缺 3 份 → lowdepth 如实降级。
-        let r2 = one(&c, region(0, 300, vec![pl(0, 0, 300)]), 300.0, &params(4));
+        let r2 = one(&c, region(0, 300, vec![pl(0, 0, 300)]), 1.0, &params(4));
         assert_eq!(r2.verdict, Verdict::LowDepth);
         assert!((r2.dosage_total - 1.0).abs() < 0.01);
     }
@@ -830,7 +1185,7 @@ mod tests {
         let rec = one(
             &c,
             region(0, 300, vec![pl(0, 0, 150), pl(1, 150, 150)]),
-            300.0,
+            1.0,
             &params(4),
         );
         assert_eq!(rec.n_alleles, 1);
@@ -854,7 +1209,8 @@ mod tests {
                 purged: true,
             },
         ];
-        let rec = recall_one(0, &ev, &c, 300, 300.0, &params(4));
+        let reg = region(0, 300, Vec::new());
+        let rec = recall_one(0, &ev, &c, &reg, None, 1.0, &params(4));
         assert_eq!(rec.verdict, Verdict::Recalled);
         assert_eq!(rec.n_purged, 1);
         assert_eq!(rec.n_direct, 1);
@@ -868,7 +1224,8 @@ mod tests {
         let y = mutate(&base, &[200]);
         let c = [unitig(&x, 2.5), unitig(&y, 1.5)];
         let run = |order: [Ev; 2]| {
-            let r = recall_one(0, &order, &c, 300, 300.0, &params(4));
+            let reg = region(0, 300, Vec::new());
+            let r = recall_one(0, &order, &c, &reg, None, 1.0, &params(4));
             (
                 r.verdict,
                 r.n_alleles,
@@ -916,9 +1273,9 @@ mod tests {
             }],
             ..PurgeResult::default()
         };
-        let (recalls, c_est) = recall_regions(&regions, &purge, &c, &params(4), 0.0);
-        // 两有位点深度均 1200 → q75=1200 → c_est=300。
-        assert!((c_est - 300.0).abs() < 0.01);
+        let (recalls, lam_est) = recall_regions(&regions, &purge, &c, &params(4), 0.0, |_| None);
+        // 两有位点列均深均 4.0（4 份 ×λ1） → q75=4.0 → λ̂=1.0。
+        assert!((lam_est - 1.0).abs() < 0.01);
         assert_eq!(recalls[0].verdict, Verdict::Recalled);
         assert_eq!(recalls[0].parts.len(), 2);
         assert!(recalls[0].parts.iter().all(|pt| pt.consensus.is_some()));

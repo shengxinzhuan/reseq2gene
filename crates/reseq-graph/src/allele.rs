@@ -119,7 +119,11 @@ pub struct AlleleParams {
     pub coverage_peak: f64,
     /// 等位 contig 的覆盖度上限 = λ × 该比例。二倍体单条等位约为 λ/2，
     /// 取 0.7 既容忍共享侧翼造成的抬高，又排除全深度的旁系同源/重复拷贝。
+    /// `polyploid ≥ 3`（`--ploidy`）时该上限乘 (P−0.5)、覆盖比上限乘
+    /// max(3, P−0.5)：自多倍体的等位分支合法携带 1..P−1 份拷贝，二倍体先验
+    /// 会把高剂量真等位当"全深度旁系"误删。0 = 二倍体语义（默认，字节不变）。
     pub max_cov_frac: f64,
+    pub polyploid: usize,
 }
 
 impl Default for AlleleParams {
@@ -133,6 +137,7 @@ impl Default for AlleleParams {
             max_shift: 10,
             coverage_peak: 0.0,
             max_cov_frac: 0.70,
+            polyploid: 0,
         }
     }
 }
@@ -197,8 +202,23 @@ fn comparable_pair(
     }
     let ca = contigs[a.contig].cov_mean;
     let cb = contigs[b.contig].cov_mean;
+    // `--ploidy P`（polyploid ≥ 3）重参数化：等位分支合法携带 1..P−1 份拷贝
+    // （深度 m·λ/2），二倍体先验上限 λ/2×1.4 会把高剂量真等位当"全深度旁系"
+    // 误删；P 份全纯合属剂量 P、由 purged 快照全量可见，召回不误计。
+    // polyploid = 0 时公式逐字节退回 `max_cov_frac` / 比值 3.0（默认路径不变）。
+    let polyploid = p.polyploid.max(3);
+    let cov_frac = if p.polyploid >= 3 {
+        p.max_cov_frac * (polyploid as f64 - 0.5)
+    } else {
+        p.max_cov_frac
+    };
+    let ratio_lim = if p.polyploid >= 3 {
+        (polyploid as f64 - 0.5).max(3.0)
+    } else {
+        3.0
+    };
     if p.coverage_peak > 0.0 {
-        let lim = p.coverage_peak * p.max_cov_frac;
+        let lim = p.coverage_peak * cov_frac;
         // 全深度 contig 是主干/旁系同源，不是单条等位。
         if ca > lim || cb > lim {
             return false;
@@ -207,7 +227,7 @@ fn comparable_pair(
     if ca > 0.0 && cb > 0.0 {
         let hi = ca.max(cb);
         let lo = ca.min(cb);
-        if hi / lo > 3.0 {
+        if hi / lo > ratio_lim {
             return false;
         }
     }
@@ -732,6 +752,42 @@ mod tests {
 
     fn mutate(seq: &mut [u8], pos: usize) {
         seq[pos] = OTHER[b"ACGT".iter().position(|&b| b == seq[pos]).unwrap()];
+    }
+
+    #[test]
+    fn polyploid_pair_coverage_gate_scales_with_ploidy() {
+        // comparable_pair 的二倍体覆盖门随 --ploidy 重参数化：
+        // 自四倍体的 3.5:1 等位剂量对（3 份塌缩 vs 1 份）合法。
+        let a = rand_seq(1500, 31);
+        let mut b = a.clone();
+        mutate(&mut b, 700);
+        mutate(&mut b, 900);
+        let mut ca = unitig(a);
+        let mut cb = unitig(b);
+        ca.cov_mean = 7.0;
+        cb.cov_mean = 2.0;
+        let contigs = vec![ca, cb];
+        let mut params = AlleleParams {
+            coverage_peak: 4.0,
+            max_cov_frac: 0.7,
+            polyploid: 4,
+            ..AlleleParams::default()
+        };
+        let pair_ok = comparable_pair(
+            &contigs,
+            &dna(0, 250, 1500),
+            &dna(1, 250, 1500),
+            &params,
+        );
+        assert!(pair_ok, "3.5:1 剂量对应被 polyploid=4 门接受");
+        // 同覆盖对回到二倍体语义：比值 3.5 > 3 被拒（默认行为不变）。
+        params.polyploid = 0;
+        assert!(!comparable_pair(
+            &contigs,
+            &dna(0, 250, 1500),
+            &dna(1, 250, 1500),
+            &params,
+        ));
     }
 
     #[test]

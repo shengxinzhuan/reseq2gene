@@ -128,6 +128,11 @@ pub struct Config {
     /// 系谱标注（分相 QC 用）：`NAME=sp1,sp2` 可重复；F1 先验 = 每 locus
     /// 每系恰好命中 1 个单倍型。
     pub phase_lineages: Vec<(String, Vec<String>)>,
+    /// 多倍体位点召回 `--ploidy P`（0 = 关；3–16）：按声明倍性召回等位拷贝，
+    /// 不谎报四律见 reseq-graph::ploidy。与 --phase 互斥（机制正交）。
+    pub ploidy: usize,
+    /// 独立等位拷贝的最低剂量（默认 0.6，范围 [0.1,0.9]）。
+    pub ploidy_min_dosage: f64,
     pub verbose: bool,
 }
 
@@ -203,6 +208,8 @@ impl Default for Config {
             phase: false,
             phase_margin: 2.0,
             phase_lineages: Vec::new(),
+            ploidy: 0,
+            ploidy_min_dosage: 0.6,
             verbose: false,
         }
     }
@@ -632,6 +639,12 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --phase-lineages NAME=sp1,sp2
                      系谱标注（可重复）：F1 QC 用，先验 = 每 locus 每系恰好
                      命中 1 个单倍型；判定写入 out.phase_locus.tsv lineage 列
+  --ploidy P         多倍体位点召回（3–16，与 --phase 互斥）：按声明倍性给每个
+                     位点召回等位拷贝并估剂量；不谎报四律——序列相同只出 1 条
+                     +collapsed×m，证据不足宁缺毋滥；产 out.ploidy.tsv（#ploidy
+                     v1）+ out.ploidy_alleles.fa（仅 recalled 位点出序列）
+  --ploidy-min-dosage F
+                     独立拷贝最低剂量（默认 0.6，范围 [0.1,0.9]）
   --version          显示版本
   -v, --verbose      详细日志
 ";
@@ -1147,6 +1160,18 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             "--phase-lineages" => {
                 let tok = next_val("--phase-lineages")?;
                 cfg.phase_lineages.push(parse_phase_lineage(&tok)?);
+            }
+            "--ploidy" => {
+                let v = next_val("--ploidy")?;
+                cfg.ploidy = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--ploidy 需要 3–16 的整数: {v}")))?;
+            }
+            "--ploidy-min-dosage" => {
+                let v = next_val("--ploidy-min-dosage")?;
+                cfg.ploidy_min_dosage = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--ploidy-min-dosage 需要数值: {v}")))?;
             }
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
@@ -1827,6 +1852,35 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     if !cfg.phase_margin.is_finite() || cfg.phase_margin < 1.0 || cfg.phase_margin > 100.0 {
         return Err(ParseError(format!("--phase-margin 必须在 [1,100]: {}", cfg.phase_margin)));
     }
+    // --ploidy：倍性召回（范围 / 配套选项挂靠 / 与 --phase 互斥 / 参考形态）。
+    if cfg.ploidy != 0 && !(3..=16).contains(&cfg.ploidy) {
+        return Err(ParseError(format!(
+            "--ploidy 必须在 [3,16]（二倍体即默认管线）: {}",
+            cfg.ploidy
+        )));
+    }
+    if !cfg.ploidy_min_dosage.is_finite() || !(0.1..=0.9).contains(&cfg.ploidy_min_dosage) {
+        return Err(ParseError(format!(
+            "--ploidy-min-dosage 必须在 [0.1,0.9]: {}",
+            cfg.ploidy_min_dosage
+        )));
+    }
+    if cfg.phase && cfg.ploidy != 0 {
+        return Err(ParseError(
+            "--phase（跨画布互斥归属）与 --ploidy（同画布倍性召回）互斥".into(),
+        ));
+    }
+    if cfg.ploidy == 0 && (cfg.ploidy_min_dosage - 0.6).abs() > f64::EPSILON {
+        return Err(ParseError("--ploidy-min-dosage 仅在 --ploidy 时有意义".into()));
+    }
+    if cfg.ploidy != 0
+        && cfg.species.is_empty()
+        && (cfg.reference.is_none() || cfg.gff.is_none())
+    {
+        return Err(ParseError(
+            "--ploidy 需要 --ref/--gff（单参考）或多画布 --species（锚点）".into(),
+        ));
+    }
     if cfg.local_min_contig < 1 {
         return Err(ParseError("--local-min-contig 必须 ≥1".into()));
     }
@@ -2199,6 +2253,43 @@ mod tests {
         assert!(parse(&["--ref", "r.fa", "--gff", "r.gff", "--phase", "r.fq"]).is_err());
         assert!(parse(&[&two[..], &["--phase", "--phase-margin", "0.5", "r.fq"]].concat()).is_err());
         assert!(parse(&[&two[..], &["--phase", "--phase-margin", "101", "r.fq"]].concat()).is_err());
+    }
+
+    #[test]
+    fn assembly_ploidy_rules() {
+        let base = ["--ref", "r.fa", "--gff", "r.gff"];
+        // 默认关闭 + 默认剂量
+        let c = parse(&[&base[..], &["reads.fq"]].concat()).unwrap();
+        assert_eq!(c.ploidy, 0);
+        assert!((c.ploidy_min_dosage - 0.6).abs() < f64::EPSILON);
+        // 开关 + 剂量覆写
+        let c = parse(&[&base[..], &["--ploidy", "4", "reads.fq"]].concat()).unwrap();
+        assert_eq!(c.ploidy, 4);
+        let c = parse(
+            &[&base[..], &["--ploidy", "6", "--ploidy-min-dosage", "0.3", "reads.fq"][..]].concat(),
+        )
+        .unwrap();
+        assert!((c.ploidy_min_dosage - 0.3).abs() < f64::EPSILON);
+        // 倍性范围 [3,16]；二倍体即默认管线，不开此门
+        for bad in ["2", "17", "x", "-1"] {
+            assert!(parse(&[&base[..], &["--ploidy", bad, "reads.fq"][..]].concat()).is_err());
+        }
+        // 剂量范围 [0.1,0.9]
+        for bad in ["0.0", "1.0"] {
+            assert!(parse(
+                &[&base[..], &["--ploidy", "4", "--ploidy-min-dosage", bad, "reads.fq"][..]].concat()
+            )
+            .is_err());
+        }
+        // 配套选项必须挂靠 --ploidy
+        assert!(parse(&[&base[..], &["--ploidy-min-dosage", "0.3", "reads.fq"][..]].concat()).is_err());
+        // 无参考形态（既无 --ref/--gff 也非 --species）→ 拒
+        assert!(parse(&["--ploidy", "4", "r.fq"]).is_err());
+        // 与 --phase 互斥（两种正交机制各管各的）
+        assert!(parse(
+            &[&base[..], &["--ploidy", "4", "--phase", "r.fq"][..]].concat()
+        )
+        .is_err());
     }
 
     #[test]
