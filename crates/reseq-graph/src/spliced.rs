@@ -443,7 +443,9 @@ impl RegionLookup {
 }
 
 /// 定位 miniprot（裸名查 PATH；带目录按路径），失败 → 显式报错不静默降级。
-fn resolve_miniprot(bin: &str) -> Result<PathBuf, CommonError> {
+/// G3 起 pub：默认开启通道下 CLI 在任何读段动作**之前**用它做引擎预检
+/// （`run_spliced` 内部仍自带同一解析——库层自完备，不依赖调用方守约）。
+pub fn resolve_miniprot(bin: &str) -> Result<PathBuf, CommonError> {
     let pb = Path::new(bin);
     if pb.parent().map(|p| !p.as_os_str().is_empty()).unwrap_or(false) {
         return if pb.is_file() {

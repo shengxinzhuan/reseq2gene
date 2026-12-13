@@ -55,10 +55,11 @@ deliver sample-specific gene structures. Key advantages:
 - **Prediction is decoupled**: the same `target_pseudo.fa` can go to the
   built-in CPU Augustus self-training, or ANNEVO / Helixer / Tiberius (GPU),
   or miniprot / exonerate (protein projection);
-- **Spliced acceptance**: `--spliced` drives an external miniprot subprocess
-  that rescues genes lost to shattered seeds in high-divergence, multi-exon
-  scenarios as splice-aware blocks (opt-in; default-path artifacts stay
-  byte-identical);
+- **Spliced acceptance**: the assembly main path drives a miniprot subprocess
+  **by default**, rescuing genes lost to shattered seeds in high-divergence,
+  multi-exon scenarios as splice-aware blocks (`--no-spliced` opts out; the
+  opted-out artifacts are byte-identical to the pre-default path, pinned by a
+  dual-track baseline);
 - **Diploid-aware**: allele grouping and redundant-clone purging, with
   `--alt-pseudo` writing a second set of allele-specific pseudo-chromosomes;
 - **Engineered**: single Rust binary, all-core parallelism, every dependency
@@ -98,8 +99,9 @@ The software is **one main step, with two optional extensions around it**:
    `target_pseudo.fa` to ANNEVO / Helixer / Tiberius directly, and if you
    only need speed and not exact structures, project reference proteins with
    miniprot / exonerate. If the dominant worry is **missing genes** (within
-   a genus at high divergence, multi-exon), prefer `--spliced` at the
-   assembly stage — splice blocks enter the column vote directly.
+   a genus at high divergence, multi-exon), spliced acceptance already runs
+   by default at the assembly stage — splice blocks enter the column vote
+   directly.
 
 ```bash
 reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] \
@@ -127,7 +129,8 @@ We recommend letting the conda environment provide every dependency
 Commands below use the environment's `reseq2gene`; if you only built locally
 without installing, substitute `./target/release/reseq2gene`.
 
-`environment.yml` pins `rust=1.96.0`, `python=3.11`, `augustus=3.5.0`,
+`environment.yml` pins `rust=1.96.0`, `python=3.11`, `miniprot=0.18` (the
+engine behind assembly's default spliced-acceptance channel), `augustus=3.5.0`,
 `gffread=0.12.9`, `gffcompare=0.12.10`; `Cargo.lock` pins crate versions.
 After the build, `reseq2gene` lives in the environment's `bin/`:
 
@@ -526,7 +529,7 @@ minor alleles are recallable, and SNP-scattered alleles shatter into one
 partition — both honestly degrade to `collapsed×D`, law 1 in action rather than
 a bug.
 
-### Spliced acceptance engine: --spliced
+### Spliced acceptance engine: on by default (--no-spliced to opt out)
 
 ![reseq2gene spliced acceptance](docs/spliced.svg)
 
@@ -537,7 +540,7 @@ appears at most 16 times batch-wide — the loss lives at the **anchoring
 layer**, not the threshold layer: exact DNA k-mers (k = 21/25) and ≥8aa
 contiguous protein seeds shatter under point divergence, and multi-exon genes
 cannot chain in a model of "one start per contig + gapless projection
-`pl.start+i`". `--spliced` drives **miniprot** as a subprocess (same idiom as
+`pl.start+i`". The channel drives **miniprot** as a subprocess by default (same idiom as
 `predict` calling Python or dupscan calling jcvi): for **zero-placement**
 contigs (≥ 300 bp, unplaced by DNA/protein/PE) it takes the gene-protein
 library (concatenated multi-CDS translations from the GFF) through
@@ -551,13 +554,14 @@ the no-overclaim semantics match the default channels exactly.
 ```bash
 reseq2gene assembly r1.fq.gz r2.fq.gz \
     --ref ref.fa --gff ref.gff3 --dup-groups ref.dup_groups.tsv \
-    --k 25 --flank 5000 --cpu 32 \
-    --spliced --miniprot-bin /path/to/miniprot -o out/reseq
+    --k 25 --flank 5000 --cpu 32 -o out/reseq        # no flag needed: on by default
+reseq2gene assembly … --no-spliced -o out/reseq      # escape hatch: pre-default path
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--spliced` | off | enable the spliced-acceptance channel (opt-in; with it off every artifact is byte-identical) |
+| `--no-spliced` | off (i.e. the channel runs) | opt out of spliced acceptance; artifacts become byte-identical to the pre-default path |
+| `--spliced` | — (kept for compatibility) | the channel is already on; passing it is a pure no-op for scripts |
 | `--miniprot-bin` | `miniprot` | engine path (bare name resolved via PATH) |
 | `--spliced-min-contig` | 300 | shortest contig handed to the engine (bp) |
 | `--spliced-min-block` | 24 | shortest accepted placement block (codons) |
@@ -569,15 +573,26 @@ JSON keys `spliced_placements`, `spliced_contigs`, `spliced_queries`,
 `<out>[.canvas].spliced.paf` lives and dies with those keys; manifest `sources`
 gains a dedicated `spliced` token.
 
-Boundaries and known behavior: a missing engine aborts with rc ≠ 0 and a
-`--miniprot-bin` hint (never a silent downgrade); companion flags error out
-without `--spliced` (repo convention); `dup_dosage` skips Spliced rows so
-dosage columns keep one unit, and the purge gate only clears Dna rows;
-under `--phase` each canvas re-extraction reruns miniprot and overwrites that
-canvas's `.spliced.paf` (per-canvas results stay independent). A profile-HMM
-(BUSCO-style) channel was evaluated and deferred — criteria and restart
-conditions in [docs/references.md](docs/references.md), last section. Real-batch
-cost is measured in the genus A/B benchmark section.
+Boundaries and known behavior: now that the channel is default-on, the engine
+preflight runs **first** — a missing miniprot aborts `assembly` immediately
+with a `--miniprot-bin` hint, before even the input-file checks (never a
+silent downgrade); `--no-spliced` output never touches the engine; combining
+`--spliced` with `--no-spliced`, or passing companion flags under
+`--no-spliced`, errors out as contradictory intent; annotation-free pure
+de-novo runs skip the channel silently.
+
+**Unified default across the three modes** (one placement-layer channel, no
+per-mode fork): pan multi-reference runs it once per canvas against that
+canvas's own protein library; under `--phase` each canvas re-extraction reruns
+miniprot and overwrites that canvas's `.spliced.paf` (per-canvas results stay
+independent; the e2e fixture confirms lineage assignments are unchanged by
+spliced placements); under `--ploidy` the dosage four-laws layer ignores
+spliced placements (`dup_dosage` skips Spliced rows to keep one dosage unit;
+the purge gate only clears Dna rows) — spliced only affects the presence /
+column-vote layer. A profile-HMM (BUSCO-style) channel was evaluated and
+deferred — criteria and restart conditions in
+[docs/references.md](docs/references.md), last section. Real-batch cost is
+measured in the genus A/B benchmark section.
 
 ## Step 2: predict (optional)
 
@@ -590,7 +605,7 @@ Which route to pick (recommended order):
 | Condition | Recommendation |
 |---|---|
 | You have a GPU | Prefer **ANNEVO / Helixer / Tiberius** directly on `target_pseudo.fa` — fast and accurate |
-| Missing genes are the concern (genus-level divergence, multi-exon) | Enable **`--spliced`** at assembly (built-in miniprot spliced acceptance; see its section) |
+| Missing genes are the concern (genus-level divergence, multi-exon) | Already on by default at assembly (built-in miniprot spliced acceptance; see its section) |
 | Speed matters, exact structures do not | Project reference proteins with **miniprot / exonerate** |
 | No GPU, but high gene-structure accuracy is required | Use this section's Augustus train + predict flow (i.e. `reseq2gene predict`) |
 | Coding-region sequences are enough, no gene structure needed | Skip `predict`; use assembly outputs directly |
@@ -602,7 +617,7 @@ data with no pretrained weights; the price is per-record prediction, clearly
 slower than GPU methods. miniprot / exonerate are the lightest option
 (minutes to tens of minutes) but only yield projected gene boundaries, with
 splice-structure accuracy below deep-learning and self-trained models. Our
-`--spliced` channel uses the same engine family as those projection tools
+spliced-acceptance channel (on by default) uses the same engine family as those projection tools
 (miniprot as a subprocess), but block-level coordinates go straight into the
 column vote, intron columns honestly stay `N`, and true deletions honestly
 stay `missing` — recall numbers are in the genus A/B benchmark section.
@@ -780,7 +795,7 @@ run single-reference on its own lineage canvas with all features on:
   identical to the single reference (33.8 GB, dominated by the read cache,
   independent of canvas count).
 
-### Genus-level acceptance A/B: --spliced (Ref-A genus batch, hardest sample)
+### Genus-level acceptance A/B: spliced acceptance (Ref-A genus batch, hardest sample)
 
 One sample, one protocol (same flags as the original batch: dup-groups, k 25,
 flank 5000, cpu 32), run twice. This is the batch's most missing-hit sample:
@@ -789,8 +804,8 @@ current binary, the manifest matches the original batch column for column):
 
 | Run | Wall | Peak RSS | full / partial / missing (all zero-placed) | spliced placements |
 |---|---:|---:|---|---|
-| default | 12 m 56 s | 48.15 GB | 3745 / 20596 / 3040 | — |
-| `--spliced` | 12 m 39 s | 48.15 GB | 3658 / 20722 / 3001 | 2638 blocks · 534 contigs (26232 protein queries, 0 records without cs) |
+| `--no-spliced` (= the old default) | 12 m 56 s | 48.15 GB | 3745 / 20596 / 3040 | — |
+| spliced acceptance (**now the default**) | 12 m 39 s | 48.15 GB | 3658 / 20722 / 3001 | 2638 blocks · 534 contigs (26232 protein queries, 0 records without cs) |
 
 - **Rescued**: missing 3040 → 3001 (−39; flips: missing→full 2,
   missing→partial 37, partial→full 9); 1380 manifest rows gained a `spliced`
@@ -813,10 +828,23 @@ current binary, the manifest matches the original batch column for column):
   (covered_frac ≥ 0.9) breaks. That turns a false "single consensus over the
   whole locus" into a truthful two-copy ambiguity;
 - **Fixture and real batch pin different ends**: multi-exon chaining across a
-  3700 bp intron-length difference is the capability verified 27/27 by the
+  3700 bp intron-length difference is the capability verified 32/32 by the
   synthetic fixture; this hardest sample's loss spectrum is dominated by
   contig-layer gaps. Both facts are on the record; neither borrows the other's
   credibility.
+
+**Dual-track guard at default-ization** (same dataset and flags as the
+Performance section): the `--no-spliced` track matched all 12 frozen
+artifacts — **ALL12** (wall 15 m 29 s / 43.34 GB; the old default path is
+byte-for-byte intact); two independent default-track runs matched all 13
+artifacts (12 + `spliced.paf`) **byte-identically to each other**, and the
+baseline `bench/baseline_refA_spliced.md5` is now committed (first run wall
+14 m 50 s / 43.52 GB — inside guard-track noise). On that sample (the
+high-recall end of the genus batch) spliced ON moved full 20188→20202,
+partial 5089→5110, missing 2104→2069 (−35; banner 3944 blocks · 731 contigs)
+— same direction as the hardest sample, magnitude sample-dependent. The
+compat arm `--spliced` on the new binary matched the previous ON-track
+artifacts **5/5 byte-for-byte** (pure no-op, proven on real data).
 
 ## Performance (assembly, measured)
 
@@ -880,7 +908,7 @@ crates/reseq-cli      reseq2gene CLI: assembly pipeline + dupscan + predict orch
 scripts/              read simulation, contig/scaffold/target evaluation
 scripts/predict_genes.py   Augustus conservative training-set selection, training, full prediction
 scripts/eval_prediction.py gffcompare evaluation of predicted GFF vs reference annotation
-environment.yml            full environment (Rust 1.96 + Python + Augustus + gffread + gffcompare)
+environment.yml            full environment (Rust 1.96 + Python + miniprot + Augustus + gffread + gffcompare)
 environment.predict.yml    lean prediction environment (no Rust)
 scripts/install.sh         conda env create + cargo build --locked + install into the env's bin/
 docs/references.md         method literature and design trade-offs

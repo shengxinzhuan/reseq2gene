@@ -9,8 +9,8 @@
   </defs>
   <rect width="1240" height="860" fill="#FFFFFF"/>
 
-  <text x="620" y="52" font-size="26" font-weight="bold" text-anchor="middle" fill="#262626">--spliced：miniprot 拼接收纳，把属内召回接回来</text>
-  <text x="620" y="82" font-size="13" text-anchor="middle" fill="#8C8C8C">opt-in 外挂引擎：cs 纸带切出无缺口外显子块 → 严格兼容列投票投影；默认路径产物逐字节不变（真数据守护 md5match=ALL12）</text>
+  <text x="620" y="52" font-size="26" font-weight="bold" text-anchor="middle" fill="#262626">拼接收纳：默认开启的 miniprot 通道（--no-spliced 退出）</text>
+  <text x="620" y="82" font-size="13" text-anchor="middle" fill="#8C8C8C">cs 纸带切出无缺口外显子块 → 严格兼容列投票投影；双轨逐字节守护：--no-spliced 轨 ALL12 = 旧默认路径，默认轨 ALL13 两跑自洽</text>
   <path d="M200,44 l4,-10 4,10 10,4 -10,4 -4,10 -4,-10 -10,-4 z" fill="#FAAD14"/>
   <path d="M1036,60 l3,-8 3,8 8,3 -8,3 -3,8 -3,-8 -8,-3 z" fill="#FAAD14"/>
 

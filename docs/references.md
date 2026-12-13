@@ -336,8 +336,17 @@
   的先例）：管线只造输入（未摆放 contig ≥ `--spliced-min-contig` × GFF 多
   CDS 拼接翻译的基因蛋白库），只消费输出（PAF+cs 纸带 → 无缺口外显子块）。
   调用制式 `miniprot -t CPU -G <max_intron> contigs.fa proteins.fa`；不重写
-  splice-DP。找不到二进制 → rc≠0 带 `--miniprot-bin` 提示，不静默降级；
-  默认路径（不带旗标）产物逐字节不变（真数据守护 md5match=ALL12）。
+  splice-DP。**通道默认开启**（`--spliced` 保留为兼容 no-op，`--no-spliced`
+  退出）：引擎预检在 `assembly` 起步即执行、先于输入文件检查，找不到二进制
+  → rc≠0 带 `--miniprot-bin` 提示，不静默降级；`environment.yml` 因此钉
+  `miniprot=0.18`。双轨逐字节守护（同数据同 FLAGS）：`--no-spliced` 轨对旧
+  基线 **ALL12**（旧默认路径零损失）；默认轨独立两跑 13 项逐字节自洽，基线
+  `bench/baseline_refA_spliced.md5` 入库；真批兼容臂 `--spliced` ≡ 旧 ON 轨
+  摆放层产物 **5/5 逐字节**。三模式统一默认开：pan 逐画布各一趟（各用该画布
+  蛋白库）、`--phase` 逐画布覆写 `.spliced.paf`（端到端夹具实测 lineage 零
+  改判）、`--ploidy` 剂量四律层不计 spliced 摆放（只影响 presence/列投票层）。
+  默认化时在第二只样本（属内批高召回端）复测 A/B：full 20188→20202、
+  missing 2104→2069（−35；banner 3944 块 · 731 contig），方向与最难样本一致。
 - **cs token 合同（miniprot 0.18-r281 微探针实测，cg/cs/PAF 三方账平，非文档
   推断）**：`:n` = n 个密码子（目标 +3n、蛋白 +n，n 无 3 整除约束——按 n 个
   目标碱基读会 3× 缩水）；`*xyzA`（3 小写+1 大写）密码子替换、块连续；

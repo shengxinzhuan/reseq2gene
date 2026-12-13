@@ -80,7 +80,8 @@ pub struct TargetParams {
     pub polyploid: usize,
     /// PE 链接救援要求的最少一致链接数（默认 2）。
     pub novel_min_links: usize,
-    /// 拼接受体蛋白通道（`--spliced`）；None = 关闭（默认路径逐字节不变）。
+    /// 拼接受体蛋白通道；G3 起 CLI 默认 Some（关 = `--no-spliced`，产物逐字节
+    /// 等于 G3 前默认路径）。None = 关闭：无 spliced_* JSON 键、无 .spliced.paf。
     pub spliced: Option<crate::spliced::SplicedParams>,
 }
 

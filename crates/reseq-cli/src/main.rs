@@ -864,8 +864,10 @@ fn run_target_phase(
     tp.novel_rescue = !cfg.no_novel;
     tp.novel_min_len = cfg.novel_min_len;
     tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
-    // G2：拼接受体蛋白通道（miniprot 子进程）——tmpdir/PAF 落盘按画布定向
-    if cfg.spliced {
+    // G3 起默认开（G2 时期旗标 --spliced 保留为兼容 no-op）——tmpdir/PAF 落盘
+    // 按画布定向；此处必已持有注释来源（target 阶段的前提），关通道只剩
+    // --no-spliced 一条路。
+    if !cfg.no_spliced {
         let mut sp = spliced::SplicedParams {
             bin: cfg.miniprot_bin.clone(),
             cpu: cfg.cpu.max(1),
@@ -1594,6 +1596,14 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         cfg.min_cov,
         !cfg.no_cleanup
     );
+
+    // G3：拼接收纳默认开启（miniprot 为环境必装件）——预检必须在任何重活之前
+    // 炸（默认路径不许让用户跑完 40 分钟组装才告知引擎缺失；硬报错不降级）。
+    if !cfg.no_spliced
+        && (cfg.gff.is_some() || !cfg.species.is_empty() || cfg.pan_loci.is_some())
+    {
+        spliced::resolve_miniprot(&cfg.miniprot_bin)?;
+    }
 
     // ---- 1-6. 计数 → unitig → 清理 → scaffolding（或 --contigs 直接载入） ----
     let art = artifact_paths(&cfg.output)?;

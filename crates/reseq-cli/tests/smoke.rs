@@ -146,6 +146,7 @@ fn smoke_target_extraction() {
             "--min-cov",
             "1",
             "--no-scaffold",
+            "--no-spliced",
             "--cpu",
             "2",
             "--ref",
@@ -210,6 +211,7 @@ fn smoke_target_extraction() {
             dir.join("genes.gff3").to_str().unwrap(),
             "--flank",
             "300",
+            "--no-spliced",
             "--alt-pseudo",
             "-o",
             out2.to_str().unwrap(),
@@ -237,5 +239,33 @@ fn smoke_target_extraction() {
     let alt = std::fs::read_to_string(format!("{}.target_pseudo_alt.fa", out2.display())).unwrap();
     assert!(alt.starts_with(">PSEUDO_ALT_smoke "), "{alt}");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// G3：默认开启下引擎预检必须在任何重活（连输入文件检查都在其后）之前炸；
+/// 逃生口 --no-spliced 则完全不触引擎语义。
+#[test]
+fn spliced_default_on_preflight_fails_fast() {
+    let dir = tmp_dir("preflight");
+    let out = dir.join("out");
+    let mk = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_reseq2gene"))
+            .arg("assembly")
+            .args(["nosuch.fq", "--ref", "nosuch.fa", "--gff", "nosuch.gff"])
+            .args(extra)
+            .args(["-o", out.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+    let o1 = mk(&["--miniprot-bin", "/nonexistent/miniprot-for-sure"]);
+    assert!(!o1.status.success(), "缺引擎必须硬报错（不降级）");
+    let e1 = String::from_utf8_lossy(&o1.stderr);
+    assert!(e1.contains("miniprot"), "{e1}");
+    assert!(!e1.contains("输入文件"), "预检应早于输入检查:\n{e1}");
+    let o2 = mk(&["--no-spliced"]);
+    assert!(!o2.status.success());
+    let e2 = String::from_utf8_lossy(&o2.stderr);
+    assert!(e2.contains("输入文件不存在"), "逃生口应回到常规输入检查路径:\n{e2}");
+    assert!(!e2.contains("miniprot"), "{e2}");
     let _ = std::fs::remove_dir_all(&dir);
 }

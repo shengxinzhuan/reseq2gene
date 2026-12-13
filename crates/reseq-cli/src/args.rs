@@ -133,9 +133,13 @@ pub struct Config {
     pub ploidy: usize,
     /// 独立等位拷贝的最低剂量（默认 0.6，范围 [0.1,0.9]）。
     pub ploidy_min_dosage: f64,
-    /// 拼接受体蛋白招募通道 `--spliced`：未摆放 contig 交 miniprot 子进程
+    /// 拼接受体蛋白招募通道——**默认开启**：零摆放 contig 交 miniprot 子进程
     /// 比对（属内批钉死 missing=100% 零摆放——本通道专治种子层全灭）。
+    /// `--spliced` 为兼容 no-op 臂（G3 转默认前它是开关）；关通道用
+    /// [`Self::no_spliced`]。
     pub spliced: bool,
+    /// `--no-spliced`：关闭拼接收纳通道（产物逐字节等于 G3 前的默认路径）。
+    pub no_spliced: bool,
     /// miniprot 可执行文件（裸名查 PATH；含目录按路径）。
     pub miniprot_bin: String,
     /// 喂 miniprot 的未摆放 contig 最短长度。
@@ -222,6 +226,7 @@ impl Default for Config {
             ploidy: 0,
             ploidy_min_dosage: 0.6,
             spliced: false,
+            no_spliced: false,
             miniprot_bin: "miniprot".into(),
             spliced_min_contig: 300,
             spliced_min_block: 24,
@@ -603,9 +608,10 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --max-recall       recall-first：多数阈值降到 0.34（未显式指定 majority 时），
                      有覆盖就尽量输出碱基
   --protein-k INT    蛋白招募的氨基酸 k-mer（默认 5；0 关闭蛋白锚定）
-  --spliced          拼接受体蛋白招募（需要 miniprot）：零摆放 contig 交 miniprot
-                     比对，cs 无缺口断块投影——专治属内高分歧下的种子层全灭；
-                     默认关闭，关闭时全部产物逐字节不变
+  --no-spliced       关闭拼接受体蛋白招募（该通道**默认开启**，需要 miniprot：
+                     零摆放 contig 交其比对、cs 无缺口断块投影，专治属内高分歧
+                     下的种子层全灭；关闭后全部产物逐字节等于 G3 前默认路径。
+                     --spliced 保留为兼容 no-op）
   --miniprot-bin P   miniprot 可执行文件（默认查 PATH；含目录分隔按路径）
   --spliced-min-contig INT  喂 miniprot 的最短未摆放 contig（默认 300）
   --spliced-min-block INT   cs 无缺口块最短长度（默认 24）
@@ -1166,6 +1172,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             }
             "--alt-pseudo" => cfg.alt_pseudo = true,
             "--spliced" => cfg.spliced = true,
+            "--no-spliced" => cfg.no_spliced = true,
             "--miniprot-bin" => cfg.miniprot_bin = next_val("--miniprot-bin")?,
             "--spliced-min-contig" => {
                 let v = next_val("--spliced-min-contig")?;
@@ -1908,38 +1915,47 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
             cfg.ploidy_min_dosage
         )));
     }
-    if cfg.spliced {
-        if cfg.gff.is_none() && cfg.species.is_empty() {
-            return Err(ParseError(
-                "--spliced 需要注释来源：单参考用 --ref+--gff，或 --species NAME=GENOME:GFF".into(),
-            ));
-        }
-        if !(100..=1_000_000).contains(&cfg.spliced_min_contig) {
-            return Err(ParseError(format!(
-                "--spliced-min-contig 必须在 [100,1000000]: {}",
-                cfg.spliced_min_contig
-            )));
-        }
-        if !(6..=100_000).contains(&cfg.spliced_min_block) {
-            return Err(ParseError(format!(
-                "--spliced-min-block 必须在 [6,100000]: {}",
-                cfg.spliced_min_block
-            )));
-        }
-        if !(1_000..=5_000_000).contains(&cfg.spliced_max_intron) {
-            return Err(ParseError(format!(
-                "--spliced-max-intron 必须在 [1000,5000000]: {}",
-                cfg.spliced_max_intron
-            )));
-        }
-    } else if cfg.miniprot_bin != "miniprot"
+    // 拼接收纳（G3 起默认开启）：--no-spliced 为唯一逃生口，--spliced 兼容
+    // no-op；通道不活跃（被关或无标注来源）时伴随参数无效——严格报错不静默，
+    // 制式照关闭前"伴随旗标须先开主旗标"的仓惯例，只是方向反转。
+    if cfg.spliced && cfg.no_spliced {
+        return Err(ParseError(
+            "--spliced 与 --no-spliced 矛盾：拼接收纳已默认开启，关闭只用 --no-spliced".into(),
+        ));
+    }
+    let spliced_has_ann = cfg.gff.is_some() || !cfg.species.is_empty();
+    if cfg.spliced && !spliced_has_ann {
+        return Err(ParseError(
+            "--spliced 需要注释来源：单参考用 --ref+--gff，或 --species NAME=GENOME:GFF；de novo 模式收纳不适用，旗标可整体省略".into(),
+        ));
+    }
+    let spliced_companions = cfg.miniprot_bin != "miniprot"
         || cfg.spliced_min_contig != 300
         || cfg.spliced_min_block != 24
-        || cfg.spliced_max_intron != 200_000
-    {
+        || cfg.spliced_max_intron != 200_000;
+    if spliced_companions && (cfg.no_spliced || !spliced_has_ann) {
         return Err(ParseError(
-            "--miniprot-bin/--spliced-min-*/--spliced-max-intron 只在 --spliced 开启时有意义".into(),
+            "--miniprot-bin/--spliced-min-*/--spliced-max-intron 只在拼接收纳活跃时有意义（需 --gff/--species 且未被 --no-spliced 关闭）"
+                .into(),
         ));
+    }
+    if !(100..=1_000_000).contains(&cfg.spliced_min_contig) {
+        return Err(ParseError(format!(
+            "--spliced-min-contig 必须在 [100,1000000]: {}",
+            cfg.spliced_min_contig
+        )));
+    }
+    if !(6..=100_000).contains(&cfg.spliced_min_block) {
+        return Err(ParseError(format!(
+            "--spliced-min-block 必须在 [6,100000]: {}",
+            cfg.spliced_min_block
+        )));
+    }
+    if !(1_000..=5_000_000).contains(&cfg.spliced_max_intron) {
+        return Err(ParseError(format!(
+            "--spliced-max-intron 必须在 [1000,5000000]: {}",
+            cfg.spliced_max_intron
+        )));
     }
     if cfg.phase && cfg.ploidy != 0 {
         return Err(ParseError(
@@ -2334,28 +2350,37 @@ mod tests {
     #[test]
     fn assembly_spliced_rules() {
         let base = ["--ref", "r.fa", "--gff", "r.gff"];
-        // 默认关闭 + 默认参数
+        // G3 起默认开启（通道活性 = !no_spliced ∧ 有标注，由 main 组合）
         let c = parse(&[&base[..], &["reads.fq"]].concat()).unwrap();
-        assert!(!c.spliced);
+        assert!(!c.no_spliced && !c.spliced);
         assert_eq!(c.miniprot_bin, "miniprot");
         assert_eq!(c.spliced_min_contig, 300);
-        // 开关 + 覆写
+        // 兼容臂 + 覆写照常接受
         let c = parse(
             &[&base[..], &["--spliced", "--miniprot-bin", "/opt/bin/miniprot", "--spliced-min-block", "48", "reads.fq"][..]].concat(),
         )
         .unwrap();
-        assert!(c.spliced);
+        assert!(c.spliced && !c.no_spliced);
         assert_eq!(c.miniprot_bin, "/opt/bin/miniprot");
         assert_eq!(c.spliced_min_block, 48);
-        // 伴生参数必须挂靠 --spliced
-        assert!(parse(&[&base[..], &["--spliced-min-block", "48", "reads.fq"][..]].concat()).is_err());
-        assert!(parse(&[&base[..], &["--miniprot-bin", "m", "reads.fq"][..]].concat()).is_err());
-        // 无注释输入无从建查询库 → 拒（单参考要 --gff）
+        // 逃生口
+        let c = parse(&[&base[..], &["--no-spliced", "reads.fq"]].concat()).unwrap();
+        assert!(c.no_spliced);
+        // 矛盾旗标
+        assert!(parse(&[&base[..], &["--spliced", "--no-spliced", "reads.fq"][..]].concat()).is_err());
+        // 通道不活跃（被关闭）时伴随参数无效
+        assert!(parse(&[&base[..], &["--no-spliced", "--spliced-min-block", "48", "reads.fq"][..]].concat()).is_err());
+        // 无标注来源时显式 --spliced 拒（显式意图落空必须炸）…
         assert!(parse(&["--spliced", "r.fq"]).is_err());
         assert!(parse(&["--ref", "r.fa", "--spliced", "r.fq"]).is_err());
-        // 范围
-        assert!(parse(&[&base[..], &["--spliced", "--spliced-min-block", "3", "reads.fq"][..]].concat()).is_err());
-        assert!(parse(&[&base[..], &["--spliced", "--spliced-max-intron", "999", "reads.fq"][..]].concat()).is_err());
+        // …de novo 默认轨则整体无通道、零参也零报错（--ref 必须配 --gff 是既有
+        // 成对规则，de novo = 不带 ref）
+        let c = parse(&["r.fq"]).unwrap();
+        assert!(!c.no_spliced && !c.spliced);
+        assert!(parse(&["--spliced-min-block", "48", "r.fq"]).is_err());
+        // 范围（默认开下无条件）
+        assert!(parse(&[&base[..], &["--spliced-min-block", "3", "reads.fq"][..]].concat()).is_err());
+        assert!(parse(&[&base[..], &["--spliced-max-intron", "999", "reads.fq"][..]].concat()).is_err());
     }
 
     #[test]
