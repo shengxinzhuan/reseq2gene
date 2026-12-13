@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="860" viewBox="0 0 1240 860" font-family="'Comic Sans MS','Chalkboard SE','ZCOOL KuaiLe','Muyao-Softbrush','Noto Sans CJK SC','PingFang SC','Microsoft YaHei',cursive,sans-serif">
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto"><path d="M0,0 L9,5 L0,10 z" fill="#595959"/></marker>
+    <marker id="arrG" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto"><path d="M0,0 L9,5 L0,10 z" fill="#389E0D"/></marker>
+    <marker id="arrR" markerWidth="9" markerHeight="9" refX="6" refY="5" orient="auto"><path d="M0,8 L8,4.5 L0,9 z" fill="#CF1322"/></marker>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="3" dy="4" stdDeviation="3" flood-color="#000000" flood-opacity="0.12"/></filter>
+    <pattern id="hatch" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse"><line x1="0" y1="0" x2="0" y2="6" stroke="#BFBFBF" stroke-width="2"/></pattern>
+  </defs>
+  <rect width="1240" height="860" fill="#FFFFFF"/>
+
+  <text x="620" y="52" font-size="26" font-weight="bold" text-anchor="middle" fill="#262626">--spliced：miniprot 拼接收纳，把属内召回接回来</text>
+  <text x="620" y="82" font-size="13" text-anchor="middle" fill="#8C8C8C">opt-in 外挂引擎：cs 纸带切出无缺口外显子块 → 严格兼容列投票投影；默认路径产物逐字节不变（真数据守护 md5match=ALL12）</text>
+  <path d="M200,44 l4,-10 4,10 10,4 -10,4 -4,10 -4,-10 -10,-4 z" fill="#FAAD14"/>
+  <path d="M1036,60 l3,-8 3,8 8,3 -8,3 -3,8 -3,-8 -8,-3 z" fill="#FAAD14"/>
+
+  <!-- ============ panel 1: why default channels shatter ============ -->
+  <rect x="50" y="108" width="1140" height="216" rx="16" fill="#FCFCFD" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="142" r="16" fill="#1890FF"/><text x="84" y="148" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">1</text>
+  <text x="112" y="148" font-size="16" font-weight="bold" fill="#333">丢点在锚定层（属内批实测：missing 基因 100% 零摆放；genes_full 属内 4%–56%）</text>
+
+  <g transform="translate(110,168)">
+    <text x="0" y="0" font-size="12" fill="#8C8C8C">参考基因（GFF 2 条 CDS，内含子 100bp）</text>
+    <rect x="0" y="8" width="180" height="26" rx="4" fill="#D6E4FF" stroke="#ADC6FF"/>
+    <rect x="180" y="8" width="70" height="26" fill="url(#hatch)" stroke="#D9D9D9"/>
+    <rect x="250" y="8" width="180" height="26" rx="4" fill="#D6E4FF" stroke="#ADC6FF"/>
+    <text x="90" y="26" font-size="11" fill="#1D39C4" text-anchor="middle">e1 (750bp)</text>
+    <text x="215" y="26" font-size="10" fill="#8C8C8C" text-anchor="middle">int 100</text>
+    <text x="340" y="26" font-size="11" fill="#1D39C4" text-anchor="middle">e2 (750bp)</text>
+    <text x="0" y="66" font-size="12" fill="#8C8C8C">样本 contig（每密码子都有同义替换 → 最长精确匹配段 ≤2bp；内含子 3700bp）</text>
+    <rect x="0" y="74" width="180" height="26" rx="4" fill="#B7EB8F" stroke="#73D13D"/>
+    <rect x="180" y="74" width="330" height="26" fill="#FFF1F0" stroke="#FFA39E"/>
+    <rect x="510" y="74" width="180" height="26" rx="4" fill="#B7EB8F" stroke="#73D13D"/>
+    <text x="90" y="92" font-size="11" fill="#237804" text-anchor="middle">e1′ 逐码点分歧</text>
+    <text x="345" y="92" font-size="10" fill="#CF1322" text-anchor="middle">样本内含子 3700bp（与参考差 3600 ≫ 簇容差 45）</text>
+    <text x="600" y="92" font-size="11" fill="#237804" text-anchor="middle">e2′</text>
+  </g>
+  <g transform="translate(770,168)">
+    <text x="0" y="0" font-size="12" fill="#8C8C8C">默认通道全部失明：</text>
+    <text x="0" y="24" font-size="12" fill="#CF1322">✗ DNA：唯一 k-mer (k=21/25) 被点分歧打断 → 无种子</text>
+    <text x="0" y="48" font-size="12" fill="#CF1322">✗ 蛋白：8aa 连续种子碎裂；投影簇按内含子差分开，</text>
+    <text x="14" y="68" font-size="12" fill="#CF1322">count &lt; 2×competitor → 全部否决 → 零摆放</text>
+    <rect x="0" y="84" width="384" height="52" rx="8" fill="#FFF7E6" stroke="#FFD591"/>
+    <text x="10" y="104" font-size="11" fill="#AD6800">反面陷阱（实测）：ref/样本内含子等长时蛋白簇会跨内含子</text>
+    <text x="10" y="122" font-size="11" fill="#AD6800">合并成一个假整段摆放 → status=full 但内含子列被涂碱基。</text>
+    <text x="10" y="132" font-size="10" fill="#AD6800"></text>
+  </g>
+  <line x1="620" y1="212" x2="756" y2="212" stroke="#595959" stroke-width="1.6" marker-end="url(#arr)"/>
+
+  <!-- ============ panel 2: cs paper tape ============ -->
+  <rect x="50" y="344" width="1140" height="222" rx="16" fill="#FCFCFD" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="378" r="16" fill="#1890FF"/><text x="84" y="384" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">2</text>
+  <text x="112" y="384" font-size="16" font-weight="bold" fill="#333">miniprot cs 纸带（0.18-r281 微探针实测合同，cg/cs/PAF 三方账平）</text>
+
+  <g transform="translate(110,404)" font-family="'JetBrains Mono','DejaVu Sans Mono',monospace" font-size="13">
+    <rect x="0" y="0" width="186" height="30" rx="5" fill="#E6F4FF" stroke="#91CAFF"/><text x="93" y="20" text-anchor="middle" fill="#1D39C4">:93*ccaQ:150</text>
+    <rect x="196" y="0" width="130" height="30" rx="5" fill="#FFF1F0" stroke="#FFA39E"/><text x="261" y="20" text-anchor="middle" fill="#CF1322">~gt3700ag</text>
+    <rect x="336" y="0" width="176" height="30" rx="5" fill="#E6F4FF" stroke="#91CAFF"/><text x="424" y="20" text-anchor="middle" fill="#1D39C4">:99*acgM:50</text>
+    <rect x="522" y="0" width="200" height="30" rx="5" fill="#F6FFED" stroke="#B7EB8F"/><text x="622" y="20" text-anchor="middle" fill="#237804">*gatP-cct:86</text>
+  </g>
+  <g font-size="12" fill="#595959">
+    <text x="110" y="462">:<tspan font-style="italic">n</tspan> = n 个密码子（目标 +3n，蛋白 +n）　<tspan font-family="monospace" fill="#CF1322">~gtNag</tspan> = 内含子 N bp：断块、目标前进、蛋白不变</text>
+    <text x="110" y="484"><tspan font-family="monospace" fill="#1D39C4">*xyzA</tspan> = 密码子替换（块连续）　<tspan font-family="monospace" fill="#237804">-cct / +K</tspan> = 样本插入 / 缺失：断块（3 倍数下游仍可信）　未知 token = 断块且永久不可信（不谎报门）</text>
+    <text x="110" y="506" fill="#AD6800">反链记录 cs 游标起点 = tlen − tend（tstart/tend 只是正链包围盒；读错 → 共识整体平移，实测 −5/−17）；mapq 恒 0 不做过滤</text>
+  </g>
+  <g transform="translate(110,518)">
+    <text x="0" y="14" font-size="12" fill="#8C8C8C">切成无缺口外显子块（geneA 真实记录回归测试）：</text>
+    <rect x="300" y="0" width="150" height="24" rx="4" fill="#D9F7BE" stroke="#73D13D"/><text x="375" y="16" font-size="11" fill="#237804" text-anchor="middle">块1 (1,732)</text>
+    <text x="462" y="16" font-size="11" fill="#CF1322">⟵ 内含子 3700 ⟶</text>
+    <rect x="580" y="0" width="160" height="24" rx="4" fill="#D9F7BE" stroke="#73D13D"/><text x="660" y="16" font-size="11" fill="#237804" text-anchor="middle">块2 (4433,453)</text>
+    <rect x="752" y="0" width="160" height="24" rx="4" fill="#D9F7BE" stroke="#73D13D"/><text x="832" y="16" font-size="11" fill="#237804" text-anchor="middle">块3 (4889,258)</text>
+  </g>
+  <line x1="620" y1="286" x2="620" y2="340" stroke="#389E0D" stroke-width="2" marker-end="url(#arrG)"/>
+  <text x="632" y="316" font-size="12" fill="#389E0D">--spliced：未摆放 contig（≥300bp）× 基因蛋白库 → 子进程 miniprot</text>
+
+  <!-- ============ panel 3: honest projection ============ -->
+  <rect x="50" y="586" width="1140" height="220" rx="16" fill="#FCFCFD" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
+  <circle cx="84" cy="620" r="16" fill="#1890FF"/><text x="84" y="626" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">3</text>
+  <text x="112" y="626" font-size="16" font-weight="bold" fill="#333">无缺口块进同一列投票池：qstart 对齐、只画块内、按实报告</text>
+
+  <g transform="translate(110,644)">
+    <text x="0" y="0" font-size="12" fill="#8C8C8C">区域窗口列（gene±flank）：外显子列涂样本碱基，内含子列保持 N（不计 covered）</text>
+    <rect x="0" y="8" width="240" height="30" rx="4" fill="#B7EB8F" stroke="#73D13D"/>
+    <rect x="240" y="8" width="180" height="30" fill="url(#hatch)" stroke="#D9D9D9"/>
+    <rect x="420" y="8" width="240" height="30" rx="4" fill="#B7EB8F" stroke="#73D13D"/>
+    <text x="120" y="28" font-size="11" fill="#237804" text-anchor="middle">e1′ 涂样本列</text>
+    <text x="330" y="28" font-size="11" fill="#8C8C8C" text-anchor="middle">N N N N（内含子）</text>
+    <text x="540" y="28" font-size="11" fill="#237804" text-anchor="middle">e2′ 涂样本列</text>
+    <text x="700" y="26" font-size="12" fill="#389E0D">✓ status=full（覆盖≥0.9 按含内含子分母）</text>
+    <text x="0" y="78" font-size="12" fill="#8C8C8C">块内 indel 强制断块 → 下游坐标不随参考投影漂移：</text>
+    <rect x="0" y="88" width="330" height="30" rx="6" fill="#F6FFED" stroke="#B7EB8F"/>
+    <text x="12" y="108" font-size="12" fill="#237804">3bp 插入位下游列 = 样本碱基（实测 +3603 ≠ 朴素 +3600）</text>
+    <rect x="350" y="88" width="300" height="30" rx="6" fill="#FFF1F0" stroke="#FFA39E"/>
+    <text x="362" y="108" font-size="12" fill="#CF1322">真删除位点：零摆放，status 如实 missing</text>
+    <rect x="670" y="88" width="430" height="30" rx="6" fill="#F0F5FF" stroke="#ADC6FF"/>
+    <text x="682" y="108" font-size="12" fill="#1D39C4">JSON 键 spliced_* 仅开启时注入；工件 *.spliced.paf 与键同生同灭</text>
+  </g>
+  <line x1="620" y1="528" x2="620" y2="582" stroke="#389E0D" stroke-width="2" marker-end="url(#arrG)"/>
+
+  <text x="620" y="840" font-size="13" text-anchor="middle" fill="#595959">合规实测：默认路径真数据 md5match=ALL12 · 单测 8 + 夹具 27/27 · 子进程 RSS 1.5G · 真批 A/B 数字见 README「拼接收纳引擎」节</text>
+</svg>

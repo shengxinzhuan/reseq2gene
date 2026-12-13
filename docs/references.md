@@ -93,7 +93,8 @@
 - 采用其核心思想：在**蛋白层面**做保守性比较，同义突变不改变肽段，因此比 DNA
   k-mer 更能跨越遗传距离；用"单拷贝/唯一"判据拒绝旁系同源歧义。
 - 未采用 HMM profile 与完整 BUSCO 基因集：本项目以参考 GFF 的 CDS 翻译产物
-  建氨基酸 k-mer 索引，做精确种子 + 聚类投票，更轻量且坐标可直接反推。
+  建氨基酸 k-mer 索引，做精确种子 + 聚类投票，更轻量且坐标可直接反推
+  （profile 通道在 `--spliced` 一轮重新评估过并暂缓，判据见文末节）。
 - 与 BUSCO 的区别：BUSCO 评估组装完整性；这里把同一思路用于**招募/定位**
   样本 contig 到参考基因区。
 
@@ -319,3 +320,46 @@
   散点 SNP 型等位在 k 断点处碎成 sub-kb 臂，分簇落回一簇 = collapsed×D。删除
   （PAV）单倍型若两侧共线可锚，会作为"第二条等位臂"被合法召回——那是真证据，
   不是虚增（夹具 L4 首跑的 FAIL 即夹具期望错、不是工具错）。
+
+## --spliced：miniprot 拼接收纳通道（子进程外挂引擎）
+
+> Hauffer C, Li H. **Protein-to-genome alignment with miniprot.** *Genome
+> Biology*. 2021;22(1):185. doi:[10.1186/s13059-021-02418-1](https://doi.org/10.1186/s13059-021-02418-1)
+
+- **为什么需要（实测诊断）**：Ref-A 属内批 genes_full 属内波动 4%–56%，且
+  missing 基因 100% 零摆放（三个极端样本 3040/3208/3733 个位点 placements 列
+  全为 0）——丢点在锚定层：DNA 唯一 k-mer 与蛋白 ≥8aa 连续种子在属内点分歧下
+  碎裂，多外显子基因在"整条 contig 一个起点 + 无间隙投影 `pl.start+i`"的列
+  投票模型里根本链不起来。"覆盖≥0.9 但 identity<0.9"全批 ≤16 例，排除阈值
+  解释。
+- **接法 = 子进程外挂**（照 `predict.rs` 外调 python、`dupjcvi.rs` 外调 jcvi
+  的先例）：管线只造输入（未摆放 contig ≥ `--spliced-min-contig` × GFF 多
+  CDS 拼接翻译的基因蛋白库），只消费输出（PAF+cs 纸带 → 无缺口外显子块）。
+  调用制式 `miniprot -t CPU -G <max_intron> contigs.fa proteins.fa`；不重写
+  splice-DP。找不到二进制 → rc≠0 带 `--miniprot-bin` 提示，不静默降级；
+  默认路径（不带旗标）产物逐字节不变（真数据守护 md5match=ALL12）。
+- **cs token 合同（miniprot 0.18-r281 微探针实测，cg/cs/PAF 三方账平，非文档
+  推断）**：`:n` = n 个密码子（目标 +3n、蛋白 +n，n 无 3 整除约束——按 n 个
+  目标碱基读会 3× 缩水）；`*xyzA`（3 小写+1 大写）密码子替换、块连续；
+  `-小写` 样本插入/跳过参考密码子（目标前进 len，len 为 3 倍数则下游可信）；
+  `+大写` 样本缺失（蛋白 +1）；`~gt{N}ag` 内含子断块（目标前进 N）；未知
+  token 断块且下游蛋白坐标永久不可信（单调、不谎报门）。**反链记录 cs 游标
+  起点 = tlen − tend**，tstart/tend 仅是正链包围盒（读错实测平移 −5/−17）；
+  mapq 恒 0 不可做过滤；query 蛋白坐标恒升序。全部钉进单测（含一条真实记录
+  回归）。
+- **不谎报设计**：块仅在 cs 可全账平处切开，块间内含子差显式记账；摆放带
+  `qstart` 进同一列投票池，画手只画块内 → 内含子列保持 N、不计 covered；
+  真删除位点仍零摆放、status 如实 missing；已被 DNA/蛋白/PE 摆放的 contig
+  不重复投影（只救零证据 contig）。`dup_dosage` 跳过 Spliced 防剂量列混口径；
+  purge 免疫（其门只清 Dna）。反面教材（夹具钉住）：ref/样本内含子等长时蛋白
+  簇可跨内含子合并成假整段 full——列投票几何修不了，这正是 `--spliced` 的
+  诚实性论据。
+- **profile-HMM（BUSCO 式）通道暂缓的判据**：本轮病症谱是锚定几何（miniprot
+  症状域），不是蛋白层不可识别——属内氨基酸分歧远够不到 profile 相对精确种子
+  的增量区；且 h3m 需用户自建（多一道建库步骤）、摆放块只有 domain 级精度、
+  过不了列投票。若真批 A/B 显示 `--spliced` 后残余零摆放仍是大头且 miniprot
+  PAF 连候选映射都没有，即恢复该通道（合同已探明：busco 环境 mafft+hmmbuild
+  按基因分建再 cat；domtblout 列 $4=profile 名、$7=E-value、$16–21=包络坐标）。
+- **已知行为**：`--phase` × `--spliced` 时每画布重提取会重跑一次 miniprot 并
+  覆写该画布的 `*.spliced.paf`（各画布独立摆放结果不受影响）；子进程峰值 RSS
+  实测 ~1.5 GB（1.9 MB contig 集 × 4 查询蛋白规模）。

@@ -36,6 +36,8 @@ doi:[10.1093/molbev/msac261](https://doi.org/10.1093/molbev/msac261),
   释比较、回溯、合并；
 - **预测解耦**：同一份 `target_pseudo.fa` 交给内置 CPU Augustus 自训练，或
   ANNEVO / Helixer / Tiberius（GPU）、miniprot / exonerate（投影）均可；
+- **拼接收纳**：`--spliced` 外挂 miniprot 子进程，把属内高分歧、多外显子场景
+  里碎种子丢掉的基因以剪接块形式接回来（opt-in，默认路径产物逐字节不变）；
 - **二倍体感知**：等位分组与冗余清理，`--alt-pseudo` 输出第二套等位伪染色体；
 - **工程化**：Rust 单二进制、全核并行，conda 固定全部依赖版本。
 
@@ -66,7 +68,8 @@ doi:[10.1093/molbev/msac261](https://doi.org/10.1093/molbev/msac261),
    `predictions.gff3` / `.gtf`。这是**无 GPU、又需要较准基因结构**时的取道；
    有 GPU 请直接把 `target_pseudo.fa` 交给 ANNEVO / Helixer / Tiberius 等深
    度学习方法，只求快、不要求精确结构则用 miniprot / exonerate 把参考蛋白
-   投影过来即可。
+   投影过来即可；若主要矛盾是**怕漏基因**（属内高分歧、多外显子），优先在
+   assembly 阶段开 `--spliced`（见下节），剪接块直接进列投票。
 
 ```bash
 reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] \
@@ -417,6 +420,51 @@ pan 夹具（同一四倍体样本、字节相同的两画布）12 条断言全�
 下限，散点 SNP 型等位在图上碎成同簇——这两类都如实回落 `collapsed×D`，是铁律 1
 的另一面而不是缺陷。
 
+### 拼接收纳引擎：--spliced
+
+![reseq2gene 拼接收纳模式图](docs/spliced.svg)
+
+为什么加：Ref-A 属内批（31 样本，属内点分歧 ~10–25%）实测 genes_full 属内
+波动 4%–56%，且 missing 位点 100% 零摆放；"覆盖≥0.9 但 identity<0.9"全批
+≤16 例——丢点在**锚定层**而非阈值层：DNA 唯一 k-mer（k=21/25）与蛋白 ≥8aa
+连续种子在点分歧下碎裂，多外显子基因在"整条 contig 一个起点 + 无间隙投影
+`pl.start+i`"的列投票模型里链不起来。`--spliced` 外挂 **miniprot** 子进程
+（照 `predict` 外调 python、dupscan 外调 jcvi 的既有制式）：对**零摆放**的
+contig（≥300 bp，未被 DNA/蛋白/PE 任何通道放置）× 基因蛋白库（GFF 多 CDS
+拼接翻译），以 `miniprot -t CPU -G <max_intron>` 做蛋白到基因组的拼接受纳，
+沿 `cs:Z` 纸带在可全账平处切出**无缺口外显子块**，带 `qstart` 进同一列投票
+池。内含子列如实留 N（不计 covered）、块内 indel 强制断块故下游列坐标不随
+参考投影漂移、真删除位点仍零摆放如实 missing——不谎报语义与默认通道完全一致。
+
+```bash
+reseq2gene assembly r1.fq.gz r2.fq.gz \
+    --ref ref.fa --gff ref.gff3 --dup-groups ref.dup_groups.tsv \
+    --k 25 --flank 5000 --cpu 32 \
+    --spliced --miniprot-bin /path/to/miniprot -o out/reseq
+```
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `--spliced` | 关 | 开启拼接收纳通道（opt-in；关掉时全部产物逐字节不变） |
+| `--miniprot-bin` | `miniprot` | 引擎路径（裸名查 PATH；带目录按文件解析） |
+| `--spliced-min-contig` | 300 | 交给引擎的最小 contig 长度（bp） |
+| `--spliced-min-block` | 24 | 入列投票的最小摆放块长度（密码子数） |
+| `--spliced-max-intron` | 200000 | 最大内含子（直传 miniprot `-G`） |
+
+产物与可观测性：stderr banner `spliced: miniprot 摆放块=N 本通道放置
+contig=N 查询库=N`；JSON 键 `spliced_placements` / `spliced_contigs` /
+`spliced_queries` / `spliced_no_cs` 仅开启时注入；工件
+`<out>[.画布].spliced.paf` 与键同生同灭；manifest `sources` 列新增独立
+token `spliced`（行内与其他来源并列）。
+
+边界与已知行为：找不到 miniprot 直接 rc≠0 报 `--miniprot-bin` 提示，不静默
+降级；伴随参数未配合 `--spliced` 使用时报错（仓惯例）；`dup_dosage` 跳过
+Spliced 来源防剂量口径混算，purge 的门只清 Dna、spliced 行天然免疫；
+`--phase` × `--spliced` 时每画布重提取会重跑一次 miniprot 并覆写该画布的
+`.spliced.paf`（各画布摆放结果独立、互不污染）。profile-HMM（BUSCO 式）通道
+经评估暂缓——判据与重启条件见 [docs/references.md](docs/references.md) 末节。
+真批成本实测见「属内收纳 A/B」节。
+
 ## 第二步：predict（可选）
 
 第二步不是必须做的。`assembly` 产出的 `target_pseudo.fa` 是标准 FASTA，可以
@@ -428,6 +476,7 @@ pan 夹具（同一四倍体样本、字节相同的两画布）12 条断言全�
 | 条件 | 建议 |
 |---|---|
 | 有 GPU | 首选 **ANNEVO / Helixer / Tiberius** 直接预测 `target_pseudo.fa`，又快又准 |
+| 怕漏基因（属内高分歧、多外显子） | assembly 阶段开 **`--spliced`**（内置 miniprot 拼接收纳，见对应节） |
 | 不要求精确基因结构，只求快 | 用 **miniprot / exonerate** 把参考蛋白比对投影到伪基因组 |
 | 没有 GPU，但对基因结构精度要求高 | 用本节的 Augustus 训练 + 预测流程（即 `reseq2gene predict`） |
 | 只需要编码区序列，不需要基因结构 | 跳过 `predict`，直接用 assembly 产物 |
@@ -436,7 +485,9 @@ pan 夹具（同一四倍体样本、字节相同的两画布）12 条断言全�
 样本自身保守基因训练一个样本特异的剪接模型，全程 CPU 可跑，且模型随数据
 自训练、不依赖预训练权重；代价是逐条记录预测、速度明显慢于 GPU 方法。
 miniprot / exonerate 最轻量、几分钟到几十分钟可完成，但只给出投影式的基因
-边界，剪接结构精度低于深度学习方法与自训练模型。
+边界，剪接结构精度低于深度学习方法与自训练模型。本管线的 `--spliced` 通道
+与投影工具同引擎同族（miniprot 子进程），差别在块级坐标直接进列投票、内含子
+列如实留 N、真删除如实 missing——收纳率实测见「属内收纳 A/B」节。
 
 ### 环境
 
@@ -589,6 +640,36 @@ Ref-B 四基因组链的完整性端与上节同款下游（ANNEVO Magnoliopsida
 - **成本线性、内存零增量**：墙钟 ×8 来自 Phase B 逐画布各走一遍（Phase A
   仍全局一次）；峰值内存与单参考完全同（33.8 GB，由 read-cache 主导，与画布
   数无关）。
+
+### 属内收纳 A/B：--spliced（Ref-A 属内批·最难样本）
+
+同一份样本、同一制式（与原始批同款 flags：dup-groups + k25 + flank5000 +
+cpu 32）各跑一遍。该样本是属内批缺失最重者：genes_full 3745/27381，missing
+3040 位点全部零摆放（本轮二进制复跑，manifest 逐列等于原批）：
+
+| 跑法 | 墙钟 | 峰值内存 | full / partial / missing（全部零摆放） | spliced 摆放 |
+|---|---:|---:|---|---|
+| 默认 | 12 m 56 s | 48.15 GB | 3745 / 20596 / 3040 | — |
+| `--spliced` | 12 m 39 s | 48.15 GB | 3658 / 20722 / 3001 | 2638 块 · 534 contig（查询库 26232 蛋白，无 cs 记录 0） |
+
+- **救回**：missing 3040 → 3001（−39；翻转矩阵 missing→full 2、missing→
+  partial 37、partial→full 9）；1380 行 manifest 新带 `spliced` 来源；
+- **成本在噪声内**：墙钟 12 m 56 s → 12 m 39 s、峰值内存 +4 MB——miniprot
+  一趟（26232 蛋白 × 534 contig）没抬任何一道台阶；
+- **救回幅度为何只有 −1.3%（实测边界）**：该样本的残余缺失在 **contig 层**
+  ——3001 个位点连可摆放 contig 都没有（reads 未收/组装缺口/真删除）。
+  本通道是**收纳器**不是召回器：它把已组装但零摆放的 contig 捡回位点，
+  位点上没有 contig 时任何蛋白层引擎都无中生有不了。profile-HMM 的重启
+  判据（references.md 末节）从此有了具体数字形状；
+- **full 净 −87 不是回归，是诚实降级**：98 行 full→partial 全部同时新带
+  `spliced` 来源且 covered_bp 下降（均值 −141 bp；抽查某位点——ID 匿名——
+  covered 1776→1496、identity 反升 0.9758→0.9799，17/98 本就是 dup 组成员）
+  ——第二份拷贝进场后列投票把分歧列如实翻 N，full 判定门（covered_frac ≥
+  0.9）随之破线。原先那是"全位点单一共识"的谎报形态，现在是两拷贝歧义的
+  如实形态；
+- **夹具与真批各钉一头**：多外显子链重建（3700 bp 内含子差碎蛋白簇）是
+  合成夹具 27/27 验证过的能力面；本最难样本的缺失谱由 contig 层缺口主导。
+  两个事实都写在这，不拿对方凑数。
 
 ## 性能（assembly 实测）
 
