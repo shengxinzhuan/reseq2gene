@@ -1018,20 +1018,23 @@ fn run_target_phase(
     Ok((res, tp))
 }
 
-/// 基因区提取·D 段：全套 target_* 产物 writer（与单物种旧格式一致）。
-/// G1：`--ploidy P` 位点召回旁路（单参考）。证据 = 幸存摆放 ∪ purge 快照，
-/// 四律判定见 reseq_graph::ploidy 模块注释。旁路语义：`out.target_*` 全套
-/// 共识产物照常先行落盘，本函数只新增 ploidy 表/等位 fasta 两文件并给
-/// summary JSON 注入 ploidy_* 键（条件块制式，默认路径 JSON 不变）。
-fn run_ploidy_single(
+/// 单画布倍性召回 worker（单参考与 pan 共用）：按声明 P 对 regions 召回。
+/// 返回 (params, seqid 名, 召回表, λ̂)；产物落盘由调用方负责（单/pan 布局不同）。
+/// 同源池比对必须拿参考文件真字节——`TargetRegion.seq` 是摆放列投票的样本共识
+/// （第三课），杂合区 N 会与等位臂自我相似导致误判纯合。
+fn ploidy_recall_canvas(
     cfg: &Config,
-    art: &Artifacts,
     res: &target::TargetResult,
     refs: &[target::RefRecord],
     unitigs: &[Unitig],
     coverage_peak: f64,
-) -> Result<(), Box<dyn Error>> {
-    use reseq_graph::ploidy::{self, PloidyParams, Verdict};
+) -> (
+    reseq_graph::ploidy::PloidyParams,
+    Vec<String>,
+    Vec<reseq_graph::ploidy::LocusRecall>,
+    f64,
+) {
+    use reseq_graph::ploidy::{self, PloidyParams};
     let pp = PloidyParams {
         ploidy: cfg.ploidy,
         min_dosage: cfg.ploidy_min_dosage,
@@ -1052,6 +1055,66 @@ fn run_ploidy_single(
     let (recalls, lam_est) =
         ploidy::recall_regions(&res.regions, &res.purge, unitigs, &pp, coverage_peak, refwin);
     let names: Vec<String> = refs.iter().map(|r| r.accession.clone()).collect();
+    (pp, names, recalls, lam_est)
+}
+
+/// 把 ploidy_* 键追加进 target_summary JSON（`rfind("}\n")` 注入制式；
+/// 默认路径 JSON 不含这些键——旁路承诺）。
+fn ploidy_json_inject(
+    cfg: &Config,
+    summary: &std::path::Path,
+    lam: f64,
+    nrow: usize,
+    recalled: usize,
+    collapsed: usize,
+    ambig: usize,
+) -> std::io::Result<()> {
+    let (ploidy, min_dosage) = (cfg.ploidy, cfg.ploidy_min_dosage);
+    if let Ok(js) = std::fs::read_to_string(summary) {
+        let block = format!(
+            concat!(
+                ",\n",
+                "  \"ploidy_ploidy\": {p},\n",
+                "  \"ploidy_lambda\": {ce:.2},\n",
+                "  \"ploidy_loci\": {n},\n",
+                "  \"ploidy_recalled\": {r},\n",
+                "  \"ploidy_collapsed\": {c},\n",
+                "  \"ploidy_ambig\": {a},\n",
+                "  \"ploidy_min_dosage\": {md}\n"
+            ),
+            p = ploidy,
+            ce = lam,
+            n = nrow,
+            r = recalled,
+            c = collapsed,
+            a = ambig,
+            md = min_dosage,
+        );
+        if let Some(close) = js.rfind("}\n") {
+            let mut js = js;
+            js.insert_str(close, &block);
+            std::fs::write(summary, js)?;
+        }
+    }
+    Ok(())
+}
+
+/// 基因区提取·D 段：全套 target_* 产物 writer（与单物种旧格式一致）。
+/// G1：`--ploidy P` 位点召回旁路（单参考）。证据 = 幸存摆放 ∪ purge 快照，
+/// 四律判定见 reseq_graph::ploidy 模块注释。旁路语义：`out.target_*` 全套
+/// 共识产物照常先行落盘，本函数只新增 ploidy 表/等位 fasta 两文件并给
+/// summary JSON 注入 ploidy_* 键（条件块制式，默认路径 JSON 不变）。
+fn run_ploidy_single(
+    cfg: &Config,
+    art: &Artifacts,
+    res: &target::TargetResult,
+    refs: &[target::RefRecord],
+    unitigs: &[Unitig],
+    coverage_peak: f64,
+) -> Result<(), Box<dyn Error>> {
+    use reseq_graph::ploidy::{self, Verdict};
+    let (pp, names, recalls, lam_est) =
+        ploidy_recall_canvas(cfg, res, refs, unitigs, coverage_peak);
     let tsv = std::path::PathBuf::from(format!("{}.ploidy.tsv", cfg.output.display()));
     let fa = std::path::PathBuf::from(format!("{}.ploidy_alleles.fa", cfg.output.display()));
     let (nrow, nrec) = ploidy::write_ploidy_tsv(&tsv, &names, &res.regions, &recalls, &pp)?;
@@ -1070,32 +1133,15 @@ fn run_ploidy_single(
         nfa,
         nrow,
     );
-    if let Ok(js) = std::fs::read_to_string(&art.target_summary) {
-        let block = format!(
-            concat!(
-                ",\n",
-                "  \"ploidy_ploidy\": {p},\n",
-                "  \"ploidy_lambda\": {ce:.2},\n",
-                "  \"ploidy_loci\": {n},\n",
-                "  \"ploidy_recalled\": {r},\n",
-                "  \"ploidy_collapsed\": {c},\n",
-                "  \"ploidy_ambig\": {a},\n",
-                "  \"ploidy_min_dosage\": {md}\n"
-            ),
-            p = cfg.ploidy,
-            ce = lam_est,
-            n = nrow,
-            r = cnt(Verdict::Recalled),
-            c = cnt(Verdict::Collapsed),
-            a = cnt(Verdict::Ambig),
-            md = cfg.ploidy_min_dosage,
-        );
-        if let Some(close) = js.rfind("}\n") {
-            let mut js = js;
-            js.insert_str(close, &block);
-            std::fs::write(&art.target_summary, js)?;
-        }
-    }
+    ploidy_json_inject(
+        cfg,
+        &art.target_summary,
+        lam_est,
+        nrow,
+        cnt(Verdict::Recalled),
+        cnt(Verdict::Collapsed),
+        cnt(Verdict::Ambig),
+    )?;
     eprintln!("[reseq2gene] → {} / {}", tsv.display(), fa.display());
     let _ = nrec;
     Ok(())
@@ -1312,6 +1358,58 @@ fn run_pan_assembly(
         }
     })?;
     eprintln!("[reseq2gene] → {}", pan_path.display());
+    // ---- G：多倍体位点召回（--ploidy，与 --phase 互斥）：画布只当坐标锚，
+    // 四律逐画布独立成立；逐画布 ploidy.tsv，等位序列全画布一个文件（记录名
+    // 带画布前缀）。参考仍逐画布重载（任一时刻只驻留一个基因组；召回共识序列
+    // 驻留到 fasta 落盘——量级 = 目标区，不是基因组）。----
+    if cfg.ploidy > 0 {
+        use reseq_graph::ploidy::{self, Verdict};
+        let mut store: Vec<(String, Vec<String>, Vec<ploidy::LocusRecall>, f64)> = Vec::new();
+        for (si, sp) in cfg.species.iter().enumerate() {
+            let refs = target::read_reference(&sp.genome)?;
+            let (pp, names, recalls, lam) =
+                ploidy_recall_canvas(cfg, &targets[si], &refs, unitigs, coverage_peak);
+            let stem = std::path::PathBuf::from(format!("{}.{}", cfg.output.display(), sp.name));
+            let art_sp = artifact_paths(&stem)?;
+            let tsv = std::path::PathBuf::from(format!("{}.ploidy.tsv", stem.display()));
+            let (nrow, _) =
+                ploidy::write_ploidy_tsv(&tsv, &names, &targets[si].regions, &recalls, &pp)?;
+            let cnt = |v: Verdict| recalls.iter().filter(|r| r.verdict == v).count();
+            eprintln!(
+                "[reseq2gene] ploidy[{}]: P={} λ̂={:.1}｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}（表 {} 行）",
+                sp.name,
+                cfg.ploidy,
+                lam,
+                cnt(Verdict::Recalled),
+                cnt(Verdict::Collapsed),
+                cnt(Verdict::Single),
+                cnt(Verdict::LowDepth),
+                cnt(Verdict::Absence),
+                cnt(Verdict::Ambig),
+                nrow,
+            );
+            ploidy_json_inject(
+                cfg,
+                &art_sp.target_summary,
+                lam,
+                nrow,
+                cnt(Verdict::Recalled),
+                cnt(Verdict::Collapsed),
+                cnt(Verdict::Ambig),
+            )?;
+            store.push((sp.name.clone(), names, recalls, lam));
+        }
+        let fa = std::path::PathBuf::from(format!("{}.ploidy_alleles.fa", cfg.output.display()));
+        let cvs: Vec<ploidy::PloidyCanvas<'_>> = store
+            .iter()
+            .zip(targets.iter())
+            .map(|((sp, names, recalls, _), tg)| {
+                (sp.as_str(), names.as_slice(), tg.regions.as_slice(), recalls.as_slice())
+            })
+            .collect();
+        let nfa = ploidy::write_ploidy_alleles_multi(&fa, &cvs)?;
+        eprintln!("[reseq2gene] ploidy: 全画布等位序列 {} 条 → {}", nfa, fa.display());
+    }
     // ---- P：F1 亚基因组分相：互斥归属 → 过滤重抽取 → 纯净切片（禁借用）----
     // gapfill/local-asm 碱基不进 placement，所以 purity 必须整条抽取链重走，
     // 不能事后重画；ram 读段缓存让第二遍只贵一个抽取。

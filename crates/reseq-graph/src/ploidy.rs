@@ -788,44 +788,63 @@ pub fn write_ploidy_tsv(
     Ok((recalls.len(), n_recalled))
 }
 
+/// 单画布等位 fasta 出集：(画布 tag, seqid 名, regions, 召回表)。tag 为空即
+/// 单参考布局（记录名 `locusN_Ai`，与 pan 前缀制式逐字节兼容）。
+pub type PloidyCanvas<'a> = (&'a str, &'a [String], &'a [TargetRegion], &'a [LocusRecall]);
+
 /// `out.ploidy_alleles.fa`：仅 `recalled` 位点的分簇共识逐条写出
 /// （collapse/single 不出序列——铁律 1 的产物面兑现）。返回条数。
+/// 单参考入口 = multi 的空 tag 特例：产物与 pan 版逐字节兼容。
 pub fn write_ploidy_alleles(
     path: &Path,
     seqid_names: &[String],
     regions: &[TargetRegion],
     recalls: &[LocusRecall],
 ) -> Result<usize, CommonError> {
+    write_ploidy_alleles_multi(path, &[("", seqid_names, regions, recalls)])
+}
+
+/// pan 多画布版：全画布共写一个 fasta，记录名前缀画布 tag（`{sp}_locusN_Ai`）
+/// 避免跨画布撞名；坐标/seqid 各自照旧（画布只当坐标锚，铁律语义逐画布独立）。
+/// 返回条数。
+pub fn write_ploidy_alleles_multi(
+    path: &Path,
+    canvases: &[PloidyCanvas<'_>],
+) -> Result<usize, CommonError> {
     let f = crate::phase::create_with_parent(path)?;
     let mut w = std::io::BufWriter::new(f);
     let mut n = 0usize;
-    for rec in recalls {
-        if rec.verdict != Verdict::Recalled {
-            continue;
-        }
-        let r = &regions[rec.region];
-        let name = seqid_names
-            .get(r.def.seqid_idx)
-            .cloned()
-            .unwrap_or_else(|| format!("seq{}", r.def.seqid_idx));
-        for (i, pt) in rec.parts.iter().enumerate() {
-            let Some(cs) = &pt.consensus else { continue };
-            writeln!(
-                w,
-                ">locus{}_A{} seqid={} dosage={:.2} het={} fragmented={} contigs={}",
-                rec.region + 1,
-                i + 1,
-                name,
-                pt.dosage,
-                pt.het_sites,
-                u8::from(pt.fragmented),
-                pt.contigs.len(),
-            )?;
-            for chunk in cs.chunks(60) {
-                w.write_all(chunk)?;
-                w.write_all(b"\n")?;
+    for &(tag, seqid_names, regions, recalls) in canvases {
+        let prefix = if tag.is_empty() { String::new() } else { format!("{tag}_") };
+        for rec in recalls {
+            if rec.verdict != Verdict::Recalled {
+                continue;
             }
-            n += 1;
+            let r = &regions[rec.region];
+            let name = seqid_names
+                .get(r.def.seqid_idx)
+                .cloned()
+                .unwrap_or_else(|| format!("seq{}", r.def.seqid_idx));
+            for (i, pt) in rec.parts.iter().enumerate() {
+                let Some(cs) = &pt.consensus else { continue };
+                writeln!(
+                    w,
+                    ">{}locus{}_A{} seqid={} dosage={:.2} het={} fragmented={} contigs={}",
+                    prefix,
+                    rec.region + 1,
+                    i + 1,
+                    name,
+                    pt.dosage,
+                    pt.het_sites,
+                    u8::from(pt.fragmented),
+                    pt.contigs.len(),
+                )?;
+                for chunk in cs.chunks(60) {
+                    w.write_all(chunk)?;
+                    w.write_all(b"\n")?;
+                }
+                n += 1;
+            }
         }
     }
     w.flush()?;
