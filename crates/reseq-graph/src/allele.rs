@@ -294,8 +294,9 @@ fn complexity(u: &Unitig, flip: bool, start: i64, end: i64) -> f64 {
 }
 
 /// 在允许的坐标偏移内，找使匹配碱基数最多的对齐；返回 (identity, 比较位点数, shift)。
+/// `pub(crate)`：等位判定（purge）与倍性分簇（ploidy）共用同一对齐语义。
 #[allow(clippy::too_many_arguments)]
-fn pair_identity(
+pub(crate) fn pair_identity(
     a: &Unitig,
     pa: &TargetPlacement,
     b: &Unitig,

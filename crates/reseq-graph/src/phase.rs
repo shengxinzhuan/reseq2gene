@@ -142,7 +142,7 @@ pub fn count(assigns: &[PhaseAssign]) -> PhaseCounts {
     c
 }
 
-fn create_with_parent(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_with_parent(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
