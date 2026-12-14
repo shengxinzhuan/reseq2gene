@@ -85,7 +85,7 @@
   <!-- ============ panel 3: recruitment ============ -->
   <rect x="50" y="536" width="1140" height="248" rx="16" fill="#FCFCFE" stroke="#D9D9D9" stroke-width="1.6" stroke-dasharray="8 6"/>
   <circle cx="84" cy="570" r="16" fill="#722ED1"/><text x="84" y="576" font-size="16" font-weight="bold" fill="#fff" text-anchor="middle">3</text>
-  <text x="112" y="576" font-size="16" font-weight="bold" fill="#333">招募与定位：磁铁 + 船锚，把 contig 挂回“表哥”的位置</text>
+  <text x="112" y="576" font-size="15" font-weight="bold" fill="#333">招募与定位：磁铁 + 船锚 + 默认 miniprot 剪接收纳，三通道把 contig 挂回“表哥”的位置</text>
 
   <rect x="150" y="660" width="940" height="26" rx="13" fill="#D9F7BE" stroke="#389E0D" stroke-width="2.5"/>
   <rect x="280" y="660" width="50" height="26" fill="none" stroke="#FA8C16" stroke-width="3" stroke-dasharray="7 5"/>
@@ -120,6 +120,7 @@
 
   <text x="620" y="720" font-size="12.5" font-weight="bold" fill="#595959" text-anchor="middle">图只按 reads 证据成形：参考只“贴标签”、不改连接 —— 真通的还是硬凑的，可逐条核对</text>
   <text x="620" y="744" font-size="12.5" fill="#8C8C8C" text-anchor="middle">橙色虚线框 = 注释里的基因窗口（± flank 5 kb）；多条 contig 投票定位置与朝向，拿不准就宁缺毋滥</text>
+  <text x="620" y="768" font-size="12.5" fill="#CF1322" text-anchor="middle">第三通道（默认开启的主力）：miniprot 拼接收纳——两通道都没放上的 contig 按蛋白→基因组剪接、进同一列投票池（--no-spliced 退出）</text>
 
   <line x1="620" y1="784" x2="620" y2="810" stroke="#595959" stroke-width="3" marker-end="url(#arr)"/>
 

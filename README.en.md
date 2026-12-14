@@ -8,7 +8,10 @@
 species' genome FASTA + GFF/GTF annotation**, it first assembles the sample's
 Illumina reads **globally de novo** into contigs (the reference is entirely
 uninvolved during assembly), then locates and projects those sequences back
-onto the annotated gene windows **in reference coordinates**, building a
+onto the annotated gene windows **in reference coordinates** through **three
+placement channels**: reference-unique DNA k-mers, protein anchors, and the
+**default-on miniprot spliced acceptance** — the third being the workhorse
+under high within-genus divergence (`--no-spliced` opts out). The result is a
 sample pseudo-genome (`target_pseudo.fa`). Gene-structure prediction is
 deliberately decoupled and optional.
 
@@ -49,17 +52,24 @@ deliver sample-specific gene structures. Key advantages:
   Recruitment success is far less sensitive to the sample–reference kinship
   distance than DNA k-mers alone, pushing the "all near hits, no far hits"
   systematic bias as low as possible;
+- **Spliced acceptance (third channel, the default workhorse)**: the assembly
+  main path drives a miniprot subprocess **by default**, taking contigs that
+  neither of the first two channels could place and accepting them as
+  gap-free splice blocks into the same column-vote pool — the high-divergence
+  workhorse (within-genus point divergence ~10–25%). On the hardest measured
+  sample: missing 3,040 → 3,001, 2,638 splice blocks placed, wall/memory delta
+  within noise (12 m 56 s → 12 m 39 s, +4 MB; see the "Within-genus
+  acceptance A/B" section for the honest-demotion reading). `--no-spliced`
+  opts out, and opted-out artifacts are byte-identical to the pre-default
+  path (dual-track baselines pinned). It is a *rescue* channel, not a recall
+  oracle: without a contig at a locus, no protein-level engine can conjure
+  one from nothing;
 - **Coordinates = reference coordinates**: the pseudo-genome inherits the
   reference chromosome frame, so predictions can be compared against, traced
   to, and merged with the reference annotation directly;
 - **Prediction is decoupled**: the same `target_pseudo.fa` can go to the
   built-in CPU Augustus self-training, or ANNEVO / Helixer / Tiberius (GPU),
   or miniprot / exonerate (protein projection);
-- **Spliced acceptance**: the assembly main path drives a miniprot subprocess
-  **by default**, rescuing genes lost to shattered seeds in high-divergence,
-  multi-exon scenarios as splice-aware blocks (`--no-spliced` opts out; the
-  opted-out artifacts are byte-identical to the pre-default path, pinned by a
-  dual-track baseline);
 - **Diploid-aware**: allele grouping and redundant-clone purging, with
   `--alt-pseudo` writing a second set of allele-specific pseudo-chromosomes;
 - **Engineered**: single Rust binary, all-core parallelism, every dependency
@@ -72,8 +82,8 @@ recruitment → target sequences):
 |---|---|---|
 | Goal | 353 nuclear markers (phylogenomics) | full annotated coding space + optional gene structures |
 | Reference form | gene-level orthologous CDS (scraped from Kew ToL or user-supplied); no genome/annotation | reference genome FASTA + GFF/GTF (required) |
-| Recruitment | exact 31-mer hash filtering of reads → per-locus greedy assembly (41-mer, weighted by reference position; not a standard weighted dBG) | global cDBG assembly → dual-channel (reference-unique DNA k-mers + protein anchors) placement and projection |
-| Divergence tolerance | relies on exact k-mer matches; sensitivity drops first as divergence grows | peptide-level "domain-style" recognition; still lands under heavy DNA divergence |
+| Recruitment | exact 31-mer hash filtering of reads → per-locus greedy assembly (41-mer, weighted by reference position; not a standard weighted dBG) | global cDBG assembly → three-channel (reference-unique DNA k-mers + protein anchors + miniprot spliced acceptance, default-on) placement and projection |
+| Divergence tolerance | relies on exact k-mer matches; sensitivity drops first as divergence grows | peptide-level "domain-style" recognition plus profile-based splice acceptance (miniprot, default-on); still lands under ~10–25% within-genus point divergence |
 | Output | per-gene sequences | reference-coordinate pseudo-genome + manifest (+ optional GFF3/GTF) |
 | Diploid/alleles | none (single consensus) | allele grouping / purging / second allele pseudo-genome |
 | Implementation | multithreaded Python (authors report <30 min, <10 GB per sample) | single Rust binary; counting, bucketing, assembly and placement all parallel |
@@ -85,7 +95,8 @@ the problem this tool solves.
 The software is **one main step, with two optional extensions around it**:
 
 1. **Step 1: assembly** — build contigs from reads, place them on reference
-   gene regions via reference-unique DNA k-mers / protein anchors, and output
+   gene regions via three channels — reference-unique DNA k-mers / protein
+   anchors / **default-on miniprot spliced acceptance** — and output
    gene-region sequences and pseudo-chromosomes; its optional pre-processing
    **dupscan** (tandem / proximal duplicate grouping, see the "Tandem /
    proximal duplicates" section) and the optional parallel **panorth /
