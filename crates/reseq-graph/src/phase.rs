@@ -404,6 +404,7 @@ mod tests {
             let res = TargetResult {
                 regions: vec![tr],
                 stats: Default::default(),
+                timings: Default::default(),
                 purge: Default::default(),
                 novel: Vec::new(),
                 novel_alt: Vec::new(),

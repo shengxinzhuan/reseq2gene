@@ -92,6 +92,10 @@ pub struct PurgeStats {
     /// gang 豁免：因两摆放主导成员不同而跳过的等位判定次数
     /// （建图 + primary 复验各计一次；仅 `--dup-groups` 激活时非零）。
     pub gang_exempt_pairs: usize,
+    /// G6 熔断：命中 pair 预算、放弃等位判定的 region 数（宁留勿删，摆放全保）。
+    pub aborted_regions: usize,
+    /// 熔断 region 里被保留的摆放数（= 这些 region 未经等位清理）。
+    pub aborted_placements: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -124,6 +128,13 @@ pub struct AlleleParams {
     /// 会把高剂量真等位当"全深度旁系"误删。0 = 二倍体语义（默认，字节不变）。
     pub max_cov_frac: f64,
     pub polyploid: usize,
+    /// G6 熔断：单 region 允许扫描的 (i,j) 对预算（廉价拒绝也算数）。
+    /// 串联阵列位点百万级摆放两两比对是单线程 O(n²) 黑洞（实测 80 万条一段
+    /// 烧 4788 s）；超预算即放弃该 region 的等位判定、摆放全保（与 n<2 同
+    /// 语义，宁留勿删）。**默认 0 = 不限（旧行为，逐字节）**：守卫批实测
+    /// 合法串联段（2 段/13,823 摆放）可触 1e7 → 默认开启破坏产物基线，
+    /// 转 opt-in（百万级阵列建议 1e7）。
+    pub pair_budget: u64,
 }
 
 impl Default for AlleleParams {
@@ -138,6 +149,7 @@ impl Default for AlleleParams {
             coverage_peak: 0.0,
             max_cov_frac: 0.70,
             polyploid: 0,
+            pair_budget: 0,
         }
     }
 }
@@ -456,6 +468,7 @@ pub fn purge_alleles(
         Vec<AlleleGroup>,
         Vec<HetSite>,
         usize,
+        usize,
     )> = placements
         .par_iter_mut()
         .enumerate()
@@ -466,7 +479,7 @@ pub fn purge_alleles(
             let mut exempt = 0usize;
             let n = slot.len();
             if n < 2 {
-                return (None, purged, groups, het_out, exempt);
+                return (None, purged, groups, het_out, exempt, 0);
             }
             // 预计算每个摆放的优势成员（gang region 才有意义）。
             let slices: &[(i64, i64)] = gang_slices.map_or(&[][..], |g| &g[ri]);
@@ -486,12 +499,25 @@ pub fn purge_alleles(
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_unstable_by_key(|&i| slot[i].start);
         let mut active: Vec<usize> = Vec::new();
+        // G6 熔断：本 region 可扫描的 pair 数（retain 扫 + 内层扫都算，以
+        // retain 前的 active 长为保守上界）。order 与 active 均确定性演化，
+        // 断点可复现；0 = 不限（旧行为）。
+        let mut work_left = p.pair_budget;
+        let mut aborted = false;
 
         for &i in &order {
             let (si, ei) = {
                 let pl = &slot[i];
                 (pl.start, pl.start + pl.len as i64)
             };
+            if p.pair_budget > 0 {
+                let cost = 2 * active.len() as u64 + 1;
+                if work_left < cost {
+                    aborted = true;
+                    break;
+                }
+                work_left -= cost;
+            }
             active.retain(|&j| {
                 let pj = &slot[j];
                 pj.start + pj.len as i64 > si
@@ -519,6 +545,11 @@ pub fn purge_alleles(
                     exempt += 1;
                     continue;
                 }
+                if find(&mut uf, i) == find(&mut uf, j) {
+                    // 传递闭包已在同一分量：pair_identity 不改变连通性，跳过
+                    // （豁免计数在其之前完成、分量归属不变 → 逐字节等价）。
+                    continue;
+                }
                 let Some((ident, _, _)) = pair_identity(
                     a,
                     pa,
@@ -540,6 +571,11 @@ pub fn purge_alleles(
                 }
             }
             active.push(i);
+        }
+        if aborted {
+            // 熔断：该 region 放弃等位判定。摆放原样保留（kept=None 即不动），
+            // 半途 union 与豁免计数一并作废——要么整段可信，要么整段弃用。
+            return (None, Vec::new(), Vec::new(), Vec::new(), 0, n);
         }
 
         // ---- 2. 连通分量 → 选 primary，逐成员复验后清理 ----
@@ -678,10 +714,10 @@ pub fn purge_alleles(
         } else {
             None
         };
-        (kept, purged, groups, het_out, exempt)
+        (kept, purged, groups, het_out, exempt, 0)
         })
         .collect();
-    for (ri, (kept, pv, gv, hv, ex)) in per_region.into_iter().enumerate() {
+    for (ri, (kept, pv, gv, hv, ex, ab)) in per_region.into_iter().enumerate() {
         if let Some(k) = kept {
             placements[ri] = k;
         }
@@ -689,6 +725,10 @@ pub fn purge_alleles(
         res.groups.extend(gv);
         res.het.extend(hv);
         res.stats.gang_exempt_pairs += ex;
+        if ab > 0 {
+            res.stats.aborted_regions += 1;
+            res.stats.aborted_placements += ab;
+        }
     }
 
     // ---- 3. 汇总 ----
@@ -821,6 +861,138 @@ mod tests {
         assert_eq!(res.purged.len(), 1);
         assert_eq!(res.purged[0].class, PurgeClass::Contained);
         assert_eq!(res.purged[0].het_sites, 0);
+        assert_eq!(pls[0].len(), 1);
+    }
+
+    // ---- G6 purge 熔断 ----
+
+    #[test]
+    fn pair_budget_unlimited_matches_large_budget_byte_identical() {
+        // 预算 0（默认/opt-in 关）与未触顶大预算：结果逐字节一致（预算只在触顶段起作用）。
+        let a = rand_seq(1500, 7);
+        let mut contigs = Vec::new();
+        let mut region = Vec::new();
+        for k in 0..4usize {
+            let mut s = a.clone();
+            mutate(&mut s, 300 + 60 * k);
+            mutate(&mut s, 1200 + 37 * k);
+            contigs.push(unitig(s));
+            region.push(dna(k, 250, 1500));
+        }
+        let run = |budget: u64| {
+            let mut pls = vec![region.clone()];
+            let res = purge_alleles(
+                &contigs,
+                &mut pls,
+                &AlleleParams {
+                    pair_budget: budget,
+                    ..AlleleParams::default()
+                },
+                None,
+            );
+            (
+                format!("{:?}", res.purged),
+                format!("{:?}", res.groups),
+                format!("{:?}", res.het),
+                format!("{:?}", pls[0]),
+            )
+        };
+        let legacy = run(0);
+        let within = run(10_000_000);
+        assert_eq!(legacy.0, within.0);
+        assert_eq!(legacy.1, within.1);
+        assert_eq!(legacy.2, within.2);
+        assert_eq!(legacy.3, within.3);
+    }
+
+    #[test]
+    fn tiny_pair_budget_aborts_region_and_keeps_all_placements() {
+        // 该 pair 在不限预算下会删 1 条；预算=1 时整段熔断：摆放全保、只计数。
+        let a = rand_seq(1500, 7);
+        let mut b = a.clone();
+        mutate(&mut b, 700);
+        mutate(&mut b, 900);
+        let contigs = vec![unitig(a), unitig(b)];
+        let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
+        let res = purge_alleles(
+            &contigs,
+            &mut pls,
+            &AlleleParams {
+                pair_budget: 1,
+                ..AlleleParams::default()
+            },
+            None,
+        );
+        assert!(res.purged.is_empty() && res.groups.is_empty() && res.het.is_empty());
+        assert_eq!(res.stats.aborted_regions, 1);
+        assert_eq!(res.stats.aborted_placements, 2);
+        assert_eq!(pls[0].len(), 2, "熔断语义 = 宁留勿删");
+    }
+
+    #[test]
+    fn pair_budget_abort_is_region_local_and_deterministic() {
+        // region0 正常（4 pair 预算内），region1 百万级拷贝（触顶熔断）；
+        // 同输入重跑逐字节一致。
+        let a = rand_seq(1500, 21);
+        let mut b = a.clone();
+        mutate(&mut b, 700);
+        mutate(&mut b, 900);
+        let mut contigs = vec![unitig(a.clone()), unitig(b)];
+        for _ in 0..200 {
+            contigs.push(unitig(a.clone()));
+        }
+        let mk = || -> Vec<Vec<TargetPlacement>> {
+            let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
+            pls.push((2..202).map(|c| dna(c, 250, 1500)).collect());
+            pls
+        };
+        let run = || {
+            let mut pls = mk();
+            let res = purge_alleles(
+                &contigs,
+                &mut pls,
+                &AlleleParams {
+                    pair_budget: 1000,
+                    ..AlleleParams::default()
+                },
+                None,
+            );
+            (
+                format!("{:?}", res.purged),
+                format!("{:?}", res.stats),
+                pls.iter().map(|v| v.len()).collect::<Vec<_>>(),
+            )
+        };
+        let (dbg1, st1, keep1) = run();
+        let (dbg2, st2, keep2) = run();
+        assert_eq!(dbg1, dbg2, "熔断断点必须可复现");
+        assert_eq!(st1, st2);
+        assert_eq!(keep1, keep2);
+        assert_eq!(dbg1.matches("region: 0").count(), 1, "region0 应正常 purge");
+        assert_eq!(keep1, vec![1, 200], "region0 删冗、region1 熔断全保");
+        assert!(st1.contains("aborted_regions: 1") && st1.contains("aborted_placements: 200"));
+    }
+
+    #[test]
+    fn chained_component_survives_same_set_skip() {
+        // a∪b、a∪c 建图后 (b,c) 已在同一分量——同集跳过不得改变分量/复验结果。
+        let a = rand_seq(1500, 7);
+        let mut m1 = a.clone();
+        mutate(&mut m1, 300);
+        mutate(&mut m1, 320);
+        let mut m2 = a.clone();
+        mutate(&mut m2, 700);
+        mutate(&mut m2, 900);
+        let contigs = vec![unitig(a), unitig(m1), unitig(m2)];
+        let mut pls = vec![vec![
+            dna(0, 250, 1500),
+            dna(1, 250, 1500),
+            dna(2, 250, 1500),
+        ]];
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        assert_eq!(res.groups.len(), 1, "三条近同拷贝须归一个分量");
+        assert_eq!(res.purged.len(), 2);
+        assert_eq!(res.het.len(), 4, "primary 对两 alt 各复验出 2 个位点");
         assert_eq!(pls[0].len(), 1);
     }
 

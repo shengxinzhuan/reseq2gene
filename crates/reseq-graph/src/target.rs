@@ -78,6 +78,10 @@ pub struct TargetParams {
     /// 覆盖门随之重参数化：等位分支可合法携带 1..P−1 份拷贝，二倍体先验
     /// （单条等位 ≈ λ/2）会误删高剂量真等位（详见 allele::comparable_pair）。
     pub polyploid: usize,
+    /// G6 purge 熔断：单 region 可扫描的等位 pair 预算（**默认 0 = 不限/旧
+    /// 行为**；守卫批实测合法串联段可触 1e7，故 opt-in）。超预算的 region
+    /// 放弃等位判定、摆放全保（详见 allele::purge_alleles）。
+    pub allele_pair_budget: u64,
     /// PE 链接救援要求的最少一致链接数（默认 2）。
     pub novel_min_links: usize,
     /// 拼接受体蛋白通道；G3 起 CLI 默认 Some（关 = `--no-spliced`，产物逐字节
@@ -108,6 +112,7 @@ impl TargetParams {
             novel_min_orf_aa: 90,
             novel_min_links: 2,
             polyploid: 0,
+            allele_pair_budget: 0,
             spliced: None,
         }
     }
@@ -248,6 +253,9 @@ pub struct TargetStats {
     pub purged_bp: u64,
     /// contig 级等位比较得到的候选杂合位点数。
     pub het_sites: usize,
+    /// G6 熔断触顶的 region 数 / 摆放数（默认路径不触顶 = 0，JSON 无痕迹）。
+    pub purge_aborted_regions: usize,
+    pub purge_aborted_placements: usize,
     // ---- 无参考同源救援 ----
     pub novel_pe: usize,
     pub novel_orf: usize,
@@ -272,10 +280,28 @@ pub struct TargetStats {
     pub local_asm_regions: usize,
 }
 
+/// target 段内部分阶段耗时（秒）。计时常采集（开销 ns 级），但 banner 由
+/// `RESEQ_DEBUG_TIMINGS` 门控；**不进任何产物**（summary JSON 手写字段不含它），
+/// 全部轨道 md5 逐字节照旧。用途：钉死 Phase B 首画布 78× 冷成本的构成。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TargetTimings {
+    pub dna_index: f64,
+    pub dna_scan: f64,
+    pub prot_index: f64,
+    pub prot_scan: f64,
+    pub spliced: f64,
+    pub pe: f64,
+    pub novel: f64,
+    pub purge: f64,
+    pub vote: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct TargetResult {
     pub regions: Vec<TargetRegion>,
     pub stats: TargetStats,
+    /// target 段拆解计时（CLI 门控 banner 消费，不落产物）。
+    pub timings: TargetTimings,
     /// 被 purge 的等位/冗余片段及候选杂合位点（用于单独输出）。
     pub purge: PurgeResult,
     /// 无参考同源的救援候选 primary（单独 FASTA/GFF 输出）。
@@ -1369,12 +1395,20 @@ pub fn extract_targets_with_links(
         num_regions: regions.len(),
         ..TargetStats::default()
     };
+    // 分段计时（RESEQ_DEBUG_TIMINGS 门控输出；见 TargetTimings 注释）
+    let mut tg = TargetTimings::default();
+    let mut tv = std::time::Instant::now();
+    let mut mark = |v: &mut f64| {
+        *v = tv.elapsed().as_secs_f64();
+        tv = std::time::Instant::now();
+    };
 
     // ---- 1. DNA 唯一 k-mer 锚定 ----
     // 每条 contig 的锚定是独立纯函数；真实数据上 gene region 参考索引可达
     // 数亿条 k-mer，串行扫描 1800 万 contig 会成为整个提取阶段的主瓶颈。
     // 并行收集后按 contig 顺序落盘，保持 placements 的顺序确定。
     let idx = TargetIndex::build(refs, &regions, p.seed_k);
+    mark(&mut tg.dna_index);
     let dna_hits: Vec<(usize, usize, i64, bool, usize)> = contigs
         .par_iter()
         .enumerate()
@@ -1395,6 +1429,7 @@ pub fn extract_targets_with_links(
         placed.insert(ci, (rid, start, flip));
         stats.dna_placements += 1;
     }
+    mark(&mut tg.dna_scan);
 
     // ---- 2. 蛋白锚定（抗同义/部分非同义突变） ----
     if !cds.is_empty() && p.protein_k >= 2 {
@@ -1408,6 +1443,7 @@ pub fn extract_targets_with_links(
         };
         let pidx = ProteinIndex::build(refs, cds, &regions, pp.k);
         stats.cds_used = pidx.cds_count();
+        mark(&mut tg.prot_index);
         let prot_hits: Vec<(usize, usize, i64, bool, usize)> = contigs
             .par_iter()
             .enumerate()
@@ -1432,6 +1468,7 @@ pub fn extract_targets_with_links(
             stats.protein_placements += 1;
         }
     }
+    mark(&mut tg.prot_scan);
 
     // ---- 2b. 拼接受体蛋白锚定（miniprot 子进程；opt-in）----
     // 只投未摆放 contig：属内批钉死 missing=100% 零摆放，本通道的靶区就是
@@ -1455,6 +1492,7 @@ pub fn extract_targets_with_links(
             placed.insert(pc.contig, (pc.region, pc.start, pc.flip));
         }
     }
+    mark(&mut tg.spliced);
 
     // ---- 3. PE 链接招募：邻居的起点用参考短 k-mer 校正后才投影 ----
     if !links.is_empty() {
@@ -1520,6 +1558,7 @@ pub fn extract_targets_with_links(
             }
         }
     }
+    mark(&mut tg.pe);
 
     // ---- 3b. 无参考同源救援（recall-first：不回写 placements，单独输出） ----
     // 物种特有/分歧过深的基因没有参考 k-mer，也没有可用的蛋白锚点：
@@ -1688,6 +1727,7 @@ pub fn extract_targets_with_links(
             .map(|n| contigs[n.contig].seq.len() as u64)
             .sum();
     }
+    mark(&mut tg.novel);
 
     // ---- 4. 等位识别 / purge（二倍体杂合位点） ----
     // gang 激活时把成员片段（region 局部坐标）交给 purge 做同组豁免；
@@ -1725,6 +1765,7 @@ pub fn extract_targets_with_links(
             coverage_peak: p.sample_coverage_peak,
             max_cov_frac: p.allele_max_cov_frac,
             polyploid: p.polyploid,
+            pair_budget: p.allele_pair_budget,
         },
         dup.as_ref().map(|_| &gang_slices[..]),
     );
@@ -1767,6 +1808,8 @@ pub fn extract_targets_with_links(
     stats.purged_contigs = purge.stats.purged_contigs;
     stats.purged_bp = purge.stats.purged_bp;
     stats.het_sites = purge.stats.het_sites;
+    stats.purge_aborted_regions = purge.stats.aborted_regions;
+    stats.purge_aborted_placements = purge.stats.aborted_placements;
     stats.contigs_placed = placements
         .iter()
         .flatten()
@@ -1790,6 +1833,7 @@ pub fn extract_targets_with_links(
         .flatten()
         .filter(|x| matches!(x.source, PlacementSource::Pe))
         .count();
+    mark(&mut tg.purge);
     // 每个区域的投影/逐位投票互相独立，按区域并行；collect 保序，
     // 因此输出与串行版本逐字节一致。
     let out: Vec<TargetRegion> = placements
@@ -1856,6 +1900,7 @@ pub fn extract_targets_with_links(
             }
         })
         .collect();
+    mark(&mut tg.vote);
 
     // 汇总统计在并行投影之后统一结算。
     stats.placements = out.iter().map(|r| r.placements.len()).sum();
@@ -1869,6 +1914,7 @@ pub fn extract_targets_with_links(
     Ok(TargetResult {
         regions: out,
         stats,
+        timings: tg,
         purge,
         novel,
         novel_alt,
@@ -3310,6 +3356,17 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
             text.insert_str(close, &block);
         }
     }
+    // G6 purge 熔断记账（不触顶零痕迹：默认轨 JSON 逐字节不变）
+    if s.purge_aborted_regions > 0 {
+        let block = format!(
+            ",\n  \"purge_aborted_regions\": {r},\n  \"purge_aborted_placements\": {p}\n",
+            r = s.purge_aborted_regions,
+            p = s.purge_aborted_placements
+        );
+        if let Some(close) = text.rfind("}\n") {
+            text.insert_str(close, &block);
+        }
+    }
     text
 }
 
@@ -3994,6 +4051,7 @@ mod tests {
                 placements: Vec::new(),
             }],
             stats: TargetStats::default(),
+            timings: Default::default(),
             purge: Default::default(),
             novel: Vec::new(),
             novel_alt: Vec::new(),
@@ -4091,6 +4149,7 @@ mod tests {
                 regions: vec![canvas_region(0, 20_000, vec![gene("c", 1000, 3000, "dA", '+')],
                     painted(20_000, 1000..3000, 1050..1060))],
                 stats: TargetStats::default(),
+                timings: Default::default(),
                 purge: Default::default(),
                 novel: Vec::new(),
                 novel_alt: Vec::new(),
@@ -4102,6 +4161,7 @@ mod tests {
                 regions: vec![canvas_region(500, 20_500, vec![gene("c", 6000, 8000, "rB", '+')],
                     vec![b'N'; 20_000])],
                 stats: TargetStats::default(),
+                timings: Default::default(),
                 purge: Default::default(),
                 novel: Vec::new(),
                 novel_alt: Vec::new(),
@@ -4143,6 +4203,7 @@ mod tests {
                 regions: vec![canvas_region(0, 20_000, vec![gene("c", 1000, 3000, "dA", '+')],
                     painted(20_000, 1000..3000, 10..10))],
                 stats: TargetStats::default(),
+                timings: Default::default(),
                 purge: Default::default(),
                 novel: Vec::new(),
                 novel_alt: Vec::new(),
@@ -4154,6 +4215,7 @@ mod tests {
                 regions: vec![canvas_region(0, 20_000, vec![gene("c", 6000, 8000, "rB", '-')],
                     vec![b'N'; 20_000])],
                 stats: TargetStats::default(),
+                timings: Default::default(),
                 purge: Default::default(),
                 novel: Vec::new(),
                 novel_alt: Vec::new(),
@@ -4179,6 +4241,7 @@ mod tests {
                 regions: vec![canvas_region(0, 20_000, vec![gene("c", 1000, 3000, "dA", '+')],
                     painted(20_000, 1000..3000, 10..10))],
                 stats: TargetStats::default(),
+                timings: Default::default(),
                 purge: Default::default(),
                 novel: Vec::new(),
                 novel_alt: Vec::new(),
@@ -4190,6 +4253,7 @@ mod tests {
                 regions: vec![canvas_region(0, 20_000, vec![gene("c", 6000, 8000, "rB", '+')],
                     vec![b'N'; 20_000])],
                 stats: TargetStats::default(),
+                timings: Default::default(),
                 purge: Default::default(),
                 novel: Vec::new(),
                 novel_alt: Vec::new(),

@@ -108,6 +108,10 @@ pub struct Config {
     /// 样本 k-mer 覆盖峰 λ；None 时从 assembly_stats.json 自动读取。
     pub coverage_peak: Option<f64>,
     pub allele_max_cov_frac: f64,
+    /// G6 purge 熔断：单 region 可扫描的等位 pair 预算（opt-in；**默认 0 =
+    /// 不限/旧行为，产物逐字节**。守卫批实测合法串联段可触 1e7，故不做默认）。
+    /// 超预算时放弃该段等位判定、摆放全保（宁留勿删）。
+    pub allele_pair_budget: u64,
     /// 额外输出第二套等位伪染色体。
     pub alt_pseudo: bool,
     /// 串联/邻位重复分组契约（`reseq2gene dupscan` 产物）；给出后 gene 区
@@ -227,6 +231,7 @@ impl Default for Config {
             allele_max_shift: 10,
             coverage_peak: None,
             allele_max_cov_frac: 0.70,
+            allele_pair_budget: 0,
             alt_pseudo: false,
             dup_groups: None,
             species: Vec::new(),
@@ -666,6 +671,9 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --allele-max-shift INT   一致性比较允许的坐标微调 bp（默认 10）
   --coverage-peak FLOAT    样本 k-mer 覆盖峰 λ；默认自动读取 assembly_stats.json
   --allele-max-cov-frac F  等位 contig 覆盖度上限占 λ 的比例（默认 0.70）
+  --allele-pair-budget INT 单 region 等位 pair 扫描预算（opt-in）：超预算的串联阵列段
+                     放弃等位判定、摆放全保（宁留勿删）。默认 0 = 不限（旧行为）；
+                     百万级阵列段建议 10000000
   --alt-pseudo       额外输出第二套等位伪染色体（target_pseudo_alt.*）
   --dup-groups TSV   串联/邻位重复分组（`reseq2gene dupscan` 产物）：同组基因
                      的 gene 区在参考坐标上合并为一个域做共识，再切片堆回各
@@ -1202,6 +1210,12 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                 cfg.allele_max_cov_frac = v
                     .parse()
                     .map_err(|_| ParseError(format!("--allele-max-cov-frac 需要数值: {v}")))?;
+            }
+            "--allele-pair-budget" => {
+                let v = next_val("--allele-pair-budget")?;
+                cfg.allele_pair_budget = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--allele-pair-budget 需要非负整数: {v}")))?;
             }
             "--alt-pseudo" => cfg.alt_pseudo = true,
             "--spliced" => cfg.spliced = true,
@@ -2188,6 +2202,19 @@ mod tests {
         assert!(parse(&["--left", "a.fq"]).is_err());
         assert!(parse(&["--right", "b.fq"]).is_err());
         assert!(parse(&["--left", "a.fq", "--right", "b.fq"]).is_ok());
+    }
+
+    #[test]
+    fn parses_allele_pair_budget() {
+        // G6 熔断预算（opt-in）：默认 0 = 不限（旧行为）；显式值都收；负数/非数值拒绝。
+        let c = parse(&["--single", "x.fq"]).unwrap();
+        assert_eq!(c.allele_pair_budget, 0);
+        let c = parse(&["--single", "x.fq", "--allele-pair-budget", "0"]).unwrap();
+        assert_eq!(c.allele_pair_budget, 0);
+        let c = parse(&["--single", "x.fq", "--allele-pair-budget", "123456"]).unwrap();
+        assert_eq!(c.allele_pair_budget, 123_456);
+        assert!(parse(&["--single", "x.fq", "--allele-pair-budget", "-1"]).is_err());
+        assert!(parse(&["--single", "x.fq", "--allele-pair-budget", "abc"]).is_err());
     }
 
     #[test]

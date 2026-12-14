@@ -818,6 +818,7 @@ fn run_target_phase(
     canvas_tag: Option<&str>,
     gene_drop: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<(target::TargetResult, TargetParams), Box<dyn Error>> {
+    let t_setup = Instant::now();
     let mut genes = target::parse_gff(gff_path)?;
     // G4 画布裁剪：被裁基因直接不出现在本画布任何常规产物（manifest 单独出
     // unevaluated 行）；实际移除的基因对象随结果透传 TargetResult.pruned_genes。
@@ -844,8 +845,14 @@ fn run_target_phase(
         },
         cfg.flank
     );
+    // G5' 分段计时（RESEQ_DEBUG_TIMINGS 门控；不落产物，全轨道逐字节不变）
+    let tm_gff = t_setup.elapsed().as_secs_f64();
+    let mut tm = Instant::now();
     let (regions, skipped) = target::build_regions(&genes, refs, cfg.flank);
+    let tm_regions = tm.elapsed().as_secs_f64();
+    tm = Instant::now();
     let cds = protein::parse_cds(gff_path)?;
+    let tm_cds = tm.elapsed().as_secs_f64();
     eprintln!("[reseq2gene] CDS 记录 {} 条（蛋白招募）", cds.len());
     // --dup-groups / pan-loci 内联分组：把串联/邻位重复的 gene 区并为 gang 域
     // （共识一次，堆回各成员）
@@ -854,6 +861,7 @@ fn run_target_phase(
         Grouping::Inline(gs) => Some(gs.to_vec()),
         Grouping::None => None,
     };
+    tm = Instant::now();
     let (regions, mut dup_ann) = match groups_opt.as_deref() {
         Some(groups) => {
             let (regs, ann) = target::merge_gang_regions(&regions, groups, refs);
@@ -876,11 +884,14 @@ fn run_target_phase(
     // G4：裁剪画布上，不在任何 region 内的 CDS（含全部被裁基因）随之出队——
     // 蛋白锚定与 miniprot 查询库不吃未评估位点。判定用 gang 合并**后**的
     // region（合并只加宽区间，判定因此不会更严）。非裁剪画布零改动。
+    let tm_gang = tm.elapsed().as_secs_f64();
+    tm = Instant::now();
     let cds = if gene_drop.is_some() {
         target::filter_cds_to_regions(&cds, refs, &regions)
     } else {
         cds
     };
+    let tm_filt = tm.elapsed().as_secs_f64();
     let mut tp = TargetParams::defaults();
     tp.seed_k = cfg.target_seed_k;
     tp.flank = cfg.flank;
@@ -901,6 +912,8 @@ fn run_target_phase(
     tp.allele_max_cov_frac = cfg.allele_max_cov_frac;
     // G1：倍性召回时 purge 覆盖门按 P 重参数化（0 = 二倍体语义，字节不变）。
     tp.polyploid = cfg.ploidy;
+    // G6：purge 熔断预算（opt-in；默认 0 = 不限的旧行为，产物逐字节）。
+    tp.allele_pair_budget = cfg.allele_pair_budget;
     tp.novel_rescue = !cfg.no_novel;
     tp.novel_min_len = cfg.novel_min_len;
     tp.novel_min_orf_aa = cfg.novel_min_orf_aa;
@@ -950,7 +963,31 @@ fn run_target_phase(
         );
     }
     // 剂量列：purge 后的 primary 摆放 cov_mean / λ（摆放不随后续阶段变化）
+    tm = Instant::now();
     target::dup_dosage(&mut res, unitigs);
+    let tm_dosage = tm.elapsed().as_secs_f64();
+    if std::env::var("RESEQ_DEBUG_TIMINGS").is_ok() {
+        let g = &res.timings;
+        eprintln!(
+            "[reseq2gene] target拆解[{}]: gff+裁剪={:.1}s regions={:.1}s cds={:.1}s gang={:.1}s cdsfilt={:.1}s || dna索引={:.1}s dna扫描={:.1}s 蛋白索引={:.1}s 蛋白扫描={:.1}s spliced={:.1}s pe={:.1}s novel={:.1}s purge={:.1}s 投票={:.1}s dosage={:.1}s",
+            canvas_tag.unwrap_or("-"),
+            tm_gff,
+            tm_regions,
+            tm_cds,
+            tm_gang,
+            tm_filt,
+            g.dna_index,
+            g.dna_scan,
+            g.prot_index,
+            g.prot_scan,
+            g.spliced,
+            g.pe,
+            g.novel,
+            g.purge,
+            g.vote,
+            tm_dosage
+        );
+    }
     res.stats.genes_skipped_unknown_seqid = skipped;
     log_stage(t, "target");
     let (read_left, read_right): (&[std::path::PathBuf], &[std::path::PathBuf]) =
@@ -1260,6 +1297,14 @@ fn write_target_artifacts(
         res.stats.purged_bp,
         res.stats.het_sites
     );
+    if res.stats.purge_aborted_regions > 0 {
+        eprintln!(
+            "[reseq2gene] purge 熔断: {} 个高拷贝 region 达 pair 预算({})，{} 条摆放全保（该段未做等位清理；关熔断 = --allele-pair-budget 0）",
+            res.stats.purge_aborted_regions,
+            tp.allele_pair_budget,
+            res.stats.purge_aborted_placements
+        );
+    }
     if cfg.verbose {
         eprintln!(
             "[reseq2gene] 候选补充(内部): pe_link={} orf={} bp={} groups={} alt={} alt_bp={}",
@@ -1398,7 +1443,15 @@ fn run_pan_assembly(
     for &si in &order {
         let sp = &cfg.species[si];
         eprintln!("[reseq2gene] ── 物种 {} ──", sp.name);
+        let tm_ref0 = Instant::now();
         let refs = target::read_reference(&sp.genome)?;
+        if std::env::var("RESEQ_DEBUG_TIMINGS").is_ok() {
+            eprintln!(
+                "[reseq2gene] pan计时[{}]: 参考装载={:.1}s",
+                sp.name,
+                tm_ref0.elapsed().as_secs_f64()
+            );
+        }
         let groups = reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name);
         let grouping = if groups.is_empty() {
             Grouping::None

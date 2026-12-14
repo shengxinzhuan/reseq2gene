@@ -218,6 +218,7 @@ Common options:
 | `--pseudo-mode chrom\|region` | pseudo-chromosome layout (default chrom; coordinates = reference + pad) |
 | `--pseudo-pad INT` | leading/trailing N length on pseudo-chromosomes, default 1000 |
 | `--alt-pseudo` | additionally write the second (alt-allele) pseudo-genome |
+| `--allele-pair-budget INT` | purge fuse (opt-in, default 0 = unlimited/legacy, byte-identical): a region exceeding the pair budget abandons allele purge and keeps every placement (never delete on timeout); 10000000 recommended for million-copy tandem canvases |
 | `--dup-groups TSV` | tandem/proximal duplicate grouping (from `dupscan`): merge same-gang genes into one consensus domain, then pile back |
 
 `--contigs FASTA` skips contig rebuilding and re-runs gene-region extraction
@@ -393,8 +394,9 @@ emitting **122,920 RBH edges**; panloci takes **18.0 s / 0.67 GB**, yielding
 pairs are near 1:1, as expected), **22% (5,535) PAV**, 22,791 loci with multiple
 members. End to end (one within-lineage sample, all optional features on): the
 single-reference baseline takes **13 m 02 s** and the four-canvas pan run
-**1 h 48 m** (Phase A still once; as the canvas-pruning breakdown below shows,
-Phase B's wall clock is in fact dominated by the first canvas), both peaking
+**1 h 48 m** (Phase A still once; as the corrected attribution below shows,
+Phase B's wall clock is dominated by one canvas's data-specific purge blowup —
+with the `--allele-pair-budget` fuse the same-track rerun takes **41 m 22 s**), both peaking
 at the same **33.8 GB** (no pan increment); on the within-lineage canvas slice, missing genes
 drop **197 → 29** with placement coverage **+0.82%**, and each slice borrows
 back 103–202 genes (manifest counts) — see "Benchmarks · Pangenome A/B" for
@@ -409,8 +411,8 @@ already placed on the anchor canvas looks like pure duplicated work.
 other canvas only really runs its differential subset. Note what it can and
 cannot save: pruning targets the *redundant re-projection of later canvases*,
 while the real-batch breakdown below shows pan's wall clock is dominated by
-the **first canvas's cold cost** — which is why this stays opt-in rather than
-a default:
+one canvas's **data-specific purge blowup** (not canvas position) — which is
+why this stays opt-in rather than a default:
 
 ```bash
 reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
@@ -465,19 +467,33 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   on the clean baseline and 5,571 s in the ON arm). The pruning-caused saving
   is the **−613 s (≈ −33%) on non-anchor canvases** — so the wall-clock win
   did **not** materialize globally on this batch.
-- **Why the wall clock barely moves (structural, consistent across all three
-  runs)**: in every run the **first canvas's** target stage cost ~78× each
-  later one (clean baseline 3,937 s vs 50–106 s; contended 10,389 s vs
-  67–141 s) while per-canvas placement volume is near-identical (8.7–9.3M
-  placements). Later canvases are cheap because the first one warms the
-  process-level allocation and paging path (composition pending finer timing
-  breakdown); the earlier
-  "four canvases ≈ ×8" reading mistook first-canvas cold cost for a per-canvas
-  average. Pruning's domain (redundant later-canvas placement) is precisely
-  the cheap part; the expensive part (anchor-canvas cold cost) is off-limits
-  to pruning by definition. To actually compress pan wall clock, attack the
-  first canvas itself (split the timing boundary, pre-warm shared structures
-  before canvas #1) — a bigger lever than canvas count or parallelism.
+- **Why the wall clock barely moves — attribution CORRECTED (the earlier
+  "~78× first-canvas cold tax" reading was wrong)**: rotating declaration
+  order (slowest canvas last) with per-stage timings shows the ~3,937 s
+  target cost **follows one specific canvas regardless of position**: it
+  contributes 5 tandem-array loci with ≥200k placements each (max 801,383),
+  where pairwise allele purge is single-threaded O(n²) and alone burned
+  **4,788 s** (~98% of that canvas's target stage); the other three canvases
+  ran 51–107 s throughout. "First canvas is expensive" was that canvas
+  happening to be declared first. Pruning's domain (redundant later-canvas
+  placement) remains the cheap part, so "pruning buys no global wall clock"
+  still holds — the lesion is a single canvas's data-specific purge blowup.
+  The G6 fix ships two parts: (1) an unconditional **same-set skip** (pairs
+  already in one union-find component never run sequence identity — provably
+  byte-identical; measured **no standalone gain** here: purge with the fuse
+  off took 5,598.8 s, same ballpark as the original 4,788 s), and (2) the
+  opt-in **purge fuse** `--allele-pair-budget` (a region exceeding its pair
+  budget abandons allele purge and keeps every placement, never deleting on
+  timeout; `purge_aborted_regions/placements` recorded in the summary). With
+  the fuse at 1e7 on the same command: that canvas's purge **4,788.1 →
+  28.1 s**, target **4,867.9 → 88.7 s**, four-canvas wall clock **2 h 04 m →
+  41 m 22 s** (sub-hour delivered). Phase A artifacts stay byte-identical;
+  every canvas aborted 3–6 regions and downstream placements/purged shift by
+  design (largest kept region: 2.69M placements). Default stays 0 = off for
+  a measured reason too: two *legitimate* tandem regions of the Ref-A guard
+  batch (13,823 placements) hit 1e7, so default-on would break the output
+  baseline — the fuse is a scalpel for pathological arrays, not default
+  behavior.
 
 ### F1 sub-genome phasing: --phase
 
@@ -881,13 +897,15 @@ run single-reference on its own lineage canvas with all features on:
   independent predictor confirms the direction — BUSCO Missing 11 → 9, C
   +0.1 pp, S flat; D 15 → 16 is ±1-BUSCO threshold-line noise (same phenomenon
   as the Ref-A three-run evaluation), not a duplication-rate rise;
-- **uneven cost, zero memory increment**: the ×8 wall clock nominally comes
-  from Phase B running once per canvas (Phase A still runs once globally), but
-  the per-stage timings in the canvas-pruning A/B show the bulk sits on the
-  **first canvas** (~78× the later ones) — linear extrapolation from canvas
-  count overestimates what pruning or parallelism can buy; peak RSS is
-  identical to the single reference (33.8 GB, dominated by the read cache,
-  independent of canvas count).
+- **uneven cost, zero memory increment (attribution corrected)**: the ×8 wall
+  clock nominally comes from Phase B running once per canvas (Phase A still
+  runs once globally), but rotated-order per-stage timings show the bulk is
+  one canvas's **data-specific purge blowup** (~98% of wall, independent of
+  declaration position — see the corrected bullet in the canvas-pruning
+  section) — linear extrapolation from canvas count overestimates what
+  pruning or parallelism can buy; with `--allele-pair-budget` the same batch
+  reruns in 41 m 22 s; peak RSS is identical to the single reference
+  (33.8 GB, dominated by the read cache, independent of canvas count).
 
 ### Genus-level acceptance A/B: spliced acceptance (Ref-A genus batch, hardest sample)
 
