@@ -409,6 +409,7 @@ mod tests {
                 novel_alt: Vec::new(),
                 novel_groups: Vec::new(),
                 dup: None,
+                pruned_genes: Vec::new(),
             };
             let one = score_placements(&res);
             for (k, v) in one {

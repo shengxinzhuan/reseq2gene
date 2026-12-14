@@ -16,10 +16,10 @@ use reseq_graph::builder::{build_unitigs, SolidView};
 use reseq_graph::cleanup::{cleanup, CleanupParams};
 use reseq_graph::output;
 use reseq_graph::protein;
-use reseq_graph::spliced;
 use reseq_graph::scaffold::{
     scaffold_contigs, scaffold_from_pair_source, ScaffoldLink, ScaffoldParams, ScaffoldStats,
 };
+use reseq_graph::spliced;
 use reseq_graph::stats;
 use reseq_graph::target::{self, TargetParams};
 use reseq_graph::types::Unitig;
@@ -412,7 +412,9 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
                 "[reseq2gene] sketch 后端: Bloom 门控 solid-only（预算 {est} 键，单过滤器 fp≈{q:.3}，BF≈{} MB）",
                 est * 12 / 10 / (1 << 20)
             );
-            reseq_kmer::sketch::count_pairs_sketch(&cc, &cfg.left, &cfg.right, &mode, cfg.bf_fpr, est)?
+            reseq_kmer::sketch::count_pairs_sketch(
+                &cc, &cfg.left, &cfg.right, &mode, cfg.bf_fpr, est,
+            )?
         } else {
             count_pairs_cached(&cc, &cfg.left, &cfg.right, &mode)?
         };
@@ -421,18 +423,21 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
             _ => "RAM".into(),
         };
         if let Some(cache) = &r {
-            eprintln!("[reseq2gene] reads 缓存 {} 对（{where_}，供后续复用）", cache.len());
+            eprintln!(
+                "[reseq2gene] reads 缓存 {} 对（{where_}，供后续复用）",
+                cache.len()
+            );
         }
         (c, r)
     } else {
-            let counter: ShardedCounter = count_inputs(&CountConfig {
-                paths: &paths,
-                seq_type: cfg.seq_type,
-                k: cfg.k,
-                threads: cfg.cpu,
-            })?;
-            (counter, None)
-        };
+        let counter: ShardedCounter = count_inputs(&CountConfig {
+            paths: &paths,
+            seq_type: cfg.seq_type,
+            k: cfg.k,
+            threads: cfg.cpu,
+        })?;
+        (counter, None)
+    };
     log_stage(t, "count");
     let table_gb = counter.slots() as f64 * 10.0 / 1e9;
     eprintln!(
@@ -640,7 +645,11 @@ fn run_panloci(cfg: args::PanlociConfig) -> Result<(), Box<dyn Error>> {
         sim: dup.clone(),
         threads: cfg.cpu.max(1),
     };
-    let p = reseq_graph::panloci::PanlociParams { dup, backend: cfg.backend.clone(), jcvi };
+    let p = reseq_graph::panloci::PanlociParams {
+        dup,
+        backend: cfg.backend.clone(),
+        jcvi,
+    };
     let (loci, st) = reseq_graph::panloci::run_panloci(&species, &cfg.orth, &p)?;
     reseq_graph::panloci::write_loci(&cfg.output, &loci)?;
     let stat_path = cfg.output.with_extension("stat.tsv");
@@ -761,7 +770,10 @@ fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
     let groups = reseq_graph::dupscan::resolve_members_to_genes(&cfg.gff, &groups, &mut dropped)?;
     reseq_graph::dupscan::write_groups(&cfg.output, &groups)?;
     let jcvi_note = if cfg.backend == "jcvi" {
-        format!("，jcvi 家族 {}（回映射失败 {}）", st.jcvi_families, st.jcvi_unknown_ids)
+        format!(
+            "，jcvi 家族 {}（回映射失败 {}）",
+            st.jcvi_families, st.jcvi_unknown_ids
+        )
     } else {
         String::new()
     };
@@ -804,12 +816,32 @@ fn run_target_phase(
     gff_path: &Path,
     grouping: Grouping<'_>,
     canvas_tag: Option<&str>,
+    gene_drop: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<(target::TargetResult, TargetParams), Box<dyn Error>> {
-    let genes = target::parse_gff(gff_path)?;
+    let mut genes = target::parse_gff(gff_path)?;
+    // G4 画布裁剪：被裁基因直接不出现在本画布任何常规产物（manifest 单独出
+    // unevaluated 行）；实际移除的基因对象随结果透传 TargetResult.pruned_genes。
+    let mut pruned: Vec<target::Gene> = Vec::new();
+    if let Some(drop) = gene_drop {
+        let mut kept = Vec::with_capacity(genes.len());
+        for g in std::mem::take(&mut genes) {
+            if drop.contains(&g.name) {
+                pruned.push(g);
+            } else {
+                kept.push(g);
+            }
+        }
+        genes = kept;
+    }
     eprintln!(
-        "[reseq2gene] 基因区提取: 参考 {} 条序列, 注释基因 {} 个 (flank ±{} bp)",
+        "[reseq2gene] 基因区提取: 参考 {} 条序列, 注释基因 {} 个{} (flank ±{} bp)",
         refs.len(),
         genes.len(),
+        if pruned.is_empty() {
+            String::new()
+        } else {
+            format!("（裁剪 {} → unevaluated）", pruned.len())
+        },
         cfg.flank
     );
     let (regions, skipped) = target::build_regions(&genes, refs, cfg.flank);
@@ -841,6 +873,14 @@ fn run_target_phase(
         // dosage 列用样本覆盖峰做分母（λ 未知时列输出 `-`）
         ann.lambda = coverage_peak;
     }
+    // G4：裁剪画布上，不在任何 region 内的 CDS（含全部被裁基因）随之出队——
+    // 蛋白锚定与 miniprot 查询库不吃未评估位点。判定用 gang 合并**后**的
+    // region（合并只加宽区间，判定因此不会更严）。非裁剪画布零改动。
+    let cds = if gene_drop.is_some() {
+        target::filter_cds_to_regions(&cds, refs, &regions)
+    } else {
+        cds
+    };
     let mut tp = TargetParams::defaults();
     tp.seed_k = cfg.target_seed_k;
     tp.flank = cfg.flank;
@@ -899,6 +939,7 @@ fn run_target_phase(
         dup_ann.as_mut(),
     )?;
     res.dup = dup_ann;
+    res.pruned_genes = pruned;
     if let Some(sp) = &tp.spliced {
         eprintln!(
             "[reseq2gene] spliced: miniprot 摆放块={} 本通道放置 contig={} 查询库={} 蛋白 PAF→{}",
@@ -933,12 +974,7 @@ fn run_target_phase(
                 ..Default::default()
             };
             let gs = if let Some(cache) = &cached_reads {
-                reseq_graph::gapfill::fill_region_gaps_cached(
-                    &mut res.regions,
-                    refs,
-                    cache,
-                    &gp,
-                )?
+                reseq_graph::gapfill::fill_region_gaps_cached(&mut res.regions, refs, cache, &gp)?
             } else {
                 reseq_graph::gapfill::fill_region_gaps(
                     &mut res.regions,
@@ -1088,8 +1124,14 @@ fn ploidy_recall_canvas(
         let win = (r.def.end - r.def.start).max(0) as usize;
         (b - a >= win).then(|| rec.seq[a..a + win].to_ascii_uppercase())
     };
-    let (recalls, lam_est) =
-        ploidy::recall_regions(&res.regions, &res.purge, unitigs, &pp, coverage_peak, refwin);
+    let (recalls, lam_est) = ploidy::recall_regions(
+        &res.regions,
+        &res.purge,
+        unitigs,
+        &pp,
+        coverage_peak,
+        refwin,
+    );
     let names: Vec<String> = refs.iter().map(|r| r.accession.clone()).collect();
     (pp, names, recalls, lam_est)
 }
@@ -1199,13 +1241,7 @@ fn write_target_artifacts(
     target::write_het_tsv(&art.target_het, res, refs)?;
     target::write_novel_fasta(&art.target_novel, res, refs, unitigs, cfg.pseudo_pad)?;
     target::write_novel_gff3(&art.target_novel_gff, res, refs, unitigs, cfg.pseudo_pad)?;
-    target::write_novel_alt_fasta(
-        &art.target_novel_alt,
-        res,
-        refs,
-        unitigs,
-        cfg.pseudo_pad,
-    )?;
+    target::write_novel_alt_fasta(&art.target_novel_alt, res, refs, unitigs, cfg.pseudo_pad)?;
     target::write_novel_alt_gff3(
         &art.target_novel_alt_gff,
         res,
@@ -1289,7 +1325,6 @@ fn write_target_artifacts(
     Ok(())
 }
 
-
 /// assembly --species 驱动（pangenome）：Phase A 一次 → B 逐物种（种内 gang
 /// 取自 pan-loci）→ C 跨物种共识堆回（dup_share=xspecies）→ D 逐物种产物切片
 /// out.<sp>.target_* → 总表 out.pan_locus.tsv。重测序数据只有一份：组装/摆放
@@ -1326,11 +1361,42 @@ fn run_pan_assembly(
         multi,
     );
     let xgroups = reseq_graph::panloci::group_for_backfill(&loci, &names);
-    eprintln!("[reseq2gene] xspecies: 候选跨物种 locus {} 个", xgroups.len());
-    // ---- B：逐物种顺序执行（任一时刻只驻留一个参考基因组）----
-    let mut targets: Vec<target::TargetResult> = Vec::with_capacity(cfg.species.len());
-    let mut tps: Vec<TargetParams> = Vec::with_capacity(cfg.species.len());
-    for sp in &cfg.species {
+    eprintln!(
+        "[reseq2gene] xspecies: 候选跨物种 locus {} 个",
+        xgroups.len()
+    );
+    // ---- B：逐画布顺序执行（任一时刻只驻留一个参考基因组）。
+    // G4 --pan-prune：锚画布先行（拿逐位点覆盖证据）→ 其余画布按
+    // pident≥τ 分箱后只真跑差异子集；不开裁剪时本循环退化为声明序全量
+    // （与 G4 前逐字节）。----
+    let anchor_i = if cfg.pan_prune {
+        match &cfg.pan_anchor {
+            Some(a) => names
+                .iter()
+                .position(|s| s == a)
+                .expect("args 校验：--pan-anchor 须为声明物种"),
+            None => 0,
+        }
+    } else {
+        0
+    };
+    let orth_edges = match (&cfg.pan_orth, cfg.pan_prune) {
+        (Some(p), true) => reseq_graph::panorth::read_orth(p, &names)?,
+        _ => Vec::new(),
+    };
+    let mut plan: Option<reseq_graph::panloci::PrunePlan> = None;
+    let mut targets_opt: Vec<Option<target::TargetResult>> =
+        (0..cfg.species.len()).map(|_| None).collect();
+    let mut tps_opt: Vec<Option<TargetParams>> = (0..cfg.species.len()).map(|_| None).collect();
+    let order: Vec<usize> = if cfg.pan_prune {
+        let mut o = vec![anchor_i];
+        o.extend((0..names.len()).filter(|&i| i != anchor_i));
+        o
+    } else {
+        (0..names.len()).collect()
+    };
+    for &si in &order {
+        let sp = &cfg.species[si];
         eprintln!("[reseq2gene] ── 物种 {} ──", sp.name);
         let refs = target::read_reference(&sp.genome)?;
         let groups = reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name);
@@ -1339,9 +1405,24 @@ fn run_pan_assembly(
         } else {
             Grouping::Inline(&groups)
         };
+        // 空集=该画布无可裁对象：必须传 None，让钩子（CDS 过滤）整体不触发，
+        // ON 轨上空裁剪画布与 OFF 轨严格同路径。
+        let drop = plan
+            .as_ref()
+            .filter(|p| !p.per_species[si].is_empty())
+            .map(|p| &p.per_species[si]);
         let (mut res, tp) = run_target_phase(
-            cfg, unitigs, scaf_links, cached_reads, coverage_peak, t, &refs, &sp.gff, grouping,
+            cfg,
+            unitigs,
+            scaf_links,
+            cached_reads,
+            coverage_peak,
+            t,
+            &refs,
+            &sp.gff,
+            grouping,
             Some(&sp.name),
+            drop,
         )?;
         if let Some(ann) = res.dup.as_mut() {
             // merge 内部标号 g{id} 的 id 即 locus 数字号（构造保证）→ 直接改 L{id}，
@@ -1354,9 +1435,64 @@ fn run_pan_assembly(
                 }
             }
         }
-        targets.push(res);
-        tps.push(tp);
+        if cfg.pan_prune {
+            if si == anchor_i {
+                // 锚画布逐 locus 覆盖证据（成员体 covered 求和；分箱门 ④）
+                let mut gidx: HashMap<&str, usize> = HashMap::new();
+                for (ri, r) in res.regions.iter().enumerate() {
+                    for g in &r.def.genes {
+                        gidx.entry(g.name.as_str()).or_insert(ri);
+                    }
+                }
+                let mut cov: HashMap<usize, u64> = HashMap::new();
+                for l in &loci {
+                    let mut sum = 0u64;
+                    for m in &l.members {
+                        if m.species == sp.name {
+                            if let Some(&ri) = gidx.get(m.gene.as_str()) {
+                                sum += target::dup_share_of(&res, ri, &m.gene).1;
+                            }
+                        }
+                    }
+                    cov.insert(l.id, sum);
+                }
+                let p = reseq_graph::panloci::compute_prune_plan(
+                    &loci,
+                    &orth_edges,
+                    cfg.pan_prune_pident,
+                    &names,
+                    &sp.name,
+                    &cov,
+                );
+                eprintln!(
+                    "[reseq2gene] pan-prune: 锚={} τ={:.2} RBH 边={} → 可裁位点×画布={}",
+                    sp.name,
+                    cfg.pan_prune_pident,
+                    orth_edges.len(),
+                    p.total
+                );
+                plan = Some(p);
+            } else {
+                let p = plan.as_ref().expect("锚画布必先于其余画布");
+                eprintln!(
+                    "[reseq2gene] pan-prune: [{}] 裁剪基因={}（unevaluated；锚={}）",
+                    sp.name,
+                    p.per_species[si].len(),
+                    names[anchor_i]
+                );
+            }
+        }
+        targets_opt[si] = Some(res);
+        tps_opt[si] = Some(tp);
     }
+    let mut targets: Vec<target::TargetResult> = targets_opt
+        .into_iter()
+        .map(|x| x.expect("Phase B 每画布恰执行一次"))
+        .collect();
+    let mut tps: Vec<TargetParams> = tps_opt
+        .into_iter()
+        .map(|x| x.expect("Phase B 每画布恰执行一次"))
+        .collect();
     // ---- C：跨物种共识堆回（只填 N；借碱基带物种间分歧，xspecies 显式标注）----
     let xsts = target::xspecies_backfill(&mut targets, &xgroups);
     if xsts.iter().any(|st| st.genes_filled > 0) {
@@ -1389,6 +1525,13 @@ fn run_pan_assembly(
     }
     let pan_path = std::path::PathBuf::from(format!("{}.pan_locus.tsv", cfg.output.display()));
     reseq_graph::panloci::write_pan_locus_tsv(&pan_path, &names, &loci, &|si, m| {
+        // G4：被裁成员如实 pruned（未评估 ≠ absent ≠ missing 零摆放）
+        if plan
+            .as_ref()
+            .is_some_and(|p| p.per_species[si].contains(&m.gene))
+        {
+            return ("pruned".to_string(), 0, None);
+        }
         match gene_ri.get(si).and_then(|mm| mm.get(&m.gene)) {
             Some(&ri) => target::dup_share_of(&targets[si], ri, &m.gene),
             None => ("absent".to_string(), 0, None),
@@ -1441,11 +1584,20 @@ fn run_pan_assembly(
             .iter()
             .zip(targets.iter())
             .map(|((sp, names, recalls, _), tg)| {
-                (sp.as_str(), names.as_slice(), tg.regions.as_slice(), recalls.as_slice())
+                (
+                    sp.as_str(),
+                    names.as_slice(),
+                    tg.regions.as_slice(),
+                    recalls.as_slice(),
+                )
             })
             .collect();
         let nfa = ploidy::write_ploidy_alleles_multi(&fa, &cvs)?;
-        eprintln!("[reseq2gene] ploidy: 全画布等位序列 {} 条 → {}", nfa, fa.display());
+        eprintln!(
+            "[reseq2gene] ploidy: 全画布等位序列 {} 条 → {}",
+            nfa,
+            fa.display()
+        );
     }
     // ---- P：F1 亚基因组分相：互斥归属 → 过滤重抽取 → 纯净切片（禁借用）----
     // gapfill/local-asm 碱基不进 placement，所以 purity 必须整条抽取链重走，
@@ -1528,13 +1680,24 @@ fn run_pan_assembly(
                 Grouping::Inline(&groups)
             };
             let (mut res, tp) = run_target_phase(
-                cfg, &f_unitigs, &f_links, cached_reads, coverage_peak, t, &refs, &sp.gff, grouping,
+                cfg,
+                &f_unitigs,
+                &f_links,
+                cached_reads,
+                coverage_peak,
+                t,
+                &refs,
+                &sp.gff,
+                grouping,
                 Some(&sp.name),
+                // phase 分相重提取永远全量（与 --pan-prune 组合已在 CLI 互斥）
+                None,
             )?;
             if let Some(ann) = res.dup.as_mut() {
                 for v in ann.gang_of_region.iter_mut() {
                     for lab in v.iter_mut() {
-                        if let Some(n) = lab.strip_prefix('g').and_then(|x| x.parse::<usize>().ok()) {
+                        if let Some(n) = lab.strip_prefix('g').and_then(|x| x.parse::<usize>().ok())
+                        {
                             *lab = format!("L{n}");
                         }
                     }
@@ -1558,12 +1721,16 @@ fn run_pan_assembly(
         }
         let phase_locus =
             std::path::PathBuf::from(format!("{}.phase_locus.tsv", cfg.output.display()));
-        let (ok_n, total) = phase::write_phase_locus_tsv(&phase_locus, &names, &loci, &|si, m| {
-            match pgene_ri.get(si).and_then(|mm| mm.get(&m.gene)) {
+        let (ok_n, total) = phase::write_phase_locus_tsv(
+            &phase_locus,
+            &names,
+            &loci,
+            &|si, m| match pgene_ri.get(si).and_then(|mm| mm.get(&m.gene)) {
                 Some(&ri) => target::dup_share_of(&ptargets[si], ri, &m.gene),
                 None => ("absent".to_string(), 0, None),
-            }
-        }, &lin_idx)?;
+            },
+            &lin_idx,
+        )?;
         if !lin_idx.is_empty() && total > 0 {
             eprintln!(
                 "[reseq2gene] phase QC: lineage 恰中 1 系 {} / {}（{:.1}%）",
@@ -1574,7 +1741,11 @@ fn run_pan_assembly(
         }
         let phase_tsv = std::path::PathBuf::from(format!("{}.phase.tsv", cfg.output.display()));
         phase::write_phase_tsv(&phase_tsv, &names, &per_sp, &assigns, cfg.phase_margin)?;
-        eprintln!("[reseq2gene] → {} / {}", phase_tsv.display(), phase_locus.display());
+        eprintln!(
+            "[reseq2gene] → {} / {}",
+            phase_tsv.display(),
+            phase_locus.display()
+        );
     }
     Ok(())
 }
@@ -1599,9 +1770,7 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
 
     // G3：拼接收纳默认开启（miniprot 为环境必装件）——预检必须在任何重活之前
     // 炸（默认路径不许让用户跑完 40 分钟组装才告知引擎缺失；硬报错不降级）。
-    if !cfg.no_spliced
-        && (cfg.gff.is_some() || !cfg.species.is_empty() || cfg.pan_loci.is_some())
-    {
+    if !cfg.no_spliced && (cfg.gff.is_some() || !cfg.species.is_empty() || cfg.pan_loci.is_some()) {
         spliced::resolve_miniprot(&cfg.miniprot_bin)?;
     }
 
@@ -1648,6 +1817,8 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
             &refs,
             gff_path,
             grouping,
+            None,
+            // 单参考路径永远全量（--pan-prune 只在多画布生效）
             None,
         )?;
         write_target_artifacts(&cfg, &art, &res, &tp, &refs, &unitigs)?;

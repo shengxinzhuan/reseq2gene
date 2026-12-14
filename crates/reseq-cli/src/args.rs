@@ -119,6 +119,17 @@ pub struct Config {
     pub species: Vec<PanSpecies>,
     /// pan-loci 契约文件（`reseq2gene panloci` 产物，`#pan-loci v1`）。
     pub pan_loci: Option<PathBuf>,
+    /// G4 画布裁剪（opt-in，仅多参考）：锚画布全量跑，其余画布只真跑差异
+    /// 子集（私有 / 低 pident / 锚未摆上 / 含 dup 边）；保守且锚已摆的位点
+    /// 在该画布记 `unevaluated`。需 `--pan-orth`；与 `--phase`/`--ploidy` 互斥
+    /// （分类层吃每画布完整摆放证据，裁剪画布会造出假 0ofN / 假剂量）。
+    pub pan_prune: bool,
+    /// panorth 产物 `#pan-orth v1`（裁剪分箱的 pident 身份源，read_orth 消费）。
+    pub pan_orth: Option<PathBuf>,
+    /// 可裁所需直系同源对 pident 下限（含），范围 [0.5,1.0]。
+    pub pan_prune_pident: f64,
+    /// 锚画布物种名（默认 = 声明序第一个）。
+    pub pan_anchor: Option<String>,
     /// F1 亚基因组分相（仅多参考 `--species`）：每条 contig 依跨画布摆放
     /// anchors 优势 margin 唯一归属（并列/不足 → ambig 不出序列），逐物种
     /// 用归属子集重走抽取，产纯净切片 `out.<sp>.phase.target_*`。
@@ -220,6 +231,10 @@ impl Default for Config {
             dup_groups: None,
             species: Vec::new(),
             pan_loci: None,
+            pan_prune: false,
+            pan_orth: None,
+            pan_prune_pident: 0.95,
+            pan_anchor: None,
             phase: false,
             phase_margin: 2.0,
             phase_lineages: Vec::new(),
@@ -404,7 +419,9 @@ pub(crate) fn parse_species_token(tok: &str, idx: usize) -> Result<PanSpecies, P
     let (name, paths) = match tok.split_once('=') {
         Some((n, p)) if !n.is_empty() && !p.is_empty() => (n.to_string(), p),
         _ if tok.contains('=') => {
-            return Err(ParseError(format!("--species 形如 NAME=GENOME:GFF 或 GENOME:GFF: {tok}")))
+            return Err(ParseError(format!(
+                "--species 形如 NAME=GENOME:GFF 或 GENOME:GFF: {tok}"
+            )))
         }
         _ => (String::new(), tok),
     };
@@ -421,7 +438,11 @@ pub(crate) fn parse_species_token(tok: &str, idx: usize) -> Result<PanSpecies, P
         }
     };
     Ok(PanSpecies {
-        name: if name.is_empty() { format!("sp{}", idx + 1) } else { name },
+        name: if name.is_empty() {
+            format!("sp{}", idx + 1)
+        } else {
+            name
+        },
         genome: PathBuf::from(g),
         gff: PathBuf::from(a),
     })
@@ -432,7 +453,11 @@ pub(crate) fn parse_species_token(tok: &str, idx: usize) -> Result<PanSpecies, P
 pub(crate) fn parse_phase_lineage(tok: &str) -> Result<(String, Vec<String>), ParseError> {
     let (name, members) = match tok.split_once('=') {
         Some((n, m)) if !n.is_empty() && !m.is_empty() => (n, m),
-        _ => return Err(ParseError(format!("--phase-lineages 形如 NAME=sp1,sp2: {tok}"))),
+        _ => {
+            return Err(ParseError(format!(
+                "--phase-lineages 形如 NAME=sp1,sp2: {tok}"
+            )))
+        }
     };
     if name.contains(',') || name.starts_with('.') || name.starts_with('-') {
         return Err(ParseError(format!("--phase-lineages 系名非法: {name}")));
@@ -660,6 +685,14 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      dup_share=xspecies），产物按物种切片 out.<sp>.target_*
                      + 总表 out.pan_locus.tsv。与 --ref/--gff/--dup-groups 互斥
   --pan-loci F       panloci 的 #pan-loci v1 产物（多参考 --species 必需）
+  --pan-prune        画布裁剪（G4，opt-in）：锚画布全量跑，其余画布只真跑
+                     差异子集（私有 / 低 pident / 锚未摆上 / 含 dup 边的位点），
+                     被裁位点在该画布如实记 status=unevaluated（≠missing）；
+                     需 --pan-orth；与 --phase/--ploidy 互斥（分类层要每画布
+                     完整摆放证据）
+  --pan-orth F       panorth 的 #pan-orth v1 产物（--pan-prune 分箱的 pident 源）
+  --pan-prune-pident F  可裁所需直系同源对 pident 下限（默认 0.95，[0.5,1.0]）
+  --pan-anchor S     锚画布物种名（默认 = --species 声明序第一个）
   --phase            F1 亚基因组分相（≥2 物种）：contig 按跨画布 anchors 优势
                      （≥ --phase-margin 倍）唯一归属，逐物种以归属子集重走抽取，
                      产纯净切片 out.<sp>.phase.target_*（禁用跨物种借用）+
@@ -1200,6 +1233,15 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                 cfg.species.push(sp);
             }
             "--pan-loci" => cfg.pan_loci = Some(PathBuf::from(next_val("--pan-loci")?)),
+            "--pan-prune" => cfg.pan_prune = true,
+            "--pan-orth" => cfg.pan_orth = Some(PathBuf::from(next_val("--pan-orth")?)),
+            "--pan-prune-pident" => {
+                let v = next_val("--pan-prune-pident")?;
+                cfg.pan_prune_pident = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--pan-prune-pident 需要数值: {v}")))?;
+            }
+            "--pan-anchor" => cfg.pan_anchor = Some(next_val("--pan-anchor")?),
             "--phase" => cfg.phase = true,
             "--phase-margin" => {
                 let v = next_val("--phase-margin")?;
@@ -1292,9 +1334,26 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
 /// 行为零改动）；多物种要求 `--pan-loci`，并禁与 `--ref/--gff/--dup-groups`
 /// 混用（种内 gang 从 pan-loci 派生）。
 fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
+    // G4 伴侣规则（仓惯例：显式非默认值即视为意图开启，须配主旗标）。
+    if !cfg.pan_prune
+        && (cfg.pan_orth.is_some()
+            || cfg.pan_anchor.is_some()
+            || (cfg.pan_prune_pident - 0.95).abs() > f64::EPSILON)
+    {
+        return Err(ParseError(
+            "--pan-orth/--pan-anchor/--pan-prune-pident 只在 --pan-prune 时有意义".into(),
+        ));
+    }
     if cfg.species.is_empty() {
+        if cfg.pan_prune {
+            return Err(ParseError(
+                "--pan-prune 需与多参考 --species 同时使用".into(),
+            ));
+        }
         if cfg.phase || !cfg.phase_lineages.is_empty() {
-            return Err(ParseError("--phase/--phase-lineages 需与 --species 同时使用".into()));
+            return Err(ParseError(
+                "--phase/--phase-lineages 需与 --species 同时使用".into(),
+            ));
         }
         return if cfg.pan_loci.is_some() {
             Err(ParseError("--pan-loci 需与 --species 同时使用".into()))
@@ -1303,13 +1362,20 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
         };
     }
     if cfg.reference.is_some() || cfg.gff.is_some() {
-        return Err(ParseError("--species 与 --ref/--gff 互斥（pangenome 输入统一走 --species）".into()));
+        return Err(ParseError(
+            "--species 与 --ref/--gff 互斥（pangenome 输入统一走 --species）".into(),
+        ));
     }
     if cfg.dup_groups.is_some() {
-        return Err(ParseError("--species 与 --dup-groups 互斥：种内分组取自 --pan-loci".into()));
+        return Err(ParseError(
+            "--species 与 --dup-groups 互斥：种内分组取自 --pan-loci".into(),
+        ));
     }
     if cfg.species.len() > 32 {
-        return Err(ParseError(format!("--species 最多 32 个物种: {}", cfg.species.len())));
+        return Err(ParseError(format!(
+            "--species 最多 32 个物种: {}",
+            cfg.species.len()
+        )));
     }
     let mut seen: Vec<&str> = Vec::new();
     for sp in &cfg.species {
@@ -1319,11 +1385,20 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
         seen.push(&sp.name);
     }
     if cfg.species.len() == 1 {
+        if cfg.pan_prune {
+            return Err(ParseError(
+                "--pan-prune 需 ≥2 个 --species（单画布无可裁对象）".into(),
+            ));
+        }
         if cfg.phase || !cfg.phase_lineages.is_empty() {
-            return Err(ParseError("--phase 需 ≥2 个 --species（分相 = 画布间互斥归属）".into()));
+            return Err(ParseError(
+                "--phase 需 ≥2 个 --species（分相 = 画布间互斥归属）".into(),
+            ));
         }
         if cfg.pan_loci.is_some() {
-            return Err(ParseError("单物种 --species 走默认路径，--pan-loci 无意义".into()));
+            return Err(ParseError(
+                "单物种 --species 走默认路径，--pan-loci 无意义".into(),
+            ));
         }
         let sp = cfg.species.pop().unwrap_or_else(|| unreachable!());
         cfg.reference = Some(sp.genome);
@@ -1335,11 +1410,30 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
             "多物种 --species 需要 --pan-loci（reseq2gene panloci 的产物）".into(),
         ));
     }
-    if cfg.phase && cfg.species.len() > 8 {
-        return Err(ParseError(format!("--phase 最多 8 个物种: {}", cfg.species.len())));
+    if cfg.pan_prune {
+        if cfg.pan_orth.is_none() {
+            return Err(ParseError(
+                "--pan-prune 需要 --pan-orth（分箱的身份源：#pan-orth v1 含 pident）".into(),
+            ));
+        }
+        if let Some(a) = &cfg.pan_anchor {
+            if !cfg.species.iter().any(|sp| sp.name == *a) {
+                return Err(ParseError(format!("--pan-anchor 未声明的物种: {a}")));
+            }
+        }
     }
-    if !cfg.phase && (!cfg.phase_lineages.is_empty() || (cfg.phase_margin - 2.0).abs() > f64::EPSILON) {
-        return Err(ParseError("--phase-margin/--phase-lineages 仅在 --phase 时有意义".into()));
+    if cfg.phase && cfg.species.len() > 8 {
+        return Err(ParseError(format!(
+            "--phase 最多 8 个物种: {}",
+            cfg.species.len()
+        )));
+    }
+    if !cfg.phase
+        && (!cfg.phase_lineages.is_empty() || (cfg.phase_margin - 2.0).abs() > f64::EPSILON)
+    {
+        return Err(ParseError(
+            "--phase-margin/--phase-lineages 仅在 --phase 时有意义".into(),
+        ));
     }
     let mut lin_seen: Vec<&str> = Vec::new();
     for (name, members) in &cfg.phase_lineages {
@@ -1349,7 +1443,9 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
         lin_seen.push(name);
         for m in members {
             if !cfg.species.iter().any(|sp| sp.name == *m) {
-                return Err(ParseError(format!("--phase-lineages {name}: 未声明的物种 {m}")));
+                return Err(ParseError(format!(
+                    "--phase-lineages {name}: 未声明的物种 {m}"
+                )));
             }
         }
     }
@@ -1426,7 +1522,9 @@ pub fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, ParseEr
     }
 }
 
-fn parse_predict_args<I: IntoIterator<Item = String>>(args: I) -> Result<PredictConfig, ParseError> {
+fn parse_predict_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Result<PredictConfig, ParseError> {
     let mut cfg = PredictConfig::default();
     let mut positional: Vec<PathBuf> = Vec::new();
     let mut it = args.into_iter().peekable();
@@ -1454,9 +1552,7 @@ fn parse_predict_args<I: IntoIterator<Item = String>>(args: I) -> Result<Predict
             }
             "--pseudo" => cfg.pseudo = Some(PathBuf::from(next_val("--pseudo")?)),
             "--manifest" => cfg.manifest = Some(PathBuf::from(next_val("--manifest")?)),
-            "--ref-gff" | "--gff" => {
-                cfg.ref_gff = Some(PathBuf::from(next_val("--ref-gff")?))
-            }
+            "--ref-gff" | "--gff" => cfg.ref_gff = Some(PathBuf::from(next_val("--ref-gff")?)),
             "--outdir" | "-o" => cfg.outdir = Some(PathBuf::from(next_val("--outdir")?)),
             "--species" => cfg.species = next_val("--species")?,
             "--threads" | "--cpu" => {
@@ -1539,9 +1635,7 @@ fn parse_predict_args<I: IntoIterator<Item = String>>(args: I) -> Result<Predict
         ));
     }
     if cfg.assembly.is_none() && cfg.pseudo.is_some() && cfg.manifest.is_none() {
-        return Err(ParseError(
-            "只用 --pseudo 时需要同时提供 --manifest".into(),
-        ));
+        return Err(ParseError("只用 --pseudo 时需要同时提供 --manifest".into()));
     }
     if cfg.threads == 0 {
         return Err(ParseError("--threads 必须 ≥1".into()));
@@ -1583,7 +1677,8 @@ fn parse_dupscan_args<I: IntoIterator<Item = String>>(args: I) -> Result<DupConf
                 .ok_or_else(|| ParseError(format!("{what} 缺少取值")))
         };
         let num = |what: &str, v: String| -> Result<usize, ParseError> {
-            v.parse().map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
+            v.parse()
+                .map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
         };
         match key.as_str() {
             "-h" | "--help" => {
@@ -1627,8 +1722,10 @@ fn parse_dupscan_args<I: IntoIterator<Item = String>>(args: I) -> Result<DupConf
             "--jcvi-workdir" => cfg.jcvi_workdir = Some(PathBuf::from(next_val("--jcvi-workdir")?)),
             "--jcvi-nmax" => cfg.jcvi_nmax = num("--jcvi-nmax", next_val("--jcvi-nmax")?)?,
             "--jcvi-percent-overlap" => {
-                cfg.jcvi_percent_overlap =
-                    num("--jcvi-percent-overlap", next_val("--jcvi-percent-overlap")?)? as u32
+                cfg.jcvi_percent_overlap = num(
+                    "--jcvi-percent-overlap",
+                    next_val("--jcvi-percent-overlap")?,
+                )? as u32
             }
             "--jcvi-evalue" => cfg.jcvi_evalue = next_val("--jcvi-evalue")?,
             "--jcvi-keep-work" => cfg.jcvi_keep_work = true,
@@ -1671,7 +1768,8 @@ fn parse_panorth_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanConf
                 .ok_or_else(|| ParseError(format!("{what} 缺少取值")))
         };
         let num = |what: &str, v: String| -> Result<usize, ParseError> {
-            v.parse().map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
+            v.parse()
+                .map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
         };
         match key.as_str() {
             "-h" | "--help" => {
@@ -1688,7 +1786,8 @@ fn parse_panorth_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanConf
             // key="--species"、值 "A=x"；"--species A=x" 则整串进 it。
             "--species" => {
                 let tok = next_val("--species")?;
-                cfg.species.push(parse_species_token(&tok, cfg.species.len())?);
+                cfg.species
+                    .push(parse_species_token(&tok, cfg.species.len())?);
             }
             "-o" | "--output" => cfg.output = PathBuf::from(next_val("-o")?),
             "--rbh-min-id" => {
@@ -1718,7 +1817,10 @@ fn parse_panorth_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanConf
         )));
     }
     if cfg.species.len() > 32 {
-        return Err(ParseError(format!("panorth 物种数上限 32: {}", cfg.species.len())));
+        return Err(ParseError(format!(
+            "panorth 物种数上限 32: {}",
+            cfg.species.len()
+        )));
     }
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for s in &cfg.species {
@@ -1727,7 +1829,10 @@ fn parse_panorth_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanConf
         }
     }
     if !(cfg.min_id >= 0.0 && cfg.min_id <= 100.0) {
-        return Err(ParseError(format!("--rbh-min-id 必须在 [0,100]: {}", cfg.min_id)));
+        return Err(ParseError(format!(
+            "--rbh-min-id 必须在 [0,100]: {}",
+            cfg.min_id
+        )));
     }
     if cfg.cpu == 0 {
         return Err(ParseError("--cpu 必须 ≥1".into()));
@@ -1735,7 +1840,9 @@ fn parse_panorth_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanConf
     Ok(cfg)
 }
 
-fn parse_panloci_args<I: IntoIterator<Item = String>>(args: I) -> Result<PanlociConfig, ParseError> {
+fn parse_panloci_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Result<PanlociConfig, ParseError> {
     let mut cfg = PanlociConfig::default();
     let mut it = args.into_iter().peekable();
 
@@ -1752,7 +1859,8 @@ fn parse_panloci_args<I: IntoIterator<Item = String>>(args: I) -> Result<Panloci
                 .ok_or_else(|| ParseError(format!("{what} 缺少取值")))
         };
         let num = |what: &str, v: String| -> Result<usize, ParseError> {
-            v.parse().map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
+            v.parse()
+                .map_err(|_| ParseError(format!("{what} 需要整数: {v}")))
         };
         match key.as_str() {
             "-h" | "--help" => {
@@ -1766,7 +1874,8 @@ fn parse_panloci_args<I: IntoIterator<Item = String>>(args: I) -> Result<Panloci
             "-v" | "--verbose" => cfg.verbose = true,
             "--species" => {
                 let tok = next_val("--species")?;
-                cfg.species.push(parse_species_token(&tok, cfg.species.len())?);
+                cfg.species
+                    .push(parse_species_token(&tok, cfg.species.len())?);
             }
             "--orth" => cfg.orth = PathBuf::from(next_val("--orth")?),
             "-o" | "--output" => cfg.output = PathBuf::from(next_val("-o")?),
@@ -1798,8 +1907,10 @@ fn parse_panloci_args<I: IntoIterator<Item = String>>(args: I) -> Result<Panloci
             "--jcvi-workdir" => cfg.jcvi_workdir = Some(PathBuf::from(next_val("--jcvi-workdir")?)),
             "--jcvi-nmax" => cfg.jcvi_nmax = num("--jcvi-nmax", next_val("--jcvi-nmax")?)?,
             "--jcvi-percent-overlap" => {
-                cfg.jcvi_percent_overlap =
-                    num("--jcvi-percent-overlap", next_val("--jcvi-percent-overlap")?)? as u32
+                cfg.jcvi_percent_overlap = num(
+                    "--jcvi-percent-overlap",
+                    next_val("--jcvi-percent-overlap")?,
+                )? as u32
             }
             "--jcvi-evalue" => cfg.jcvi_evalue = next_val("--jcvi-evalue")?,
             "--jcvi-keep-work" => cfg.jcvi_keep_work = true,
@@ -1900,7 +2011,10 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
         return Err(ParseError("--local-min-reads 必须 ≥1".into()));
     }
     if !cfg.phase_margin.is_finite() || cfg.phase_margin < 1.0 || cfg.phase_margin > 100.0 {
-        return Err(ParseError(format!("--phase-margin 必须在 [1,100]: {}", cfg.phase_margin)));
+        return Err(ParseError(format!(
+            "--phase-margin 必须在 [1,100]: {}",
+            cfg.phase_margin
+        )));
     }
     // --ploidy：倍性召回（范围 / 配套选项挂靠 / 与 --phase 互斥 / 参考形态）。
     if cfg.ploidy != 0 && !(3..=16).contains(&cfg.ploidy) {
@@ -1957,18 +2071,29 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
             cfg.spliced_max_intron
         )));
     }
+    if !cfg.pan_prune_pident.is_finite() || !(0.5..=1.0).contains(&cfg.pan_prune_pident) {
+        return Err(ParseError(format!(
+            "--pan-prune-pident 必须在 [0.5,1.0]: {}",
+            cfg.pan_prune_pident
+        )));
+    }
+    if cfg.pan_prune && (cfg.phase || cfg.ploidy != 0) {
+        return Err(ParseError(
+            "--pan-prune 与 --phase/--ploidy 互斥：分类层吃每画布完整摆放证据，裁剪画布会造出假 0ofN / 假剂量"
+                .into(),
+        ));
+    }
     if cfg.phase && cfg.ploidy != 0 {
         return Err(ParseError(
             "--phase（跨画布互斥归属）与 --ploidy（同画布倍性召回）互斥".into(),
         ));
     }
     if cfg.ploidy == 0 && (cfg.ploidy_min_dosage - 0.6).abs() > f64::EPSILON {
-        return Err(ParseError("--ploidy-min-dosage 仅在 --ploidy 时有意义".into()));
+        return Err(ParseError(
+            "--ploidy-min-dosage 仅在 --ploidy 时有意义".into(),
+        ));
     }
-    if cfg.ploidy != 0
-        && cfg.species.is_empty()
-        && (cfg.reference.is_none() || cfg.gff.is_none())
-    {
+    if cfg.ploidy != 0 && cfg.species.is_empty() && (cfg.reference.is_none() || cfg.gff.is_none()) {
         return Err(ParseError(
             "--ploidy 需要 --ref/--gff（单参考）或多画布 --species（锚点）".into(),
         ));
@@ -2102,22 +2227,13 @@ mod tests {
     }
 
     fn cli(v: &[&str]) -> Result<Cli, ParseError> {
-        parse_cli(
-            std::iter::once("reseq2gene".to_string()).chain(v.iter().map(|s| s.to_string())),
-        )
+        parse_cli(std::iter::once("reseq2gene".to_string()).chain(v.iter().map(|s| s.to_string())))
     }
 
     #[test]
     fn assembly_positional_inputs() {
         let Cli::Assembly(c) = cli(&[
-            "assembly",
-            "r.fq.gz",
-            "-o",
-            "out",
-            "--ref",
-            "r.fa",
-            "--gff",
-            "r.gff3",
+            "assembly", "r.fq.gz", "-o", "out", "--ref", "r.fa", "--gff", "r.gff3",
         ])
         .unwrap() else {
             panic!("expected assembly");
@@ -2125,13 +2241,7 @@ mod tests {
         assert_eq!(c.single, vec![PathBuf::from("r.fq.gz")]);
 
         let Cli::Assembly(c) = cli(&[
-            "assembly",
-            "r1.fq.gz",
-            "r2.fq.gz",
-            "--ref",
-            "r.fa",
-            "--gff",
-            "r.gff3",
+            "assembly", "r1.fq.gz", "r2.fq.gz", "--ref", "r.fa", "--gff", "r.gff3",
         ])
         .unwrap() else {
             panic!("expected assembly");
@@ -2179,14 +2289,7 @@ mod tests {
         assert!(cli(&["predict", "out"]).is_err());
         assert!(cli(&["predict", "--ref-gff", "ref.gff3"]).is_err());
         assert!(cli(&["predict", "out", "--ref-gff", "ref.gff3"]).is_ok());
-        assert!(cli(&[
-            "predict",
-            "--pseudo",
-            "p.fa",
-            "--ref-gff",
-            "ref.gff3"
-        ])
-        .is_err());
+        assert!(cli(&["predict", "--pseudo", "p.fa", "--ref-gff", "ref.gff3"]).is_err());
     }
 
     #[test]
@@ -2204,8 +2307,7 @@ mod tests {
             "1e-5",
             "--jcvi-keep-work",
         ])
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected dupscan");
         };
         assert_eq!(c.backend, "jcvi");
@@ -2213,9 +2315,7 @@ mod tests {
         assert_eq!(c.jcvi_evalue, "1e-5");
         assert!(c.jcvi_keep_work);
         // 默认仍是 internal，不引入外部依赖
-        let Cli::Dupscan(c) =
-            cli(&["dupscan", "--ref", "r.fa", "--gff", "r.gff"]).unwrap()
-        else {
+        let Cli::Dupscan(c) = cli(&["dupscan", "--ref", "r.fa", "--gff", "r.gff"]).unwrap() else {
             panic!("expected dupscan");
         };
         assert_eq!(c.backend, "internal");
@@ -2236,8 +2336,7 @@ mod tests {
             "-o",
             "orth.tsv",
         ])
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected panorth");
         };
         assert_eq!(c.species.len(), 2);
@@ -2268,8 +2367,16 @@ mod tests {
             "b.fa:b.gff"
         ])
         .is_err());
-        assert!(cli(&["panorth", "--species", "a:a", "--species", "b:b", "--rbh-min-id", "120"])
-            .is_err());
+        assert!(cli(&[
+            "panorth",
+            "--species",
+            "a:a",
+            "--species",
+            "b:b",
+            "--rbh-min-id",
+            "120"
+        ])
+        .is_err());
     }
 
     #[test]
@@ -2280,7 +2387,14 @@ mod tests {
         assert_eq!(c.gff, Some(PathBuf::from("a.gff")));
         assert!(c.species.is_empty());
         // 多物种必须 --pan-loci
-        let e = parse(&["--species", "A=a.fa:a.gff", "--species", "B=b.fa:b.gff", "r.fq"]).unwrap_err();
+        let e = parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "r.fq",
+        ])
+        .unwrap_err();
         assert!(e.to_string().contains("--pan-loci"), "{e}");
         let c = parse(&[
             "--species",
@@ -2310,13 +2424,29 @@ mod tests {
         ])
         .is_err());
         assert!(parse(&["--pan-loci", "l.tsv", "r.fq"]).is_err());
-        assert!(parse(&["--species", "A=a.fa:a.gff", "--species", "A=c.fa:c.gff", "--pan-loci", "l", "r.fq"]).is_err());
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "A=c.fa:c.gff",
+            "--pan-loci",
+            "l",
+            "r.fq"
+        ])
+        .is_err());
         assert!(parse(&["--species", "bad/n=a.fa:a.gff", "--pan-loci", "l", "r.fq"]).is_err());
     }
 
     #[test]
     fn assembly_phase_rules() {
-        let two = ["--species", "A=a.fa:a.gff", "--species", "B=b.fa:b.gff", "--pan-loci", "l.tsv"];
+        let two = [
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+        ];
         // 基本开关 + 默认 margin
         let c = parse(&[&two[..], &["--phase", "r.fq"]].concat()).unwrap();
         assert!(c.phase);
@@ -2326,16 +2456,55 @@ mod tests {
         assert_eq!(c.phase_margin, 4.5);
         // 系谱标注形状与成员合法性
         let c = parse(
-            &[&two[..], &["--phase", "--phase-lineages", "P=A,B", "--phase-lineages", "W=B,A", "r.fq"][..]].concat(),
+            &[
+                &two[..],
+                &[
+                    "--phase",
+                    "--phase-lineages",
+                    "P=A,B",
+                    "--phase-lineages",
+                    "W=B,A",
+                    "r.fq",
+                ][..],
+            ]
+            .concat(),
         )
         .unwrap();
         assert_eq!(c.phase_lineages.len(), 2);
-        assert_eq!(c.phase_lineages[0].1, vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(
+            c.phase_lineages[0].1,
+            vec!["A".to_string(), "B".to_string()]
+        );
         // 同系重复成员 / 未声明物种 / 系名重复 → 拒
-        assert!(parse(&[&two[..], &["--phase", "--phase-lineages", "P=A,A", "r.fq"][..]].concat()).is_err());
-        assert!(parse(&[&two[..], &["--phase", "--phase-lineages", "P=A,X", "r.fq"][..]].concat()).is_err());
         assert!(parse(
-            &[&two[..], &["--phase", "--phase-lineages", "P=A", "--phase-lineages", "P=B", "r.fq"][..]].concat()
+            &[
+                &two[..],
+                &["--phase", "--phase-lineages", "P=A,A", "r.fq"][..]
+            ]
+            .concat()
+        )
+        .is_err());
+        assert!(parse(
+            &[
+                &two[..],
+                &["--phase", "--phase-lineages", "P=A,X", "r.fq"][..]
+            ]
+            .concat()
+        )
+        .is_err());
+        assert!(parse(
+            &[
+                &two[..],
+                &[
+                    "--phase",
+                    "--phase-lineages",
+                    "P=A",
+                    "--phase-lineages",
+                    "P=B",
+                    "r.fq"
+                ][..]
+            ]
+            .concat()
         )
         .is_err());
         // 无 --phase 的伴生参数、单物种、无物种、越界 margin → 拒
@@ -2343,8 +2512,93 @@ mod tests {
         assert!(parse(&[&two[..], &["--phase-lineages", "P=A", "r.fq"]].concat()).is_err());
         assert!(parse(&["--species", "A=a.fa:a.gff", "--phase", "r.fq"]).is_err());
         assert!(parse(&["--ref", "r.fa", "--gff", "r.gff", "--phase", "r.fq"]).is_err());
-        assert!(parse(&[&two[..], &["--phase", "--phase-margin", "0.5", "r.fq"]].concat()).is_err());
-        assert!(parse(&[&two[..], &["--phase", "--phase-margin", "101", "r.fq"]].concat()).is_err());
+        assert!(
+            parse(&[&two[..], &["--phase", "--phase-margin", "0.5", "r.fq"]].concat()).is_err()
+        );
+        assert!(
+            parse(&[&two[..], &["--phase", "--phase-margin", "101", "r.fq"]].concat()).is_err()
+        );
+    }
+
+    #[test]
+    fn assembly_pan_prune_rules() {
+        let two = [
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+        ];
+        let po = ["--pan-orth", "orth.tsv"];
+        // 默认：裁剪关、τ=0.95、无 orth/anchor（现行为零改动）
+        let c = parse(&[&two[..], &["--phase", "r.fq"]].concat()).unwrap();
+        assert!(!c.pan_prune && (c.pan_prune_pident - 0.95).abs() < f64::EPSILON);
+        assert!(c.pan_orth.is_none() && c.pan_anchor.is_none());
+        // 开启 = --pan-prune + --pan-orth；锚默认 None（驱动侧取声明序第一个）
+        let c = parse(&[&two[..], &po[..], &["--pan-prune", "r.fq"]].concat()).unwrap();
+        assert!(c.pan_prune && c.pan_anchor.is_none());
+        // 伴侣参数无主旗标 → 拒（仓惯例：显式非默认值须配主旗标）
+        assert!(parse(&[&two[..], &po[..], &["r.fq"]].concat()).is_err());
+        assert!(parse(
+            &[
+                &two[..],
+                &po[..],
+                &["--pan-prune-pident", "0.9", "--pan-prune", "r.fq"]
+            ]
+            .concat()
+        )
+        .is_ok());
+        assert!(parse(&[&two[..], &["--pan-prune-pident", "0.9", "r.fq"]].concat()).is_err());
+        assert!(parse(&[&two[..], &["--pan-anchor", "A", "r.fq"]].concat()).is_err());
+        // --pan-prune 缺身份源 / 锚物种未声明 / τ 越界 → 拒
+        let e = parse(&[&two[..], &["--pan-prune", "r.fq"]].concat())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("--pan-orth"), "{e}");
+        let e = parse(
+            &[
+                &two[..],
+                &po[..],
+                &["--pan-prune", "--pan-anchor", "X", "r.fq"],
+            ]
+            .concat(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(e.contains("--pan-anchor"), "{e}");
+        assert!(parse(
+            &[
+                &two[..],
+                &po[..],
+                &["--pan-prune", "--pan-prune-pident", "1.5", "r.fq"]
+            ]
+            .concat()
+        )
+        .is_err());
+        // 与分类层机制互斥（假 0ofN / 假剂量防线）
+        let e = parse(&[&two[..], &po[..], &["--pan-prune", "--phase", "r.fq"]].concat())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("互斥"), "{e}");
+        assert!(
+            parse(&[&two[..], &po[..], &["--pan-prune", "--ploidy", "4", "r.fq"]].concat())
+                .is_err()
+        );
+        // 单物种 / 无物种 → 拒
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--pan-orth",
+            "o.tsv",
+            "--pan-prune",
+            "r.fq"
+        ])
+        .is_err());
+        assert!(parse(&["--pan-orth", "o.tsv", "--pan-prune", "r.fq"]).is_err());
     }
 
     #[test]
@@ -2357,7 +2611,18 @@ mod tests {
         assert_eq!(c.spliced_min_contig, 300);
         // 兼容臂 + 覆写照常接受
         let c = parse(
-            &[&base[..], &["--spliced", "--miniprot-bin", "/opt/bin/miniprot", "--spliced-min-block", "48", "reads.fq"][..]].concat(),
+            &[
+                &base[..],
+                &[
+                    "--spliced",
+                    "--miniprot-bin",
+                    "/opt/bin/miniprot",
+                    "--spliced-min-block",
+                    "48",
+                    "reads.fq",
+                ][..],
+            ]
+            .concat(),
         )
         .unwrap();
         assert!(c.spliced && !c.no_spliced);
@@ -2367,9 +2632,18 @@ mod tests {
         let c = parse(&[&base[..], &["--no-spliced", "reads.fq"]].concat()).unwrap();
         assert!(c.no_spliced);
         // 矛盾旗标
-        assert!(parse(&[&base[..], &["--spliced", "--no-spliced", "reads.fq"][..]].concat()).is_err());
+        assert!(
+            parse(&[&base[..], &["--spliced", "--no-spliced", "reads.fq"][..]].concat()).is_err()
+        );
         // 通道不活跃（被关闭）时伴随参数无效
-        assert!(parse(&[&base[..], &["--no-spliced", "--spliced-min-block", "48", "reads.fq"][..]].concat()).is_err());
+        assert!(parse(
+            &[
+                &base[..],
+                &["--no-spliced", "--spliced-min-block", "48", "reads.fq"][..]
+            ]
+            .concat()
+        )
+        .is_err());
         // 无标注来源时显式 --spliced 拒（显式意图落空必须炸）…
         assert!(parse(&["--spliced", "r.fq"]).is_err());
         assert!(parse(&["--ref", "r.fa", "--spliced", "r.fq"]).is_err());
@@ -2379,8 +2653,12 @@ mod tests {
         assert!(!c.no_spliced && !c.spliced);
         assert!(parse(&["--spliced-min-block", "48", "r.fq"]).is_err());
         // 范围（默认开下无条件）
-        assert!(parse(&[&base[..], &["--spliced-min-block", "3", "reads.fq"][..]].concat()).is_err());
-        assert!(parse(&[&base[..], &["--spliced-max-intron", "999", "reads.fq"][..]].concat()).is_err());
+        assert!(
+            parse(&[&base[..], &["--spliced-min-block", "3", "reads.fq"][..]].concat()).is_err()
+        );
+        assert!(
+            parse(&[&base[..], &["--spliced-max-intron", "999", "reads.fq"][..]].concat()).is_err()
+        );
     }
 
     #[test]
@@ -2394,7 +2672,11 @@ mod tests {
         let c = parse(&[&base[..], &["--ploidy", "4", "reads.fq"]].concat()).unwrap();
         assert_eq!(c.ploidy, 4);
         let c = parse(
-            &[&base[..], &["--ploidy", "6", "--ploidy-min-dosage", "0.3", "reads.fq"][..]].concat(),
+            &[
+                &base[..],
+                &["--ploidy", "6", "--ploidy-min-dosage", "0.3", "reads.fq"][..],
+            ]
+            .concat(),
         )
         .unwrap();
         assert!((c.ploidy_min_dosage - 0.3).abs() < f64::EPSILON);
@@ -2405,19 +2687,22 @@ mod tests {
         // 剂量范围 [0.1,0.9]
         for bad in ["0.0", "1.0"] {
             assert!(parse(
-                &[&base[..], &["--ploidy", "4", "--ploidy-min-dosage", bad, "reads.fq"][..]].concat()
+                &[
+                    &base[..],
+                    &["--ploidy", "4", "--ploidy-min-dosage", bad, "reads.fq"][..]
+                ]
+                .concat()
             )
             .is_err());
         }
         // 配套选项必须挂靠 --ploidy
-        assert!(parse(&[&base[..], &["--ploidy-min-dosage", "0.3", "reads.fq"][..]].concat()).is_err());
+        assert!(
+            parse(&[&base[..], &["--ploidy-min-dosage", "0.3", "reads.fq"][..]].concat()).is_err()
+        );
         // 无参考形态（既无 --ref/--gff 也非 --species）→ 拒
         assert!(parse(&["--ploidy", "4", "r.fq"]).is_err());
         // 与 --phase 互斥（两种正交机制各管各的）
-        assert!(parse(
-            &[&base[..], &["--ploidy", "4", "--phase", "r.fq"][..]].concat()
-        )
-        .is_err());
+        assert!(parse(&[&base[..], &["--ploidy", "4", "--phase", "r.fq"][..]].concat()).is_err());
     }
 
     #[test]
@@ -2438,8 +2723,7 @@ mod tests {
             "--jcvi-nmax",
             "6",
         ])
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected panloci");
         };
         assert_eq!(c.species.len(), 2);

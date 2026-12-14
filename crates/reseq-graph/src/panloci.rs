@@ -566,6 +566,84 @@ pub fn read_loci(path: &Path, names: &[String]) -> Result<Vec<PanLocus>, CommonE
     Ok(loci)
 }
 
+/// G4 画布裁剪计划：`per_species[i]` = 第 i 幅画布可裁的基因集（与物种名数组
+/// 对齐；锚画布恒为空）。纯函数——输入只有 loci 分区、RBH 边（含 pident）、
+/// 锚画布的位点覆盖证据，产物层决策不含任何 IO。
+pub struct PrunePlan {
+    pub per_species: Vec<std::collections::BTreeSet<String>>,
+    /// 全计划被裁基因总数（banner 记账）
+    pub total: usize,
+    /// 分箱判定过的「保守且锚已摆」候选 locus 数（用于解释裁剪率）
+    pub candidates: usize,
+}
+
+/// G4 分箱：对非锚画布 X、位点 L，**保留全量跑**当且仅当踩中任一条：
+/// ① L 在 X 上成员数 ≠1（串联/邻位拷贝 = 画布内剂量语义，必须实测）；
+/// ② L 任意成员 src==Dup（gang 结构跨画布不稳定）；
+/// ③ X 成员到锚成员不存在 pident ≥ τ 的 RBH 边（分歧大 / 私有，正是 pan 的本职）；
+/// ④ 锚画布上 L 覆盖 = 0（锚都没摆上，别的画布必须自己试——不裁"借不到证据"的位点）。
+/// 其余 = 保守直系且锚已摆上 → 在 X 上裁剪（产物如实记 unevaluated）。
+/// 注：loci.tsv 按 union-find 把每基因分进恰好一个 locus（分区），故无需
+/// 跨 locus 保护；不在任何 locus 的基因根本不会进候选集（保守不裁）。
+pub fn compute_prune_plan(
+    loci: &[PanLocus],
+    edges: &[OrthEdge],
+    tau: f64,
+    species: &[String],
+    anchor: &str,
+    anchor_covered: &HashMap<usize, u64>,
+) -> PrunePlan {
+    use std::collections::BTreeSet;
+    let ai = species.iter().position(|s| s == anchor).expect("锚须为声明物种（CLI 已校验）");
+    // RBH 边按有向两向展开：key = (物种下标, 基因, 对侧物种下标, 对侧基因)。
+    // 单位归一：#pan-orth v1 的 pident 是百分数（93.87 式，契约例），τ 是
+    // 比例（0.95 式，CLI 域 [0.5,1.0]）→ 边权统一除以 100 再比。
+    let mut pid: HashMap<(usize, String, usize, String), f64> = HashMap::new();
+    for e in edges {
+        let frac = e.pident / 100.0;
+        for (k, v) in [
+            ((e.a, e.gene_a.clone(), e.b, e.gene_b.clone()), frac),
+            ((e.b, e.gene_b.clone(), e.a, e.gene_a.clone()), frac),
+        ] {
+            let slot = pid.entry(k).or_insert(-1.0);
+            *slot = slot.max(v);
+        }
+    }
+    let mut per_species: Vec<BTreeSet<String>> = species.iter().map(|_| BTreeSet::new()).collect();
+    let mut total = 0usize;
+    let mut candidates = 0usize;
+    for l in loci {
+        let dup_any = l.members.iter().any(|m| m.src == LocusSrc::Dup);
+        let anchor_g: Vec<&str> =
+            l.members.iter().filter(|m| m.species == anchor).map(|m| m.gene.as_str()).collect();
+        let anchored = anchor_covered.get(&l.id).copied().unwrap_or(0) > 0;
+        if dup_any || anchor_g.is_empty() || !anchored {
+            continue; // 保 ①②④：该 locus 所有非锚画布全量跑
+        }
+        for xi in 0..species.len() {
+            if xi == ai {
+                continue;
+            }
+            let xs: Vec<&LocusMember> =
+                l.members.iter().filter(|m| m.species == species[xi]).collect();
+            if xs.len() != 1 {
+                continue; // 保 ①（画布内多成员）
+            }
+            let g = xs[0].gene.as_str();
+            // 保 ③：X 成员 g 到任一锚成员须有 pident≥τ 的 RBH 边
+            let conserved = anchor_g
+                .iter()
+                .any(|h| pid.get(&(xi, g.to_string(), ai, h.to_string())).copied().unwrap_or(-1.0) >= tau);
+            if conserved {
+                candidates += 1;
+                per_species[xi].insert(g.to_string());
+                total += 1;
+            }
+        }
+    }
+    PrunePlan { per_species, total, candidates }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,5 +843,65 @@ mod tests {
         };
         assert!(dup_groups_for_species(std::slice::from_ref(&cross), "spA").is_empty());
         assert!(dup_groups_for_species(std::slice::from_ref(&cross), "spB").is_empty());
+    }
+
+    // ---- G4 分箱纯函数 ----
+    fn lm(sp: &str, g: &str, src: LocusSrc) -> LocusMember {
+        LocusMember { species: sp.into(), gene: g.into(), seqid: "c".into(), lo: 0, hi: 100, src }
+    }
+    fn edge(sa: usize, ga: &str, sb: usize, gb: &str, p: f64) -> OrthEdge {
+        OrthEdge { a: sa, gene_a: ga.into(), b: sb, gene_b: gb.into(), pident: p, bits: 1.0 }
+    }
+    fn sps() -> Vec<String> {
+        vec!["A".to_string(), "B".to_string(), "C".to_string()]
+    }
+
+    #[test]
+    fn prune_plan_binning() {
+        use std::collections::BTreeSet;
+        let loci = vec![
+            // 0: A/B 保守直系 + 锚已摆 → B 裁
+            PanLocus { id: 0, members: vec![lm("A", "g0", LocusSrc::Orth), lm("B", "g0", LocusSrc::Orth)] },
+            // 1: pident 0.94 < τ → 保
+            PanLocus { id: 1, members: vec![lm("A", "g1", LocusSrc::Orth), lm("B", "g1", LocusSrc::Orth)] },
+            // 2: 边界 pident == τ → 裁（含等号）
+            PanLocus { id: 2, members: vec![lm("A", "g2", LocusSrc::Orth), lm("B", "g2", LocusSrc::Orth)] },
+            // 3: 锚没摆上（covered=0）→ 保
+            PanLocus { id: 3, members: vec![lm("A", "g3", LocusSrc::Orth), lm("B", "g3", LocusSrc::Orth)] },
+            // 4: B 双成员（剂量语义）→ 保
+            PanLocus { id: 4, members: vec![
+                lm("A", "g4", LocusSrc::Orth), lm("B", "g4a", LocusSrc::Orth), lm("B", "g4b", LocusSrc::Orth)] },
+            // 5: C 成员带 Dup 边（结构跨画布不稳）→ 全体保
+            PanLocus { id: 5, members: vec![
+                lm("A", "g5", LocusSrc::Orth), lm("B", "g5", LocusSrc::Orth), lm("C", "g5", LocusSrc::Dup)] },
+            // 6: 锚画布缺席（pan 表 MISSING 语义）→ 无裁决依据，保 B
+            PanLocus { id: 6, members: vec![lm("B", "g6", LocusSrc::Single)] },
+            // 7: B/C 保守但锚无对应成员 → 保（同 6：借不到锚证据）
+            PanLocus { id: 7, members: vec![lm("B", "g7", LocusSrc::Orth), lm("C", "g7", LocusSrc::Orth)] },
+            // 8: 私有 A 单员 → 锚自身永不裁
+            PanLocus { id: 8, members: vec![lm("A", "g8", LocusSrc::Single)] },
+        ];
+        // 边权用契约单位（百分数）：94.0/100 < 0.95，95.0/100 == 0.95（含等号）
+        let edges = vec![
+            edge(0, "g0", 1, "g0", 97.0),
+            edge(0, "g1", 1, "g1", 94.0),
+            edge(0, "g2", 1, "g2", 95.0),
+            edge(0, "g3", 1, "g3", 99.0),
+            edge(0, "g4", 1, "g4a", 99.0),
+            edge(0, "g4", 1, "g4b", 99.0),
+            edge(0, "g5", 1, "g5", 99.0),
+            edge(1, "g6", 2, "g6", 99.0),
+            edge(1, "g7", 2, "g7", 99.0),
+        ];
+        let cov: HashMap<usize, u64> =
+            [(0usize, 700u64), (1, 700), (2, 700), (3, 0), (4, 700), (5, 700), (6, 0), (7, 0), (8, 500)]
+                .into_iter()
+                .collect();
+        let plan = compute_prune_plan(&loci, &edges, 0.95, &sps(), "A", &cov);
+        assert_eq!(plan.per_species[0], BTreeSet::new(), "锚画布恒不裁");
+        assert_eq!(plan.per_species[1], BTreeSet::from(["g0".to_string(), "g2".to_string()]));
+        assert!(plan.per_species[2].is_empty());
+        assert_eq!(plan.total, 2);
+        assert_eq!(plan.candidates, 2);
     }
 }

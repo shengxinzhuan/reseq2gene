@@ -286,6 +286,9 @@ pub struct TargetResult {
     pub novel_groups: Vec<NovelAlleleGroup>,
     /// `--dup-groups` 启用时的 gang 状态（region 数、成员集、堆回记账）。
     pub dup: Option<DupAnnotation>,
+    /// G4 画布裁剪：本画布被裁的基因（`--pan-prune`）。manifest 逐条如实出
+    /// `status=unevaluated`（≠missing：未评估，非无证据）；空 = G3 前逐字节。
+    pub pruned_genes: Vec<Gene>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1871,6 +1874,7 @@ pub fn extract_targets_with_links(
         novel_alt,
         novel_groups,
         dup: None,
+        pruned_genes: Vec::new(),
     })
 }
 
@@ -2438,6 +2442,45 @@ pub fn write_novel_alleles_tsv(
     w.flush()
 }
 
+/// G4 画布裁剪配套：仅保留区间完整落在某个 region 内的 CDS（与
+/// [`crate::spliced::run_spliced`] 的 RegionLookup 同款语义：跨界一律弃，
+/// 宁弃不错放）。被裁基因不进 region，其 CDS 因此整体出队——蛋白锚定与
+/// spliced 查询库都只吃保留子集（省下真金白银的引擎时间）。region 同 ref 内
+/// 互斥（build_regions 合并产物），起点序不晚于 c.start 的最后一条即唯一候选。
+/// **只在裁剪画布上被调用**（CLI 侧以 gene_drop.is_some() 守门）——默认路径
+/// 逐字节不变。
+pub fn filter_cds_to_regions(cds: &[Cds], refs: &[RefRecord], regions: &[RegionDef]) -> Vec<Cds> {
+    let mut seq_idx: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, r) in refs.iter().enumerate() {
+        seq_idx.insert(r.accession.as_str(), i);
+    }
+    let mut per_ref: std::collections::HashMap<usize, Vec<(i64, i64)>> =
+        std::collections::HashMap::new();
+    for r in regions {
+        per_ref.entry(r.seqid_idx).or_default().push((r.start, r.end));
+    }
+    for v in per_ref.values_mut() {
+        v.sort_unstable();
+    }
+    cds.iter()
+        .filter(|c| match seq_idx.get(c.seqid.as_str()) {
+            Some(&si) => match per_ref.get(&si) {
+                Some(list) => {
+                    let pos = list.partition_point(|x| x.0 <= c.start);
+                    if pos == 0 {
+                        return false;
+                    }
+                    let (s, e) = list[pos - 1];
+                    c.start >= s && c.end <= e
+                }
+                None => false,
+            },
+            None => false,
+        })
+        .cloned()
+        .collect()
+}
+
 /// 基因级清单（recall-first）：每个参考基因一行，给出提取状态/覆盖率/一致性
 /// 以及区域内的 placement 来源，便于挑出 missing/partial 基因做后续救援。
 pub fn write_gene_manifest(
@@ -2617,6 +2660,26 @@ pub fn write_gene_manifest(
                 src,
                 novel_in_region[ri],
                 dup_tail
+            )?;
+        }
+    }
+    // G4 画布裁剪：被裁基因出 unevaluated 行（未评估 ≠ 无证据；covered/identity
+    // 三列给 "-" 防与"真零覆盖 0"混淆）。坐标制式与常规行一致（1-based start）。
+    if !res.pruned_genes.is_empty() {
+        let mut pg: Vec<&Gene> = res.pruned_genes.iter().collect();
+        pg.sort_by(|a, b| (&a.seqid, a.start, &a.name).cmp(&(&b.seqid, b.start, &b.name)));
+        let dup_cols = if with_dup { "\t-\t-\t-\t-" } else { "" };
+        for g in pg {
+            writeln!(
+                w,
+                "{}\t{}\t{}\t{}\t{}\t-\t0\t{}\t-\t-\t-\tunevaluated\t0\t-\t0{}",
+                g.name,
+                sanitize_id(&g.seqid),
+                g.start + 1,
+                g.end,
+                g.strand,
+                g.end - g.start,
+                dup_cols
             )?;
         }
     }
@@ -3236,6 +3299,13 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
             q = s.spliced_queries,
             nc = s.spliced_no_cs,
         );
+        if let Some(close) = text.rfind("}\n") {
+            text.insert_str(close, &block);
+        }
+    }
+    // G4 画布裁剪记账（空集零痕迹：默认/非裁剪路径 JSON 逐字节不变）
+    if !res.pruned_genes.is_empty() {
+        let block = format!(",\n  \"pruned_regions\": {}\n", res.pruned_genes.len());
         if let Some(close) = text.rfind("}\n") {
             text.insert_str(close, &block);
         }
@@ -3929,6 +3999,7 @@ mod tests {
             novel_alt: Vec::new(),
             novel_groups: Vec::new(),
             dup: Some(ann),
+            pruned_genes: Vec::new(),
         }
     }
 
@@ -4025,6 +4096,7 @@ mod tests {
                 novel_alt: Vec::new(),
                 novel_groups: Vec::new(),
                 dup: None,
+                pruned_genes: Vec::new(),
             },
             TargetResult {
                 regions: vec![canvas_region(500, 20_500, vec![gene("c", 6000, 8000, "rB", '+')],
@@ -4035,6 +4107,7 @@ mod tests {
                 novel_alt: Vec::new(),
                 novel_groups: Vec::new(),
                 dup: None,
+                pruned_genes: Vec::new(),
             },
         ];
         let sts = xspecies_backfill(&mut ts, &xsp_loci());
@@ -4075,6 +4148,7 @@ mod tests {
                 novel_alt: Vec::new(),
                 novel_groups: Vec::new(),
                 dup: None,
+                pruned_genes: Vec::new(),
             },
             TargetResult {
                 regions: vec![canvas_region(0, 20_000, vec![gene("c", 6000, 8000, "rB", '-')],
@@ -4085,6 +4159,7 @@ mod tests {
                 novel_alt: Vec::new(),
                 novel_groups: Vec::new(),
                 dup: None,
+                pruned_genes: Vec::new(),
             },
         ];
         let sts = xspecies_backfill(&mut ts, &xsp_loci());
@@ -4109,6 +4184,7 @@ mod tests {
                 novel_alt: Vec::new(),
                 novel_groups: Vec::new(),
                 dup: None,
+                pruned_genes: Vec::new(),
             },
             TargetResult {
                 regions: vec![canvas_region(0, 20_000, vec![gene("c", 6000, 8000, "rB", '+')],
@@ -4119,6 +4195,7 @@ mod tests {
                 novel_alt: Vec::new(),
                 novel_groups: Vec::new(),
                 dup: None,
+                pruned_genes: Vec::new(),
             },
         ];
         ts[1].regions[0].seq[6000] = b'X'; // receiver 5' 第一位直接证据
@@ -4311,5 +4388,31 @@ mod tests {
         assert_eq!(res2.regions[0].placements.len(), 1, "对照 purge 掉一条");
         assert_eq!(res2.purge.purged.len(), 1);
         assert_eq!(res2.purge.purged[0].class, allele::PurgeClass::Allelic);
+    }
+
+    #[test]
+    fn filter_cds_keeps_only_in_region() {
+        use crate::protein::Cds;
+        let refs = vec![RefRecord { accession: "c1".into(), seq: vec![b'A'; 10_000] }];
+        let regions = vec![RegionDef { seqid_idx: 0, start: 1000, end: 2000, genes: vec![] }];
+        let mk = |start: i64, end: i64, seqid: &str| Cds {
+            seqid: seqid.into(),
+            start,
+            end,
+            minus: false,
+            phase: 0,
+            parent: "p".into(),
+        };
+        // 0=全内保留；跨界/窗外/seqid 无 ref → 弃
+        let cds = vec![
+            mk(1100, 1200, "c1"),
+            mk(900, 1100, "c1"),
+            mk(1900, 2100, "c1"),
+            mk(1100, 1200, "zz"),
+            mk(3000, 3100, "c1"),
+        ];
+        let keep = filter_cds_to_regions(&cds, &refs, &regions);
+        assert_eq!(keep.len(), 1);
+        assert_eq!(keep[0].start, 1100);
     }
 }

@@ -810,7 +810,6 @@ mod tests {
 
     #[test]
     fn region_lookup_containment_edges() {
-        let refs = vec![RefRecord { accession: "c1".into(), seq: vec![b'A'; 60000] }];
         let lk = RegionLookup::new(std::slice::from_ref(&region_def()));
         assert_eq!(lk.contain(0, 1000, 1030), Some(0));
         assert_eq!(lk.contain(0, 990, 1010), None); // 跨界 → None
