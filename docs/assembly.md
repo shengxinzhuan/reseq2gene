@@ -48,6 +48,22 @@ reseq2gene assembly \
 | `out.scaffolds.fa` | scaffold（有双端 reads 输入时） |
 | `out.assembly_stats.json` | contig/scaffold 统计 |
 
+## 结果怎么读
+
+`target_gene_manifest.tsv` 每行一个参考基因，`status` 列给出三档结果：
+
+| status | 含义 |
+|---|---|
+| `full` | 基因体覆盖 ≥90% |
+| `partial` | 有样本序列覆盖，但不足 90% |
+| `missing` | 该基因没有任何样本序列 |
+
+`target_summary.json` 同时汇总每档计数。以一组全功能实测为例（所用注释含
+28,133 个基因条目）：`full` 24,837（88.3%）、`partial` 2,334（8.3%）、
+`missing` 962（3.4%）。其他列给出覆盖长度（`covered_bp` / `covered_frac`）、
+与参考的一致性（`identity`）、定位条数（`placements`）和来源（`sources`：
+dna / protein / spliced / pe），可以逐基因回溯。
+
 常用参数：
 
 | 参数 | 说明 |

@@ -50,6 +50,24 @@ Main outputs:
 | `out.scaffolds.fa` | scaffolds (when paired-end input is given) |
 | `out.assembly_stats.json` | contig/scaffold statistics |
 
+## How to read the results
+
+`target_gene_manifest.tsv` has one row per reference gene; the `status` column
+gives one of three outcomes:
+
+| status | Meaning |
+|---|---|
+| `full` | gene body coverage ≥90% |
+| `partial` | covered by sample sequence, but below 90% |
+| `missing` | no sample sequence for this gene |
+
+`target_summary.json` aggregates the counts. In one full-feature measurement
+(the annotation used had 28,133 gene entries): `full` 24,837 (88.3%),
+`partial` 2,334 (8.3%), `missing` 962 (3.4%). Other columns give covered length
+(`covered_bp` / `covered_frac`), concordance with the reference (`identity`),
+placement count (`placements`) and source (`sources`: dna / protein / spliced /
+pe), so every gene can be traced back.
+
 Common options:
 
 | Option | Description |

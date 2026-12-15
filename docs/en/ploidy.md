@@ -121,23 +121,27 @@ per-canvas JSONs get no top2 keys. Single-reference JSONs append
 `ploidy_top2_rows` / `ploidy_top2_pairs` / `ploidy_top2_sub_ties`.
 
 Real-batch measurements (Ref-A reference, `--ploidy 4 --ploidy-top2`, other
-flags as the full-feature batch runs):
+flags as the full-feature batch runs). Every locus first gets a verdict in the
+main `ploidy.tsv`; the top2 view turns only trustworthy results into sequences:
 
-| Batch | Loci in table (pair / single) | diff_sites of pairs (median / p90 / max) | sub_tie | orientation self-consistency | diff_ref median |
-|---|---:|---:|---:|---:|---:|
-| Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 1388 (1193 / 195) | 116 / 507 / 3909; per-kb median 6.4 | 1/1193 (0.1%) | 1192/1192 | 198.5 |
-| Parent sample (diploid; P=4 calibration control) | 1293 (230 / 1063) | 45 / 261 / 1962; per-kb median 3.3 | 0/230 (0.0%) | 230/230 | 86.0 |
+| Batch | Loci assessed | Two distinguishable alleles (recalled, sub1/sub2 emitted) | Homozygous collapse (collapsed, one consensus) | Missing copies (lowdepth) | No evidence (absence) | Inconsistent (ambig, no sequence) |
+|---|---:|---:|---:|---:|---:|---:|
+| Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 6,621 | 1,193 (18.0%) | 195 (2.9%) | 891 | 630 | 3,712 |
+| Parent sample (diploid; P=4 calibration control) | 6,621 | 230 (3.5%) | 1,063 (16.1%) | 650 | 421 | 4,257 |
 
-- **Orientation self-consistency**: among non-tie pairs, sub1's column-wise
-  distance to the reference is strictly smaller than sub2's in 100% of cases
-  (mixed pool 1192/1192, parent batch 230/230); ties (`sub_tie`) are 1/1193 in
-  the mixed pool and 0/230 in the parent batch — on real data the reference
-  distance almost always determines orientation;
-- **Selection is active**: of the 1193 pair rows in the mixed pool, 847 come
-  from 2-allele loci (the pair is the whole set), 342 from 3-allele loci and
-  4 from 4-allele loci (the max-Hamming-gap pair is genuinely selected); in the
-  parent batch, 3 of 230 pair rows come from loci with n≥3;
-- **Reconciliation**: top2↔main table row-by-row reconciliation OK in both
-  batches; main artifacts (`ploidy.tsv`, `ploidy_alleles.fa`, `target_*`, etc.)
-  are byte-identical to the runs without `--ploidy-top2` (zero-pollution check
-  OK).
+- **What users count**: to see how many allele pairs you obtained, read the
+  `verdict` column of `ploidy.tsv` — `recalled` loci have one sequence each in
+  `sub1.fa` / `sub2.fa` (1,193 pairs in the mixed pool, 230 in the parent
+  batch); `collapsed` loci are homozygous-collapsed, with one consensus and no
+  sub sequences; `lowdepth` / `absence` / `ambig` emit no sequences;
+- **Why the parent batch has fewer recalled and more collapsed loci**: the
+  parent sample is diploid, so under `P=4` most loci have only two identical
+  allele copies — the four rules never invent copies and record them honestly
+  as collapsed; the mixed pool combines both parents, so allele copy numbers
+  approach 4 and the recalled share rises accordingly;
+- **Honesty check (for review)**: among non-tie pairs, sub1's column-wise
+  distance to the reference is strictly smaller than sub2's in all cases
+  (1,192/1,192 mixed pool, 230/230 parent batch); the only tie is 1 case in
+  the mixed pool (`sub_tie=1`, oriented by index and flagged); top2↔main-table
+  row-by-row reconciliation is OK for both batches, and main artifacts are
+  byte-identical to the runs without `--ploidy-top2` (zero pollution).

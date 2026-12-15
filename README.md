@@ -117,6 +117,17 @@ reseq2gene predict out --ref-gff near_species.gff3
 其余产物与参数说明见 [docs/assembly.md](docs/assembly.md)；安装细节见
 [docs/install.md](docs/install.md)。
 
+结果怎么读：`target_gene_manifest.tsv` 用三档状态回答每个参考基因的情况——
+`full`（基因体覆盖 ≥90%）、`partial`（有覆盖但不足 90%）、`missing`（没有
+样本序列），`target_summary.json` 汇总计数；多倍体运行还会在 `ploidy.tsv`
+中给出每个位点的判定——`recalled`（≥2 条可区分等位，输出序列）、`collapsed`
+（纯合塌缩，只有一条共识）、`lowdepth`（缺份）、`absence`（无证据）、`ambig`
+（读数不自洽）。以一组全功能实测为例（注释含 28,133 个基因、6,621 个被评估
+位点）：`full` 24,837 / `partial` 2,334 / `missing` 962；位点 `recalled`
+1,193 / `collapsed` 195 / `lowdepth` 891 / `absence` 630 / `ambig` 3,712。
+逐档说明与产物对应见 [docs/assembly.md](docs/assembly.md)「结果怎么读」与
+[docs/ploidy.md](docs/ploidy.md)。
+
 关于 `predict`：该步骤可选，也不是默认推荐的首选。有 GPU 时可直接把
 `target_pseudo.fa` 交给 ANNEVO / Helixer / Tiberius；只需要快、不要求精确结构
 时，可用 miniprot / exonerate 将参考蛋白投影到伪基因组；没有 GPU、但需要较

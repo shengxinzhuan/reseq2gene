@@ -144,6 +144,19 @@ With `-o out` (an output prefix), the main outputs are:
 The full output list and parameters are in [docs/en/assembly.md](docs/en/assembly.md);
 installation details are in [docs/en/install.md](docs/en/install.md).
 
+How to read the results: `target_gene_manifest.tsv` assigns every reference gene
+one of three statuses — `full` (gene body coverage ≥90%), `partial` (covered
+but below 90%), and `missing` (no sample sequence); `target_summary.json`
+aggregates the counts. Polyploid runs additionally give a per-locus verdict in
+`ploidy.tsv`: `recalled` (≥2 distinguishable alleles, sequences emitted),
+`collapsed` (homozygous collapse, one consensus), `lowdepth` (missing copies),
+`absence` (no evidence), `ambig` (inconsistent readings). In one full-feature
+measurement (28,133 annotated genes, 6,621 assessed loci): `full` 24,837 /
+`partial` 2,334 / `missing` 962; loci `recalled` 1,193 / `collapsed` 195 /
+`lowdepth` 891 / `absence` 630 / `ambig` 3,712. Details and artifact mapping:
+[docs/en/assembly.md](docs/en/assembly.md), "How to read the results", and
+[docs/en/ploidy.md](docs/en/ploidy.md).
+
 About `predict`: it is optional and not the default recommendation. With a
 GPU, hand `target_pseudo.fa` directly to ANNEVO / Helixer / Tiberius; if
 speed matters more than exact structure, project reference proteins onto the
