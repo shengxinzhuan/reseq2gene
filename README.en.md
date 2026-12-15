@@ -4,20 +4,34 @@
 > first); this file is its English translation.
 > 本文件是中文版 `README.md` 的英文译文，中文版为优先版本。
 
-`reseq2gene` works on resequencing DNA data. Given a **closely related
-species' genome FASTA + GFF/GTF annotation**, it first assembles the sample's
-Illumina reads **globally de novo** into contigs (the reference is entirely
-uninvolved during assembly), then locates and projects those sequences back
-onto the annotated gene windows **in reference coordinates** through **three
-placement channels**: reference-unique DNA k-mers, protein anchors, and the
-**default-on miniprot spliced acceptance** — the third being the workhorse
-under high within-genus divergence (`--no-spliced` opts out). The result is a
-sample pseudo-genome (`target_pseudo.fa`). Gene-structure prediction is
-deliberately decoupled and optional.
+`reseq2gene` reconstructs coding-region sequences from Illumina reads of a
+resequenced sample and reports them in the coordinate system of a closely
+related species' reference genome.
 
-This is not a whole-genome de novo assembler: the reference genome and
-annotation are required inputs, output coordinates match the reference, and
-only coding regions the reference can guide to are covered.
+Inputs:
+
+- Illumina reads of the sample (single- or paired-end FASTQ; `.gz` is
+  decompressed automatically);
+- a closely related species' reference genome FASTA and gene annotation
+  (GFF/GTF).
+
+The workflow has two steps:
+
+1. **assembly (required)**: the reads are first assembled de novo into contigs
+   — the reference is not used at this stage. Each contig is then located on
+   the annotated gene regions of the reference using three complementary lines
+   of evidence: reference-unique DNA k-mers, protein anchors, and (by default)
+   miniprot spliced alignment. The output is a sample pseudo-genome
+   (`target_pseudo.fa`, in reference coordinates, with N where no reads cover
+   the position) plus per-gene sequences.
+2. **predict (optional)**: a sample-specific Augustus model is trained on
+   conservative, complete genes of the sample and then used to predict gene
+   structures across the pseudo-genome (GFF3/GTF). `target_pseudo.fa` is
+   standard FASTA and can be handed to other gene predictors instead.
+
+`reseq2gene` is not a whole-genome de novo assembler: the reference genome and
+annotation are required inputs, output coordinates match the reference genome,
+and only coding regions the reference can guide to are covered.
 
 ![reseq2gene architecture](docs/architecture.svg)
 *Architecture diagram (labels in Chinese).*
@@ -27,103 +41,75 @@ only coding regions the reference can guide to are covered.
 The usual point of comparison is **Easy353** (Zhang et al., *Mol Biol Evol*
 2022, doi:[10.1093/molbev/msac261](https://doi.org/10.1093/molbev/msac261),
 [github.com/plant720/Easy353](https://github.com/plant720/Easy353)): it also
-recruits sequences from resequencing reads using a related species' reference,
-but it runs on a different track — it recovers only the 353 low-copy nuclear
-Angiosperms353 markers for phylogenomics, while we target the full annotated
-coding space, keep coordinates aligned to the reference, and can additionally
-deliver sample-specific gene structures. Key advantages:
+recruits sequences from resequencing reads with a related-species reference,
+but the goals differ — Easy353 recovers only the 353 low-copy nuclear
+Angiosperms353 markers for phylogenomics, whereas `reseq2gene` targets the
+full annotated coding space, reports coordinates aligned to the reference
+genome, and can additionally deliver sample-specific gene structures. Key
+features:
 
-- **Global de novo first — the reference locates, it never shapes**: contigs
-  are connected by read evidence alone; the reference neither participates in
-  assembly nor can it forge a connection that the reads do not support.
+- **Assembly is determined by reads; the reference is only used for
+  placement**: contigs are built from reads alone, and the reference neither
+  participates in assembly nor joins segments that the reads do not support;
   `target_placements.tsv` / `target_alleles.tsv` record each contig's anchors,
-  orientation and vote counts, so which paths genuinely exist in the graph and
-  which merely look contiguous because the reference suggests them is obvious
-  at a glance — no need to rationalize the assembly after the fact;
+  orientation and vote counts for direct inspection;
 - **Full annotation scope**: recruitment follows the user's GFF/GTF gene by
-  gene (observed: 27,381 genes, 482 pseudo-chromosome records / 356 MB); no
-  fixed marker panel;
-- **Protein anchors ≈ domain-level recognition, keeping phylogenetic bias
-  low**: the second channel indexes amino-acid k-mers translated from the
-  reference CDS (default k=5 aa; a contig needs ≥2 anchors to be accepted).
-  Synonymous substitutions leave the peptide unchanged, so loci already "fully
-  silent" at the DNA level can still hook in at the peptide level — behaving
-  like recognizing conserved domains rather than aligning whole sequences.
-  Recruitment success is far less sensitive to the sample–reference kinship
-  distance than DNA k-mers alone, pushing the "all near hits, no far hits"
-  systematic bias as low as possible;
-- **Spliced acceptance (third channel, the default workhorse)**: the assembly
-  main path drives a miniprot subprocess **by default**, taking contigs that
-  neither of the first two channels could place and accepting them as
-  gap-free splice blocks into the same column-vote pool — the high-divergence
-  workhorse (within-genus point divergence ~10–25%). On the hardest measured
-  sample: missing 3,040 → 3,001, 2,638 splice blocks placed, wall/memory delta
-  within noise (12 m 56 s → 12 m 39 s, +4 MB; see the [Within-genus acceptance A/B](docs/en/bench.md)
-  section for the honest-demotion reading). `--no-spliced`
-  opts out, and opted-out artifacts are byte-identical to the pre-default
-  path (dual-track baselines pinned). It is a *rescue* channel, not a recall
-  oracle: without a contig at a locus, no protein-level engine can conjure
-  one from nothing;
-- **Coordinates = reference coordinates**: the pseudo-genome inherits the
+  gene (measured: 27,381 genes, 482 pseudo-chromosome records / 356 MB), not
+  limited to a fixed marker panel;
+- **Protein anchors reduce sensitivity to phylogenetic distance**: the second
+  channel indexes amino-acid k-mers from the translated reference CDS (default
+  5 aa; at least 2 anchors per contig are required). Synonymous substitutions
+  do not change the amino-acid sequence, so sequences that have diverged at
+  the DNA level can still be recognized at the protein level — much like
+  recognizing conserved domains instead of aligning whole sequences.
+  Recruitment success is therefore less sensitive to sample–reference
+  divergence than DNA k-mer methods alone, reducing the systematic bias of
+  "all near hits, no far hits";
+- **Default-on miniprot spliced acceptance**: the third channel runs miniprot
+  on contigs that the first two channels failed to place, locating them on the
+  genome through spliced protein alignment. This matters most under
+  within-genus divergence (about 10–25% point divergence) and for multi-exon
+  genes, where the first two channels' anchors tend to break: miniprot places
+  the contigs as gap-free splice blocks into the same placement result. On
+  the hardest measured sample, missing genes dropped from 3,040 to 3,001 and
+  2,638 splice blocks were accepted, with wall time and memory within noise
+  (12 m 56 s → 12 m 39 s, +4 MB; see [docs/en/bench.md](docs/en/bench.md),
+  "Within-genus acceptance A/B", for the exact framing). `--no-spliced` turns
+  the channel off; the opted-out artifacts are byte-identical to the
+  pre-default path. This channel can only reuse contigs that were already
+  assembled — where no contig exists at a locus, no protein-level method can
+  conjure sequence;
+- **Coordinates match the reference**: the pseudo-genome inherits the
   reference chromosome frame, so predictions can be compared against, traced
   to, and merged with the reference annotation directly;
-- **Prediction is decoupled**: the same `target_pseudo.fa` can go to the
-  built-in CPU Augustus self-training, or ANNEVO / Helixer / Tiberius (GPU),
-  or miniprot / exonerate (protein projection);
-- **Diploid-aware**: allele grouping and redundant-clone purging, with
-  `--alt-pseudo` writing a second set of allele-specific pseudo-chromosomes;
-- **Engineered**: single Rust binary, all-core parallelism, every dependency
-  version pinned by conda.
+- **Decoupled prediction**: the same `target_pseudo.fa` can go to the built-in
+  CPU Augustus self-training, or ANNEVO / Helixer / Tiberius (GPU), or
+  miniprot / exonerate (protein projection);
+- **Diploid-aware**: built-in allele grouping and redundant-clone cleaning;
+  `--alt-pseudo` outputs a second allele-specific pseudo-chromosome set;
+- **Implementation**: single Rust binary, fully parallel; all dependency
+  versions pinned by conda.
 
-Differences across the shared steps (related-reference guidance → read
+Differences across the shared steps (related-species guidance → read
 recruitment → target sequences):
 
 | Dimension | Easy353 | reseq2gene |
 |---|---|---|
 | Goal | 353 nuclear markers (phylogenomics) | full annotated coding space + optional gene structures |
-| Reference form | gene-level orthologous CDS (scraped from Kew ToL or user-supplied); no genome/annotation | reference genome FASTA + GFF/GTF (required) |
-| Recruitment | exact 31-mer hash filtering of reads → per-locus greedy assembly (41-mer, weighted by reference position; not a standard weighted dBG) | global cDBG assembly → three-channel (reference-unique DNA k-mers + protein anchors + miniprot spliced acceptance, default-on) placement and projection |
-| Divergence tolerance | relies on exact k-mer matches; sensitivity drops first as divergence grows | peptide-level "domain-style" recognition plus profile-based splice acceptance (miniprot, default-on); still lands under ~10–25% within-genus point divergence |
+| Reference form | gene-level orthologous CDS (from Kew ToL or user-supplied); no genome or annotation | reference genome FASTA + GFF/GTF (required) |
+| Recruitment | exact 31-mer hash filtering of reads → per-locus greedy assembly (41-mer, weighted by reference position; not a standard weighted dBG) | global cDBG assembly → three-channel placement: DNA unique k-mers, protein anchors, miniprot spliced acceptance (on by default) |
+| Divergence tolerance | relies on exact k-mer matches; sensitivity drops first as divergence grows | peptide-level domain-style recognition + miniprot spliced alignment (default-on); still places at ~10–25% within-genus point divergence |
 | Output | per-gene sequences | reference-coordinate pseudo-genome + manifest (+ optional GFF3/GTF) |
-| Diploid/alleles | none (single consensus) | allele grouping / purging / second allele pseudo-genome |
-| Implementation | multithreaded Python (authors report <30 min, <10 GB per sample) | single Rust binary; counting, bucketing, assembly and placement all parallel |
+| Diploid/alleles | none (single consensus) | allele grouping / cleaning / second allele pseudo-chromosome set |
+| Implementation & performance | multithreaded Python (authors report <30 min, <10 GB per sample) | single Rust binary; counting, bucketing, assembly and placement all parallel |
 
-If all you want is "353 markers for phylogenomics", Easy353 is lighter and
-more focused; "sample-specific gene structure in reference coordinates" is
-the problem this tool solves.
+If all you need is "353 markers for phylogenomics", Easy353 is lighter and
+more focused; if you need sample-specific coding sequences and gene structures
+in reference coordinates, that is the problem `reseq2gene` addresses.
 
-The software is **one main step, with two optional extensions around it**:
+## Installation and quick start
 
-1. **Step 1: assembly** — build contigs from reads, place them on reference
-   gene regions via three channels — reference-unique DNA k-mers / protein
-   anchors / **default-on miniprot spliced acceptance** — and output
-   gene-region sequences and pseudo-chromosomes; its optional pre-processing
-   **dupscan** (tandem / proximal duplicate grouping, see [dupscan docs](docs/en/dup.md)) and the optional parallel **panorth /
-   panloci** (pangenome multi-reference mode, see [pangenome docs](docs/en/pan.md)) both plug into `assembly` through flags;
-2. **Step 2: predict (optional, not the default recommendation)** — train a
-   sample-specific Augustus model on conservative loci that are complete in
-   the sample, then predict across the whole pseudo-genome, producing
-   `predictions.gff3` / `.gtf`. This is the route for **no-GPU setups that
-   still need reasonably accurate gene structures**; with a GPU, feed
-   `target_pseudo.fa` to ANNEVO / Helixer / Tiberius directly, and if you
-   only need speed and not exact structures, project reference proteins with
-   miniprot / exonerate. If the dominant worry is **missing genes** (within
-   a genus at high divergence, multi-exon), spliced acceptance already runs
-   by default at the assembly stage — splice blocks enter the column vote
-   directly.
-
-```bash
-reseq2gene assembly <reads_1.fq.gz> [reads_2.fq.gz] \
-    --ref near_species.fa --gff near_species.gff3 -o out
-reseq2gene dupscan  --ref near_species.fa --gff near_species.gff3 -o groups.tsv  # optional
-reseq2gene assembly ... --dup-groups groups.tsv -o out                            # build gang domains
-reseq2gene predict out --ref-gff near_species.gff3   # optional
-```
-
-## Installation
-
-A conda environment provides every dependency, versions pinned in
-`environment.yml`:
+Dependency versions are pinned by `environment.yml` and `Cargo.lock`:
 
 ```bash
 ./scripts/install.sh
@@ -131,49 +117,82 @@ conda activate reseq2gene
 reseq2gene --help
 ```
 
-Full dependency list and versions, the conda-free cargo build, and where the
-binary lands: see [docs/en/install.md](docs/en/install.md).
+Basic usage:
 
-## Documentation
+```bash
+# paired-end reads: assemble, place, and output gene-region sequences + pseudo-genome
+reseq2gene assembly reads_R1.fq.gz reads_R2.fq.gz \
+    --ref near_species.fa --gff near_species.gff3 -o out
 
-Too many features for one page — each has its own page. 中文原文在
-[docs/](docs/)，与英文逐节对应。
+# optional: group tandem/proximal duplicate genes for `assembly --dup-groups`
+reseq2gene dupscan --ref near_species.fa --gff near_species.gff3 -o groups.tsv
+reseq2gene assembly ... --dup-groups groups.tsv -o out
 
-| Module | One-liner | On by default? | Doc |
+# optional: gene-structure prediction
+reseq2gene predict out --ref-gff near_species.gff3
+```
+
+With `-o out` (an output prefix), the main outputs are:
+
+| File | Content |
+|---|---|
+| `out.target_genes.fa` | the sample sequence for each reference gene |
+| `out.target_pseudo.fa` | pseudo-genome with sample sequences filled in at reference coordinates |
+| `out.target_placements.tsv` | per-contig placement details: region, orientation, anchor count, source |
+| `out.target_gene_manifest.tsv` | per-gene coverage status and sequence source |
+
+The full output list and parameters are in [docs/en/assembly.md](docs/en/assembly.md);
+installation details are in [docs/en/install.md](docs/en/install.md).
+
+About `predict`: it is optional and not the default recommendation. With a
+GPU, hand `target_pseudo.fa` directly to ANNEVO / Helixer / Tiberius; if
+speed matters more than exact structure, project reference proteins onto the
+pseudo-genome with miniprot / exonerate; if there is no GPU but reasonably
+accurate gene structures are needed, use `reseq2gene predict`. See
+[docs/en/predict.md](docs/en/predict.md).
+
+## Documentation map
+
+Each feature has its own page; the Chinese originals are in [docs/](docs/),
+paired one-to-one with the English mirror.
+
+| Module | Purpose | Default state | Doc |
 |---|---|---|---|
-| Installation | conda pins every dependency; single binary | — | [docs/en/install.md](docs/en/install.md) |
-| assembly pipeline | reads → global cDBG assembly → three-channel placement; gene regions + pseudo-genome | the main line, all three channels on | [docs/en/assembly.md](docs/en/assembly.md) |
-| dupscan / `--dup-groups` | tandem / proximal duplicate groups feeding gang domains | opt-in pre-step | [docs/en/dup.md](docs/en/dup.md) |
-| Pangenome mode | multiple reference canvases (panorth / panloci / `--species`), optional canvas pruning | opt-in | [docs/en/pan.md](docs/en/pan.md) |
-| F1 sub-genome phasing | `--phase` mutually-exclusive assignment; exclusive with `--ploidy` | opt-in | [docs/en/phase.md](docs/en/phase.md) |
-| Polyploid locus recall | `--ploidy` per-locus dosage under the four laws | opt-in | [docs/en/ploidy.md](docs/en/ploidy.md) |
-| Spliced acceptance | miniprot third channel, the workhorse at genus-level divergence | on (`--no-spliced` to opt out) | [docs/en/spliced.md](docs/en/spliced.md) |
-| predict | sample-specific Augustus self-training + gffcompare eval | optional step 2, not the default advice | [docs/en/predict.md](docs/en/predict.md) |
-| Benchmarks & performance | dup / pangenome / genus A/B, wall clock and memory, measured | — | [docs/en/bench.md](docs/en/bench.md) |
-| Methods & trade-offs | literature, criteria, deferred channels | — | [docs/references.md](docs/references.md) (Chinese) |
+| Installation | conda pins every dependency version; output is a single executable | — | [docs/en/install.md](docs/en/install.md) |
+| assembly pipeline | assemble contigs from reads, then place them on reference gene regions; output gene-region sequences and pseudo-genome | main line; all three channels on by default | [docs/en/assembly.md](docs/en/assembly.md) |
+| dupscan / `--dup-groups` | group tandem/proximal duplicate genes within the annotation so copies do not interfere during placement | optional pre-step | [docs/en/dup.md](docs/en/dup.md) |
+| Pangenome mode | use multiple reference canvases jointly (panorth / panloci / `--species`), with optional canvas pruning | optional | [docs/en/pan.md](docs/en/pan.md) |
+| F1 sub-genome phasing | `--phase` assigns each contig exclusively to one candidate parental canvas and outputs per-lineage sequence sets; mutually exclusive with `--ploidy` | optional | [docs/en/phase.md](docs/en/phase.md) |
+| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
+| Spliced acceptance | miniprot spliced-alignment channel; the main rescue route under within-genus divergence and for multi-exon genes | on by default (`--no-spliced` turns it off) | [docs/en/spliced.md](docs/en/spliced.md) |
+| predict | sample-specific Augustus self-training and prediction, with gffcompare evaluation | optional step 2, not the default advice | [docs/en/predict.md](docs/en/predict.md) |
+| Benchmarks & performance | dup, pangenome and within-genus acceptance A/B measurements; wall time and memory | — | [docs/en/bench.md](docs/en/bench.md) |
+| Methods & trade-offs | literature basis, criteria sources, deferred channels and restart conditions | — | [docs/references.md](docs/references.md) (Chinese) |
 | Development | tests and lints | — | [docs/en/dev.md](docs/en/dev.md) |
 
 ## Known limitations
 
-- **Depends on the related-species reference and its annotation**: if the
-  reference is missing, misannotated, or too diverged from the sample, both
-  recruitment and the training set become biased.
-- Only coding regions the reference can guide to are covered; regions absent
-  from the reference are not in the output.
+- **Relies on the related-species reference and annotation**: a missing
+  reference, annotation errors, or excessive sample–reference divergence all
+  bias recruitment and the training set.
+- Only coding regions the reference can guide to are covered; regions outside
+  the reference are not in the output.
 - Positions in the pseudo-genome without read coverage remain N, so the
   affected genes may be partial.
-- Only CDS is trained/predicted, no UTRs; with no RNA-seq, splice sites are
-  decided by the training set and the sequence itself.
-- Low-complexity/tandem-repeat regions lack region-unique k-mers and may fail
-  to anchor or be conservatively skipped; `dupscan` + `--dup-groups` mitigate
-  annotation-detectable tandem/proximal copies (the internal backend stays
-  within the proximity window; `--backend jcvi` adds collinearity-based
-  grouping for more divergent or far-window families). Pile-back shares the gang consensus — real differences
-  between copies (a copy already on its own neofunctionalized track) cannot be
-  phased out of short reads and are flagged `dup_share=shared` in the manifest.
-  `dup_dosage` is an uncorrected placement-depth/λ hint, not a CNV call.
-- Large-scale rearrangements/inversions between sample and reference are not
-  modeled: contigs are only ever placed at the corresponding reference
+- Only CDS is trained/predicted; UTRs are not predicted. Without RNA-seq,
+  splice sites are determined by the training set and the sequence itself.
+- Low-complexity and tandem-repeat regions lack region-unique k-mers and may
+  fail to anchor or be conservatively skipped; `dupscan` + `--dup-groups`
+  mitigates tandem/proximal copies detectable from the annotation (the
+  internal backend stays within the proximity window; more divergent or
+  out-of-window families can use the `--backend jcvi` collinearity backend).
+  Within a duplicate gene group, the consensus of the best-covered member is
+  copied to less covered members (N positions only); real differences between
+  copies cannot be resolved from short reads and are flagged
+  `dup_share=shared` in the manifest. `dup_dosage` is a placement-coverage/λ
+  hint without GC or composition correction; it is not a CNV call.
+- Large-scale rearrangements or inversions between sample and reference are
+  not modeled: contigs are only placed at the corresponding reference
   position.
 
 ## Repository layout
