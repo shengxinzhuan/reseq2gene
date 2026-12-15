@@ -1240,7 +1240,7 @@ fn ploidy_recall_canvas(
     (pp, names, recalls, lam_est)
 }
 
-/// 基因级 ploidy（`--ploidy-genes`，opt-in）：每个基因一个 locus（体域 = 基因体，
+/// 基因级 ploidy（默认；`--ploidy-regions` 才回旧区域级）：每个基因一个 locus（体域 = 基因体，
 /// body_shrink 强制 0），证据按基因体切分并优先用 `DupAnnotation.hap` 归属。
 fn ploidy_recall_genes_canvas(
     cfg: &Config,
@@ -1356,7 +1356,8 @@ fn run_ploidy_single(
         Regions,
         Genes(Vec<reseq_graph::ploidy::GeneLocusMeta>),
     }
-    let (pp, names, recalls, lam_est, loci) = if cfg.ploidy_genes {
+    // 默认基因级；--ploidy-regions 回旧区域级视图（--ploidy-genes 仅兼容 no-op）。
+    let (pp, names, recalls, lam_est, loci) = if !cfg.ploidy_regions {
         let (pp, names, genes, recalls, lam) =
             ploidy_recall_genes_canvas(cfg, res, refs, unitigs, coverage_peak);
         (pp, names, recalls, lam, Loci::Genes(genes))
@@ -1836,7 +1837,7 @@ fn run_pan_assembly(
     // 四律逐画布独立成立；逐画布 ploidy.tsv，等位序列全画布一个文件（记录名
     // 带画布前缀）。参考仍逐画布重载（任一时刻只驻留一个基因组；召回共识序列
     // 驻留到 fasta 落盘——量级 = 目标区，不是基因组）。----
-    if cfg.ploidy > 0 && cfg.ploidy_genes {
+    if cfg.ploidy > 0 && !cfg.ploidy_regions {
         use reseq_graph::ploidy::{self, Verdict};
         type GeneStore = (
             String,
