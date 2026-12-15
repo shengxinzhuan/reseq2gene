@@ -163,7 +163,7 @@ paired one-to-one with the English mirror.
 | dupscan / `--dup-groups` | group tandem/proximal duplicate genes within the annotation so copies do not interfere during placement | optional pre-step | [docs/en/dup.md](docs/en/dup.md) |
 | Pangenome mode | use multiple reference canvases jointly (panorth / panloci / `--species`), with optional canvas pruning | optional | [docs/en/pan.md](docs/en/pan.md) |
 | F1 sub-genome phasing | `--phase` assigns each contig exclusively to one candidate parental canvas and outputs per-lineage sequence sets; mutually exclusive with `--ploidy` | optional | [docs/en/phase.md](docs/en/phase.md) |
-| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
+| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; `--ploidy-top2` optionally projects the most divergent pair per locus (sub1/sub2) | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
 | Spliced acceptance | miniprot spliced-alignment channel; the main rescue route under within-genus divergence and for multi-exon genes | on by default (`--no-spliced` turns it off) | [docs/en/spliced.md](docs/en/spliced.md) |
 | predict | sample-specific Augustus self-training and prediction, with gffcompare evaluation | optional step 2, not the default advice | [docs/en/predict.md](docs/en/predict.md) |
 | Benchmarks & performance | dup, pangenome and within-genus acceptance A/B measurements; wall time and memory | — | [docs/en/bench.md](docs/en/bench.md) |

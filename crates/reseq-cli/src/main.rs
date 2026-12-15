@@ -1173,18 +1173,32 @@ fn ploidy_recall_canvas(
     (pp, names, recalls, lam_est)
 }
 
-/// 把 ploidy_* 键追加进 target_summary JSON（`rfind("}\n")` 注入制式；
-/// 默认路径 JSON 不含这些键——旁路承诺）。
-fn ploidy_json_inject(
-    cfg: &Config,
-    summary: &std::path::Path,
+/// ploidy JSON 注入面需要的计数集（聚成快照结构，参数面不涨）。
+struct PloidyJson {
     lam: f64,
     nrow: usize,
     recalled: usize,
     collapsed: usize,
     ambig: usize,
+    top2: Option<(usize, usize, usize)>,
+}
+
+/// 把 ploidy_* 键追加进 target_summary JSON（`rfind("}\n")` 注入制式；
+/// 默认路径 JSON 不含这些键——旁路承诺）。
+fn ploidy_json_inject(
+    cfg: &Config,
+    summary: &std::path::Path,
+    j: PloidyJson,
 ) -> std::io::Result<()> {
     let (ploidy, min_dosage) = (cfg.ploidy, cfg.ploidy_min_dosage);
+    // G7 top2 视图开启时追加三键；关时 extra 为空串——JSON 与基线逐字节。
+    let extra = match j.top2 {
+        Some((rows, pairs, ties)) => format!(
+            ",\n  \"ploidy_top2_rows\": {rows},\n  \"ploidy_top2_pairs\": {pairs},\n  \
+             \"ploidy_top2_sub_ties\": {ties}"
+        ),
+        None => String::new(),
+    };
     if let Ok(js) = std::fs::read_to_string(summary) {
         let block = format!(
             concat!(
@@ -1195,15 +1209,16 @@ fn ploidy_json_inject(
                 "  \"ploidy_recalled\": {r},\n",
                 "  \"ploidy_collapsed\": {c},\n",
                 "  \"ploidy_ambig\": {a},\n",
-                "  \"ploidy_min_dosage\": {md}\n"
+                "  \"ploidy_min_dosage\": {md}{extra}\n"
             ),
             p = ploidy,
-            ce = lam,
-            n = nrow,
-            r = recalled,
-            c = collapsed,
-            a = ambig,
+            ce = j.lam,
+            n = j.nrow,
+            r = j.recalled,
+            c = j.collapsed,
+            a = j.ambig,
             md = min_dosage,
+            extra = extra,
         );
         if let Some(close) = js.rfind("}\n") {
             let mut js = js;
@@ -1248,14 +1263,38 @@ fn run_ploidy_single(
         nfa,
         nrow,
     );
+    let mut top2 = None;
+    if cfg.ploidy_top2 {
+        let tsv2 = std::path::PathBuf::from(format!("{}.ploidy_top2.tsv", cfg.output.display()));
+        let s1 = std::path::PathBuf::from(format!("{}.sub1.fa", cfg.output.display()));
+        let s2 = std::path::PathBuf::from(format!("{}.sub2.fa", cfg.output.display()));
+        let (trow, tpair, ttie) =
+            ploidy::write_ploidy_top2(&tsv2, &s1, &s2, &names, &res.regions, &recalls)?;
+        eprintln!(
+            "[reseq2gene] ploidy-top2: 进表 {} 位点（sub 对 {}，其中 sub_tie {}；collapsed/single 只出一条，lowdepth/absence/ambig 不进表）→ {} / {} / {}",
+            trow,
+            tpair,
+            ttie,
+            tsv2.display(),
+            s1.display(),
+            s2.display()
+        );
+        eprintln!(
+            "[reseq2gene] ploidy-top2: sub1=近参考侧、sub2=远侧——按位点局部标签、非全基因组分相亚基因组；准确归属请用 sub1/sub2 建多物种单基因树"
+        );
+        top2 = Some((trow, tpair, ttie));
+    }
     ploidy_json_inject(
         cfg,
         &art.target_summary,
-        lam_est,
-        nrow,
-        cnt(Verdict::Recalled),
-        cnt(Verdict::Collapsed),
-        cnt(Verdict::Ambig),
+        PloidyJson {
+            lam: lam_est,
+            nrow,
+            recalled: cnt(Verdict::Recalled),
+            collapsed: cnt(Verdict::Collapsed),
+            ambig: cnt(Verdict::Ambig),
+            top2,
+        },
     )?;
     eprintln!("[reseq2gene] → {} / {}", tsv.display(), fa.display());
     let _ = nrec;
@@ -1621,14 +1660,18 @@ fn run_pan_assembly(
                 cnt(Verdict::Ambig),
                 nrow,
             );
+            // pan 的 top2 是全画布合并产物，不进逐画布 JSON（banner 报数）。
             ploidy_json_inject(
                 cfg,
                 &art_sp.target_summary,
-                lam,
-                nrow,
-                cnt(Verdict::Recalled),
-                cnt(Verdict::Collapsed),
-                cnt(Verdict::Ambig),
+                PloidyJson {
+                    lam,
+                    nrow,
+                    recalled: cnt(Verdict::Recalled),
+                    collapsed: cnt(Verdict::Collapsed),
+                    ambig: cnt(Verdict::Ambig),
+                    top2: None,
+                },
             )?;
             store.push((sp.name.clone(), names, recalls, lam));
         }
@@ -1651,6 +1694,25 @@ fn run_pan_assembly(
             nfa,
             fa.display()
         );
+        if cfg.ploidy_top2 {
+            let tsv2 =
+                std::path::PathBuf::from(format!("{}.ploidy_top2.tsv", cfg.output.display()));
+            let s1 = std::path::PathBuf::from(format!("{}.sub1.fa", cfg.output.display()));
+            let s2 = std::path::PathBuf::from(format!("{}.sub2.fa", cfg.output.display()));
+            let (trow, tpair, ttie) = ploidy::write_ploidy_top2_multi(&tsv2, &s1, &s2, &cvs)?;
+            eprintln!(
+                "[reseq2gene] ploidy-top2: 全画布进表 {} 位点（sub 对 {}，其中 sub_tie {}）→ {} / {} / {}",
+                trow,
+                tpair,
+                ttie,
+                tsv2.display(),
+                s1.display(),
+                s2.display()
+            );
+            eprintln!(
+                "[reseq2gene] ploidy-top2: sub1=近参考侧、sub2=远侧——按位点局部标签、非全基因组分相亚基因组；准确归属请用 sub1/sub2 建多物种单基因树"
+            );
+        }
     }
     // ---- P：F1 亚基因组分相：互斥归属 → 过滤重抽取 → 纯净切片（禁借用）----
     // gapfill/local-asm 碱基不进 placement，所以 purity 必须整条抽取链重走，

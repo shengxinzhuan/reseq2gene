@@ -135,7 +135,7 @@ reseq2gene predict out --ref-gff near_species.gff3
 | dupscan / `--dup-groups` | 注释内串联/邻近重复基因分组，避免重复拷贝在定位时相互干扰 | 可选前置 | [docs/dup.md](docs/dup.md) |
 | 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布 | 可选 | [docs/pan.md](docs/pan.md) |
 | F1 亚基因组分相 | `--phase` 在候选亲本画布间为每条 contig 做互斥归属，按谱系输出各套序列；与 `--ploidy` 互斥 | 可选 | [docs/phase.md](docs/phase.md) |
-| 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量 | 可选 | [docs/ploidy.md](docs/ploidy.md) |
+| 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量；`--ploidy-top2` 可选投影每 loci 差异最大的一对（sub1/sub2） | 可选 | [docs/ploidy.md](docs/ploidy.md) |
 | 拼接收纳引擎 | miniprot 剪接比对通道；属内高分歧、多外显子基因的主要收纳来源 | 默认开启，`--no-spliced` 关闭 | [docs/spliced.md](docs/spliced.md) |
 | predict | 在样本数据上自训练 Augustus 模型并预测基因结构，附 gffcompare 评估 | 可选第二步，非默认推荐 | [docs/predict.md](docs/predict.md) |
 | 实测与性能 | dup、泛基因组、属内收纳 A/B 实测；运行时间与内存 | — | [docs/bench.md](docs/bench.md) |

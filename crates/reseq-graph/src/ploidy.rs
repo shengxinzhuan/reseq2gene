@@ -45,6 +45,11 @@
 //!    池计 0），独立参考等位不漏计（缺口由池填），补不满仍差 ≥2 = 真有不可见
 //!    拷贝源，判二义不出序列。
 //!
+//! 代表视图（`--ploidy-top2`，opt-in）：四律的复杂度是给记录者的，不是给读者的——[`write_ploidy_top2_multi`] 按位点把召回结果投影成"差距最大的一对"并定向（Recalled 取跨列差异最大对 [`top2_pair`]，再 [`order_sub`] 按到参考的逐列距离把近侧排成 sub1、远侧 sub2；
+//! collapsed/single 只出一条、lowdepth/absence/ambig 不进表：视图不携带不可信结论）。距离（[`AllelePart::diff_ref`]）只在双方皆非 N 的列上计 Hamming，indel 即 N 不入账——是分歧的**下界参考**而非比对 pident；
+//! 两列都不可比或距离相等时 [`order_sub`] 如实返回 tie，sub1 取序号小的，`sub_tie=1` 落表——定向武断的位点明写，不假装距离能定方向。这是按位点的局部标签，非全基因组分相的亚基因组：准确归属要拿 sub1/sub2 序列建多物种单基因树自证。
+//! 纯投影层：不重算证据、不动主产物。
+//!
 //! 剂量标尺自校准：二倍体先验（λ/2）在自多倍体样本上系统性低估拷贝数
 //! （直根三倍体的覆盖峰在 3c，按 2D/λ 会得 2≠3），故单拷贝深度
 //! `λ̂ := q75(有证据位点的体域**列均深**) / P`——列均深对覆盖宽度免疫（臂只
@@ -143,6 +148,12 @@ pub struct AllelePart {
     pub fragmented: bool,
     /// 分簇列投票共识；仅 `recalled` 的分簇产出，其余 None。
     pub consensus: Option<Vec<u8>>,
+    /// 共识与真参考窗口的逐列 Hamming（仅两列皆非 N 才计分；indel 在网格上
+    /// 表现为 N、不计入——这是分歧的下界参考，不是比对 pident）。仅
+    /// `recalled` 且参考可比时非零，其余 0。G7 sub1/sub2 排序键。
+    pub diff_ref: usize,
+    /// `diff_ref` 的可比列数（0 = 该分簇与参考无从计分，排序视同打平）。
+    pub ref_cmp: usize,
 }
 
 /// 一个位点的召回结果。
@@ -250,7 +261,8 @@ fn homologous(
         lonely_right: false,
         bucket: 0,
     };
-    let vpl = TargetPlacement { qstart: 0,
+    let vpl = TargetPlacement {
+        qstart: 0,
         contig: usize::MAX,
         start: s0 as i64,
         len: s1 - s0,
@@ -380,7 +392,19 @@ pub fn recall_regions(
                 .iter()
                 .map(|pt| Some(part_consensus(pt, &ev, contigs, bl, bh, p.min_majority)))
                 .collect();
+            // G7：共识落盘顺带算到真参考的逐列距离（sub1/sub2 排序键；refwin
+            // 就在此处，零额外比对）。切片与共识同在区域局部坐标网格上。
+            let rsl = rw.as_deref().map(|w| {
+                let a = bl.max(0) as usize;
+                let b = (bh as usize).min(w.len()).max(a);
+                &w[a..b]
+            });
             for (pt, c) in rec.parts.iter_mut().zip(cons) {
+                if let (Some(cs), Some(rs)) = (&c, rsl) {
+                    let (d, n) = diff_vs_ref(cs, rs);
+                    pt.diff_ref = d;
+                    pt.ref_cmp = n;
+                }
                 pt.consensus = c;
             }
         }
@@ -432,6 +456,23 @@ fn part_consensus(
         }
     }
     seq
+}
+
+/// 共识与真参考切片的逐列 Hamming：两列都是可计碱基（`bidx` 有解，即非 N
+/// 类歧义码）才计分。indel 在网格上表现为 N 列、双向不计——故该数是分歧的
+/// 下界参考而非比对 pident（sub1/sub2 文档口径）。返回 (差异列数, 可比列数)。
+fn diff_vs_ref(cons: &[u8], rs: &[u8]) -> (usize, usize) {
+    let mut d = 0;
+    let mut n = 0;
+    for (a, b) in cons.iter().zip(rs.iter()) {
+        if bidx(*a).is_some() && bidx(*b).is_some() {
+            n += 1;
+            if a != b {
+                d += 1;
+            }
+        }
+    }
+    (d, n)
 }
 
 /// 单点召回：同源池 → 分簇 → 不可判合并 → 剂量 → 四律判定。
@@ -636,7 +677,11 @@ fn recall_one(
         ids.dedup();
         // 体交叠为零的摆放不可能在此（<min_overlap_bp 已整体弃证）；兜底记
         // 0 剂量（无体域证据 = 无从谈份数），由门槛自然出局。
-        let dosage = if wsum > 0.0 { psum / wsum / lam_cov } else { 0.0 };
+        let dosage = if wsum > 0.0 {
+            psum / wsum / lam_cov
+        } else {
+            0.0
+        };
         parts.push(AllelePart {
             contigs: ids,
             depth: psum,
@@ -644,6 +689,8 @@ fn recall_one(
             het_sites,
             fragmented: *fragmented,
             consensus: None,
+            diff_ref: 0,
+            ref_cmp: 0,
         });
     }
 
@@ -669,6 +716,8 @@ fn recall_one(
             het_sites: 0,
             fragmented: false,
             consensus: None,
+            diff_ref: 0,
+            ref_cmp: 0,
         });
     }
     let d_locus = if !kept.is_empty() {
@@ -691,7 +740,10 @@ fn recall_one(
     // 不可判，取保守形式：池最多补到 D 的缺口，超出即交集、不足即疑缺。
     let mut sum_round: f64 = kept.iter().map(|pt| pt.dosage.round().max(0.0)).sum();
     if pool_present {
-        sum_round += homol_d.round().max(0.0).min((d_win.round() - sum_round).max(0.0));
+        sum_round += homol_d
+            .round()
+            .max(0.0)
+            .min((d_win.round() - sum_round).max(0.0));
     }
     let law4 = !pool_only && (sum_round - d_win.round()).abs() >= 2.0;
     let mut verdict = if law4 {
@@ -815,7 +867,11 @@ pub fn write_ploidy_alleles_multi(
     let mut w = std::io::BufWriter::new(f);
     let mut n = 0usize;
     for &(tag, seqid_names, regions, recalls) in canvases {
-        let prefix = if tag.is_empty() { String::new() } else { format!("{tag}_") };
+        let prefix = if tag.is_empty() {
+            String::new()
+        } else {
+            format!("{tag}_")
+        };
         for rec in recalls {
             if rec.verdict != Verdict::Recalled {
                 continue;
@@ -851,6 +907,214 @@ pub fn write_ploidy_alleles_multi(
     Ok(n)
 }
 
+// ================= G7：--ploidy-top2 代表视图 =================
+
+/// 从位点共识中挑差距最大的分簇对：可比列逐列 Hamming（两列皆非 N 才判，
+/// N 列双向不计分）。并列取 (i, j) 升序先见者，确定性。返回 (i, j, 差异列数)；
+/// 有序列的分簇不足 2 个返回 None。
+pub fn top2_pair(parts: &[AllelePart]) -> Option<(usize, usize, usize)> {
+    let cons: Vec<(usize, &[u8])> = parts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pt)| pt.consensus.as_deref().map(|c| (i, c)))
+        .collect();
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (xi, (i, a)) in cons.iter().enumerate() {
+        for (j, b) in &cons[xi + 1..] {
+            let diff = a
+                .iter()
+                .zip(b.iter())
+                .filter(|(x, y)| **x != b'N' && **y != b'N' && *x != *y)
+                .count();
+            if best.is_none_or(|(_, _, d)| diff > d) {
+                best = Some((*i, *j, diff));
+            }
+        }
+    }
+    best
+}
+
+/// sub1/sub2 排序：更近参考者为 sub1。两侧都要 `ref_cmp>0` 才构成有效比较；
+/// 距离相等或任一侧无从计参考一律判打平（tie=1），此时 sub1 = 原 A 序号小者
+/// ——确定性来自序号，不假装距离能定方向。返回 (sub1_idx, sub2_idx, tie)。
+pub fn order_sub(i: usize, j: usize, pi: &AllelePart, pj: &AllelePart) -> (usize, usize, u8) {
+    if pi.ref_cmp > 0 && pj.ref_cmp > 0 && pi.diff_ref != pj.diff_ref {
+        if pi.diff_ref < pj.diff_ref {
+            (i, j, 0)
+        } else {
+            (j, i, 0)
+        }
+    } else {
+        (i, j, 1)
+    }
+}
+
+/// `out.ploidy_top2.tsv` + `out.sub1.fa` + `out.sub2.fa`（契约
+/// `#ploidy-top2 v1`）：多倍体召回的代表视图——每位点至多两条序列。Recalled
+/// 位点取跨列差异最大的一对，再按到真参考的逐列距离定向：近侧进 sub1、远侧
+/// 进 sub2（`order_sub`；距离只是下界参考，打平位点 `sub_tie=1` 按 A 序号
+/// 定向）。**sub1/sub2 是按位点的局部标签，不是全基因组分相的亚基因组**——
+/// 准确归属要用这两个 fasta 去建多物种单基因树（文件头注释同话）。
+/// Collapsed/Single 一行一条不进 fasta（铁律 1）；LowDepth/Absence/Ambig
+/// 不进表。ploidy.tsv / ploidy_alleles.fa 全集不受影响。
+/// 返回 (表行数, 双序列对数, 打平对数)。
+pub fn write_ploidy_top2_multi(
+    path_tsv: &Path,
+    path_sub1: &Path,
+    path_sub2: &Path,
+    canvases: &[PloidyCanvas<'_>],
+) -> Result<(usize, usize, usize), CommonError> {
+    let f = crate::phase::create_with_parent(path_tsv)?;
+    let mut w = std::io::BufWriter::new(f);
+    let f1 = crate::phase::create_with_parent(path_sub1)?;
+    let mut w1 = std::io::BufWriter::new(f1);
+    let f2 = crate::phase::create_with_parent(path_sub2)?;
+    let mut w2 = std::io::BufWriter::new(f2);
+    writeln!(w, "#ploidy-top2 v1")?;
+    writeln!(
+        w,
+        "#columns\tcanvas\tregion\tseqid\tstart\tend\tverdict\tn_alleles\tpick\tsub1\tdosage_1\tsub2\tdosage_2\tdiff_sites\tdiff_ref_1\tdiff_ref_2\tsub_tie\tfragmented"
+    )?;
+    let head = "#sub v1 sub1/sub2 = 按位点以到参考的逐列距离定向（sub1=近参考侧，\
+距离是下界参考非 pident）；sub_tie 位点为序号武断定向。这是局部标签、非全基因组\
+分相的亚基因组——准确归属请用本 fasta 对建多物种单基因树";
+    writeln!(w1, "{}", head)?;
+    writeln!(w2, "{}", head)?;
+    let mut nrow = 0usize;
+    let mut npair = 0usize;
+    let mut ntie = 0usize;
+    for &(tag, seqid_names, regions, recalls) in canvases {
+        let canvas = if tag.is_empty() { "-" } else { tag };
+        let prefix = if tag.is_empty() {
+            String::new()
+        } else {
+            format!("{tag}_")
+        };
+        for rec in recalls {
+            if !matches!(
+                rec.verdict,
+                Verdict::Recalled | Verdict::Collapsed | Verdict::Single
+            ) {
+                continue;
+            }
+            let r = &regions[rec.region];
+            let name = seqid_names
+                .get(r.def.seqid_idx)
+                .cloned()
+                .unwrap_or_else(|| format!("seq{}", r.def.seqid_idx));
+            let frag = u8::from(rec.parts.iter().any(|pt| pt.fragmented));
+            let (pick, s_ix, s_d, t_ix, t_d, diff, dref_s, dref_t, tie) = match top2_pair(
+                &rec.parts,
+            ) {
+                Some((i, j, d)) if rec.verdict == Verdict::Recalled => {
+                    npair += 1;
+                    let (si, tj, tie) = order_sub(i, j, &rec.parts[i], &rec.parts[j]);
+                    ntie += usize::from(tie == 1);
+                    for (k, other, wf, subn) in [(si, tj, &mut w1, 1u8), (tj, si, &mut w2, 2)] {
+                        let pt = &rec.parts[k];
+                        let dr = if pt.ref_cmp > 0 {
+                            format!("{}", pt.diff_ref)
+                        } else {
+                            "NA".to_string()
+                        };
+                        writeln!(
+                            wf,
+                            ">{}locus{}_A{} seqid={} dosage={:.2} diff_sites={} diff_ref={} n_alleles={} sub={} pair_with=A{}",
+                            prefix,
+                            rec.region + 1,
+                            k + 1,
+                            name,
+                            pt.dosage,
+                            d,
+                            dr,
+                            rec.n_alleles,
+                            subn,
+                            other + 1,
+                        )?;
+                        for chunk in pt.consensus.as_deref().unwrap_or(&[]).chunks(60) {
+                            wf.write_all(chunk)?;
+                            wf.write_all(b"\n")?;
+                        }
+                    }
+                    (
+                        "pair",
+                        format!("A{}", si + 1),
+                        format!("{:.2}", rec.parts[si].dosage),
+                        format!("A{}", tj + 1),
+                        format!("{:.2}", rec.parts[tj].dosage),
+                        d.to_string(),
+                        if rec.parts[si].ref_cmp > 0 {
+                            format!("{}", rec.parts[si].diff_ref)
+                        } else {
+                            "-".to_string()
+                        },
+                        if rec.parts[tj].ref_cmp > 0 {
+                            format!("{}", rec.parts[tj].diff_ref)
+                        } else {
+                            "-".to_string()
+                        },
+                        tie.to_string(),
+                    )
+                }
+                _ => (
+                    "single",
+                    "A1".to_string(),
+                    format!("{:.2}", rec.parts.first().map_or(0.0, |pt| pt.dosage)),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                ),
+            };
+            nrow += 1;
+            writeln!(
+                w,
+                "{}\tlocus{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                canvas,
+                rec.region + 1,
+                name,
+                r.def.start,
+                r.def.end,
+                rec.verdict.as_str(),
+                rec.n_alleles,
+                pick,
+                s_ix,
+                s_d,
+                t_ix,
+                t_d,
+                diff,
+                dref_s,
+                dref_t,
+                tie,
+                frag,
+            )?;
+        }
+    }
+    w.flush()?;
+    w1.flush()?;
+    w2.flush()?;
+    Ok((nrow, npair, ntie))
+}
+
+/// 单画布入口（空 tag，即 [`write_ploidy_top2_multi`] 的单参考特例）。
+pub fn write_ploidy_top2(
+    path_tsv: &Path,
+    path_sub1: &Path,
+    path_sub2: &Path,
+    seqid_names: &[String],
+    regions: &[TargetRegion],
+    recalls: &[LocusRecall],
+) -> Result<(usize, usize, usize), CommonError> {
+    write_ploidy_top2_multi(
+        path_tsv,
+        path_sub1,
+        path_sub2,
+        &[("", seqid_names, regions, recalls)],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,7 +1135,8 @@ mod tests {
     }
 
     fn pl(contig: usize, start: i64, len: usize) -> TargetPlacement {
-        TargetPlacement { qstart: 0,
+        TargetPlacement {
+            qstart: 0,
             contig,
             start,
             len,
@@ -943,8 +1208,14 @@ mod tests {
     }
 
     /// 单点召回测试桥：注入固定 λ_cov（单拷贝列均深，k-mer 覆盖量纲）。
-    fn one(contigs: &[Unitig], mut reg: TargetRegion, lam_cov: f64, p: &PloidyParams) -> LocusRecall {
-        reg.placements.sort_by_key(|x| (x.start, std::cmp::Reverse(x.len), x.contig));
+    fn one(
+        contigs: &[Unitig],
+        mut reg: TargetRegion,
+        lam_cov: f64,
+        p: &PloidyParams,
+    ) -> LocusRecall {
+        reg.placements
+            .sort_by_key(|x| (x.start, std::cmp::Reverse(x.len), x.contig));
         let ev: Vec<Ev> = reg
             .placements
             .iter()
@@ -953,7 +1224,15 @@ mod tests {
                 purged: false,
             })
             .collect();
-        recall_one(0, &ev, contigs, &reg, (!reg.seq.is_empty()).then_some(reg.seq.as_slice()), lam_cov, p)
+        recall_one(
+            0,
+            &ev,
+            contigs,
+            &reg,
+            (!reg.seq.is_empty()).then_some(reg.seq.as_slice()),
+            lam_cov,
+            p,
+        )
     }
 
     #[test]
@@ -984,8 +1263,15 @@ mod tests {
         // 2 份等位各 1 拷贝 = 2/4 → 缺份降 lowdepth；两分簇独立保持（绝不因共线
         // 内容被级联合并成 collapsed×4 谎报）；共线内容如实记 homol=2.00。
         assert_eq!(rec.n_alleles, 2, "{:?}", rec.parts);
-        assert!(rec.parts.iter().all(|pt| (pt.dosage - 1.0).abs() < 1e-6), "{:?}", rec.parts);
-        assert!(!rec.parts.iter().any(|pt| pt.fragmented), "等位不得被级联拖并");
+        assert!(
+            rec.parts.iter().all(|pt| (pt.dosage - 1.0).abs() < 1e-6),
+            "{:?}",
+            rec.parts
+        );
+        assert!(
+            !rec.parts.iter().any(|pt| pt.fragmented),
+            "等位不得被级联拖并"
+        );
         assert!((rec.homol_d - 2.0).abs() < 1e-6, "{:.3}", rec.homol_d);
     }
 
@@ -1014,7 +1300,11 @@ mod tests {
         let rec = one(&c, r, 1.0, &params(4));
         assert_eq!(rec.verdict, Verdict::Collapsed);
         assert_eq!(rec.n_alleles, 1);
-        assert!((rec.dosage_total - 4.0).abs() < 1e-6, "{:.3}", rec.dosage_total);
+        assert!(
+            (rec.dosage_total - 4.0).abs() < 1e-6,
+            "{:.3}",
+            rec.dosage_total
+        );
         assert_eq!(rec.homol_d, 0.0, "池被消费为唯一分簇时 homol 列置空不双计");
     }
 
@@ -1026,15 +1316,18 @@ mod tests {
         // 20 个错配（ident 0.98 < 0.995）→ 真等位不是同源内容。
         let body_alt = mutate(
             &refseq[1000..2000],
-            &[50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 990],
+            &[
+                50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850,
+                900, 950, 990,
+            ],
         );
         let mut r = region(
             0,
             3000,
             vec![
-                pl(0, 0, 1000),        // 左 flank（同源）
-                pl(1, 2000, 1000),     // 右 flank（同源）
-                pl(2, 1000, 1000),     // 体域 alt 单拷贝
+                pl(0, 0, 1000),    // 左 flank（同源）
+                pl(1, 2000, 1000), // 右 flank（同源）
+                pl(2, 1000, 1000), // 体域 alt 单拷贝
             ],
         );
         r.seq = refseq.clone();
@@ -1056,7 +1349,11 @@ mod tests {
         // flank 两份 4.0 cov 若入池/入剂量：d_win≈12 → absence 界以上一片繁荣假象。
         // v2：体域交叠为 0 → 证据丢弃；体域唯一读数 = alt 1 份 → lowdepth（缺 3 份如实）。
         assert_eq!(rec.verdict, Verdict::LowDepth, "{:?}", rec.verdict);
-        assert!((rec.dosage_total - 1.0).abs() < 1e-6, "{:.3}", rec.dosage_total);
+        assert!(
+            (rec.dosage_total - 1.0).abs() < 1e-6,
+            "{:.3}",
+            rec.dosage_total
+        );
         assert_eq!(rec.homol_d, 0.0);
     }
 
@@ -1103,7 +1400,10 @@ mod tests {
             &params(4),
         );
         assert_eq!(rec.n_alleles, 1);
-        assert!(matches!(rec.verdict, Verdict::Collapsed | Verdict::LowDepth));
+        assert!(matches!(
+            rec.verdict,
+            Verdict::Collapsed | Verdict::LowDepth
+        ));
     }
 
     #[test]
@@ -1124,11 +1424,7 @@ mod tests {
         // 同一证据声明 P=6 → 自洽 recalled×6。
         let rec6 = one(
             &c,
-            region(
-                0,
-                400,
-                (0..6).map(|i| pl(i, 0, 400)).collect(),
-            ),
+            region(0, 400, (0..6).map(|i| pl(i, 0, 400)).collect()),
             0.7,
             &params(6),
         );
@@ -1253,12 +1549,24 @@ mod tests {
             )
         };
         let a = run([
-            Ev { pl: pl(0, 0, 300), purged: false },
-            Ev { pl: pl(1, 0, 300), purged: false },
+            Ev {
+                pl: pl(0, 0, 300),
+                purged: false,
+            },
+            Ev {
+                pl: pl(1, 0, 300),
+                purged: false,
+            },
         ]);
         let b = run([
-            Ev { pl: pl(1, 0, 300), purged: false },
-            Ev { pl: pl(0, 0, 300), purged: false },
+            Ev {
+                pl: pl(1, 0, 300),
+                purged: false,
+            },
+            Ev {
+                pl: pl(0, 0, 300),
+                purged: false,
+            },
         ]);
         assert_eq!(a, b);
     }
@@ -1269,11 +1577,7 @@ mod tests {
         let base = seq_of(43, 300);
         let alt = mutate(&base, &[50, 120, 260]);
         let homo = seq_of(47, 300);
-        let c = [
-            unitig(&base, 2.0),
-            unitig(&alt, 2.0),
-            unitig(&homo, 4.0),
-        ];
+        let c = [unitig(&base, 2.0), unitig(&alt, 2.0), unitig(&homo, 4.0)];
         let regions = vec![
             region(0, 300, vec![pl(0, 0, 300)]), // alt 在 purge 快照里
             region(0, 300, vec![pl(2, 0, 300)]),
@@ -1310,6 +1614,182 @@ mod tests {
         assert!(tsv.starts_with("#ploidy v1\n"));
         let nfa = write_ploidy_alleles(&dir.join("p.fa"), &names, &regions, &recalls).unwrap();
         assert_eq!(nfa, 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn part_with(cons: &[u8], dosage: f64) -> AllelePart {
+        AllelePart {
+            contigs: vec![0],
+            depth: dosage * 10.0,
+            dosage,
+            het_sites: 1,
+            fragmented: false,
+            consensus: if cons.is_empty() {
+                None
+            } else {
+                Some(cons.to_vec())
+            },
+            diff_ref: 0,
+            ref_cmp: 0,
+        }
+    }
+
+    #[test]
+    fn top2_pair_picks_max_diff_and_ties_earliest() {
+        let parts = vec![
+            part_with(b"AAAA", 2.0),
+            part_with(b"AAAN", 1.0),
+            part_with(b"TTTT", 1.0),
+            part_with(b"TTTT", 3.0),
+        ];
+        // (0,1)：第 3 列 N 不可比 → 0 差异；(0,2)/(0,3) 均 4 差异并列 → 取 (i,j) 先见者。
+        assert_eq!(top2_pair(&parts), Some((0, 2, 4)));
+        assert_eq!(top2_pair(&parts[..1]), None);
+        assert_eq!(top2_pair(&[]), None);
+    }
+
+    fn part_dr(cons: &[u8], dosage: f64, diff_ref: usize, ref_cmp: usize) -> AllelePart {
+        let mut pt = part_with(cons, dosage);
+        pt.diff_ref = diff_ref;
+        pt.ref_cmp = ref_cmp;
+        pt
+    }
+
+    #[test]
+    fn order_sub_directs_by_ref_distance_with_honest_ties() {
+        let close = part_dr(b"AAAA", 1.0, 3, 100);
+        let far = part_dr(b"TTTT", 2.0, 40, 100);
+        assert_eq!(order_sub(0, 1, &close, &far), (0, 1, 0));
+        assert_eq!(order_sub(0, 1, &far, &close), (1, 0, 0));
+        // 等距：打平，sub1 = A 序号小者（确定性来自序号，不假装距离定了方向）。
+        let same = part_dr(b"TTTT", 1.0, 40, 100);
+        assert_eq!(order_sub(0, 2, &far, &same), (0, 2, 1));
+        // 任一侧无从计参考（ref_cmp=0）视同打平。
+        let noscore = part_dr(b"AAAA", 1.0, 0, 0);
+        assert_eq!(order_sub(1, 0, &close, &noscore), (1, 0, 1));
+    }
+
+    #[test]
+    fn top2_writer_projects_pairs_into_sub_files() {
+        let mk = |region: usize, verdict: Verdict, parts: Vec<AllelePart>| LocusRecall {
+            region,
+            verdict,
+            n_alleles: parts.len(),
+            dosage_total: parts.iter().map(|pt| pt.dosage).sum(),
+            homol_d: 0.0,
+            parts,
+            n_direct: 2,
+            n_purged: 0,
+        };
+        let recalls = vec![
+            mk(
+                0,
+                Verdict::Recalled,
+                vec![
+                    part_dr(b"AAAA", 2.0, 40, 100),
+                    part_dr(b"AAAN", 1.0, 5, 100),
+                    part_dr(b"TTTT", 1.0, 8, 100),
+                ],
+            ),
+            mk(
+                1,
+                Verdict::Recalled,
+                vec![part_dr(b"AAAA", 1.0, 10, 50), part_dr(b"TTTT", 1.0, 10, 50)],
+            ),
+            mk(2, Verdict::Collapsed, vec![part_with(b"", 3.0)]),
+            mk(3, Verdict::Ambig, Vec::new()),
+            mk(
+                4,
+                Verdict::LowDepth,
+                vec![part_with(b"AAAA", 1.0), part_with(b"TTTT", 1.0)],
+            ),
+            mk(5, Verdict::Absence, Vec::new()),
+            mk(6, Verdict::Single, vec![part_with(b"", 1.0)]),
+        ];
+        let regions: Vec<TargetRegion> = (0..7).map(|i| region(i, i + 4, Vec::new())).collect();
+        let names = vec!["chr1".to_string()];
+        let dir = std::env::temp_dir().join(format!("r2g_top2_test_{}", std::process::id()));
+        let (nrow, npair, ntie) = write_ploidy_top2(
+            &dir.join("t2.tsv"),
+            &dir.join("sub1.fa"),
+            &dir.join("sub2.fa"),
+            &names,
+            &regions,
+            &recalls,
+        )
+        .unwrap();
+        // 进表 = recalled + collapsed + single；ambig/lowdepth/absence 拒之门外。
+        assert_eq!((nrow, npair, ntie), (4, 2, 1));
+        let tsv = std::fs::read_to_string(dir.join("t2.tsv")).unwrap();
+        assert!(tsv.starts_with("#ploidy-top2 v1\n"));
+        let hdr = tsv.lines().nth(1).unwrap().split('\t').collect::<Vec<_>>();
+        assert_eq!(hdr.len(), 18);
+        let cols = |locus: &str| -> Vec<String> {
+            tsv.lines()
+                .find(|l| l.starts_with(&format!("-\t{locus}\t")))
+                .unwrap()
+                .split('\t')
+                .map(str::to_string)
+                .collect()
+        };
+        // L1：top2 对 (A1,A3)（A2 仅 3 差异被过）；A3 距参考 8 < A1 距参考 40
+        // → sub1=A3。列位：canvas/region/seqid/start/end/verdict/n_alleles/pick
+        // /sub1/dosage_1/sub2/dosage_2/diff_sites/diff_ref_1/diff_ref_2/sub_tie/fragmented。
+        let l1 = cols("locus1");
+        assert_eq!(
+            &l1[7..17],
+            ["pair", "A3", "1.00", "A1", "2.00", "4", "8", "40", "0", "0"]
+        );
+        // L2：等距打平 → sub1 按 A 序号 = A1，sub_tie=1。
+        let l2 = cols("locus2");
+        assert_eq!(
+            &l2[7..17],
+            ["pair", "A1", "1.00", "A2", "1.00", "4", "10", "10", "1", "0"]
+        );
+        // L3 collapsed：单条行，sub 列全 "-"。
+        let l3 = cols("locus3");
+        assert_eq!(
+            &l3[7..16],
+            ["single", "A1", "3.00", "-", "-", "-", "-", "-", "-"]
+        );
+        let l7 = cols("locus7");
+        assert_eq!(&l7[7..9], ["single", "A1"]);
+        assert!(!tsv.contains("locus4") && !tsv.contains("locus5") && !tsv.contains("locus6"));
+        let f1 = std::fs::read_to_string(dir.join("sub1.fa")).unwrap();
+        let f2 = std::fs::read_to_string(dir.join("sub2.fa")).unwrap();
+        assert!(f1.starts_with("#sub v1"));
+        assert!(f2.starts_with("#sub v1"));
+        // sub1：近参考侧 A3 + 打平 A1；sub2：对应配对侧；每条头带 sub=/pair_with=。
+        assert_eq!(f1.matches('>').count(), 2);
+        assert_eq!(f2.matches('>').count(), 2);
+        assert!(f1.contains(">locus1_A3 ") && f1.contains(">locus2_A1 "));
+        assert!(f2.contains(">locus1_A1 ") && f2.contains(">locus2_A2 "));
+        assert!(!f1.contains("locus1_A2") && !f2.contains("locus1_A2"));
+        let h13 = f1.lines().find(|l| l.starts_with(">locus1_A3")).unwrap();
+        assert!(
+            h13.contains("diff_ref=8") && h13.contains("sub=1") && h13.contains("pair_with=A1")
+        );
+        // 确定性：重跑逐字节一致。
+        write_ploidy_top2(
+            &dir.join("t2b.tsv"),
+            &dir.join("t2b1.fa"),
+            &dir.join("t2b2.fa"),
+            &names,
+            &regions,
+            &recalls,
+        )
+        .unwrap();
+        for (a, b) in [
+            ("t2.tsv", "t2b.tsv"),
+            ("sub1.fa", "t2b1.fa"),
+            ("sub2.fa", "t2b2.fa"),
+        ] {
+            assert_eq!(
+                std::fs::read(dir.join(a)).unwrap(),
+                std::fs::read(dir.join(b)).unwrap(),
+                "{a}"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
