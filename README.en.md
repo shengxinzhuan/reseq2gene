@@ -149,11 +149,14 @@ After a run, two files tell you how well it went:
 - `target_gene_manifest.tsv`: one row per reference gene; the `status` column is
   the outcome — **complete** (`full`, ≥90% covered), **incomplete** (`partial`,
   some sequence recovered), **not recovered** (`missing`, no sample sequence);
-- With `--ploidy`, `ploidy.tsv` gives every locus a verdict — **paired**
+- With `--ploidy`, `ploidy.tsv` gives every region a verdict — **paired**
   (`recalled`, two distinguishable alleles), **homozygous** (`collapsed`,
   identical copies, one sequence only), **missing copies** (`lowdepth`), **no
   evidence** (`absence`), **inconsistent** (`ambig`, contradictory readings, no
-  verdict).
+  verdict). Each paired region emits one sequence by default: one into
+  `sub1.fa`, one into `sub2.fa` (both files have the same record count); add
+  `--ploidy-all` to additionally write `ploidy_alleles.fa` with every allele
+  copy.
 
 Note that polyploid calling works per **reference region**, not per gene:
 adjacent genes whose flanked intervals overlap are merged into one region (in
@@ -161,8 +164,10 @@ this batch, 28,133 genes became 6,621 regions, 1–58 genes each, median 2);
 gene-level results are still written one row per gene.
 
 In one real run: 24,837 genes complete (88.3%), 2,334 incomplete (8.3%), 962
-not recovered (3.4%); among the 6,621 regions, 1,193 paired (18.0%), 195
-homozygous, 891 with missing copies, 630 without evidence, 3,712 inconsistent. For row-by-row guidance see [docs/en/assembly.md](docs/en/assembly.md),
+not recovered (3.4%); among the 6,621 regions, 1,193 paired (18.0%) — so
+`sub1.fa` and `sub2.fa` each hold 1,193 sequences (covering 2,938 genes, the same
+set on both sides) — 195 homozygous, 891 with missing copies, 630 without
+evidence, 3,712 inconsistent. For row-by-row guidance see [docs/en/assembly.md](docs/en/assembly.md),
 "How to read the results", and [docs/en/ploidy.md](docs/en/ploidy.md).
 
 About `predict`: it is optional and not the default recommendation. With a
@@ -184,7 +189,7 @@ paired one-to-one with the English mirror.
 | dupscan / `--dup-groups` | group tandem/proximal duplicate genes within the annotation so copies do not interfere during placement | optional pre-step | [docs/en/dup.md](docs/en/dup.md) |
 | Pangenome mode | use multiple reference canvases jointly (panorth / panloci / `--species`), with optional canvas pruning | optional | [docs/en/pan.md](docs/en/pan.md) |
 | F1 sub-genome phasing | `--phase` assigns each contig exclusively to one candidate parental canvas and outputs per-lineage sequence sets; mutually exclusive with `--ploidy` | optional | [docs/en/phase.md](docs/en/phase.md) |
-| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; `--ploidy-top2` optionally projects the most divergent pair per locus (sub1/sub2) | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
+| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; it outputs the most divergent pair per region by default (sub1/sub2), with `--ploidy-all` for full allele sequences | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
 | Spliced acceptance | miniprot spliced-alignment channel; the main rescue route under within-genus divergence and for multi-exon genes | on by default (`--no-spliced` turns it off) | [docs/en/spliced.md](docs/en/spliced.md) |
 | predict | sample-specific Augustus self-training and prediction, with gffcompare evaluation | optional step 2, not the default advice | [docs/en/predict.md](docs/en/predict.md) |
 | Benchmarks & performance | dup, pangenome and within-genus acceptance A/B measurements; wall time and memory | — | [docs/en/bench.md](docs/en/bench.md) |

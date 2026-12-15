@@ -1248,10 +1248,12 @@ fn run_ploidy_single(
     let tsv = std::path::PathBuf::from(format!("{}.ploidy.tsv", cfg.output.display()));
     let fa = std::path::PathBuf::from(format!("{}.ploidy_alleles.fa", cfg.output.display()));
     let (nrow, nrec) = ploidy::write_ploidy_tsv(&tsv, &names, &res.regions, &recalls, &pp)?;
-    let nfa = ploidy::write_ploidy_alleles(&fa, &names, &res.regions, &recalls)?;
     let cnt = |v: Verdict| recalls.iter().filter(|r| r.verdict == v).count();
+    let ngenes: usize = res.regions.iter().map(|r| r.def.genes.len()).sum();
+    let rmin = res.regions.iter().map(|r| r.def.genes.len()).min().unwrap_or(0);
+    let rmax = res.regions.iter().map(|r| r.def.genes.len()).max().unwrap_or(0);
     eprintln!(
-        "[reseq2gene] ploidy: P={} λ̂={:.1}｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}｜等位序列 {}（表 {} 行）",
+        "[reseq2gene] ploidy: P={} λ̂={:.1}｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}（表 {} 行）",
         cfg.ploidy,
         lam_est,
         cnt(Verdict::Recalled),
@@ -1260,30 +1262,40 @@ fn run_ploidy_single(
         cnt(Verdict::LowDepth),
         cnt(Verdict::Absence),
         cnt(Verdict::Ambig),
-        nfa,
         nrow,
     );
-    let mut top2 = None;
-    if cfg.ploidy_top2 {
-        let tsv2 = std::path::PathBuf::from(format!("{}.ploidy_top2.tsv", cfg.output.display()));
-        let s1 = std::path::PathBuf::from(format!("{}.sub1.fa", cfg.output.display()));
-        let s2 = std::path::PathBuf::from(format!("{}.sub2.fa", cfg.output.display()));
-        let (trow, tpair, ttie) =
-            ploidy::write_ploidy_top2(&tsv2, &s1, &s2, &names, &res.regions, &recalls)?;
+    eprintln!(
+        "[reseq2gene] ploidy: 判定单位=参考区域——{} 个基因合并为 {} 个区域（每区 {}–{} 个）；基因级结果见 target_gene_manifest.tsv",
+        ngenes,
+        res.regions.len(),
+        rmin,
+        rmax
+    );
+    if cfg.ploidy_all {
+        let nfa = ploidy::write_ploidy_alleles(&fa, &names, &res.regions, &recalls)?;
         eprintln!(
-            "[reseq2gene] ploidy-top2: 进表 {} 位点（sub 对 {}，其中 sub_tie {}；collapsed/single 只出一条，lowdepth/absence/ambig 不进表）→ {} / {} / {}",
-            trow,
-            tpair,
-            ttie,
-            tsv2.display(),
-            s1.display(),
-            s2.display()
+            "[reseq2gene] ploidy: 全量等位序列 {} 条 → {}",
+            nfa,
+            fa.display()
         );
-        eprintln!(
-            "[reseq2gene] ploidy-top2: sub1=近参考侧、sub2=远侧——按位点局部标签、非全基因组分相亚基因组；准确归属请用 sub1/sub2 建多物种单基因树"
-        );
-        top2 = Some((trow, tpair, ttie));
     }
+    let tsv2 = std::path::PathBuf::from(format!("{}.ploidy_top2.tsv", cfg.output.display()));
+    let s1 = std::path::PathBuf::from(format!("{}.sub1.fa", cfg.output.display()));
+    let s2 = std::path::PathBuf::from(format!("{}.sub2.fa", cfg.output.display()));
+    let (trow, tpair, ttie) =
+        ploidy::write_ploidy_top2(&tsv2, &s1, &s2, &names, &res.regions, &recalls)?;
+    eprintln!(
+        "[reseq2gene] ploidy-top2: 代表视图 {} 个位点（成对 {}，其中 sub_tie {}；collapsed/single 只出一条、lowdepth/absence/ambig 不进表）→ {}；sub1.fa {} 条 / sub2.fa {} 条（每对一条进 sub1、一条进 sub2）",
+        trow,
+        tpair,
+        ttie,
+        tsv2.display(),
+        tpair,
+        tpair
+    );
+    eprintln!(
+        "[reseq2gene] ploidy-top2: sub1=近参考侧、sub2=远侧——按位点局部标签、非全基因组分相亚基因组；准确归属请用 sub1/sub2 建多物种单基因树"
+    );
     ploidy_json_inject(
         cfg,
         &art.target_summary,
@@ -1293,10 +1305,27 @@ fn run_ploidy_single(
             recalled: cnt(Verdict::Recalled),
             collapsed: cnt(Verdict::Collapsed),
             ambig: cnt(Verdict::Ambig),
-            top2,
+            top2: Some((trow, tpair, ttie)),
         },
     )?;
-    eprintln!("[reseq2gene] → {} / {}", tsv.display(), fa.display());
+    if cfg.ploidy_all {
+        eprintln!(
+            "[reseq2gene] → {} / {} / {} / {} / {}",
+            tsv.display(),
+            tsv2.display(),
+            s1.display(),
+            s2.display(),
+            fa.display()
+        );
+    } else {
+        eprintln!(
+            "[reseq2gene] → {} / {} / {} / {}（全量等位序列未输出；--ploidy-all 才写）",
+            tsv.display(),
+            tsv2.display(),
+            s1.display(),
+            s2.display()
+        );
+    }
     let _ = nrec;
     Ok(())
 }
@@ -1647,6 +1676,19 @@ fn run_pan_assembly(
             let (nrow, _) =
                 ploidy::write_ploidy_tsv(&tsv, &names, &targets[si].regions, &recalls, &pp)?;
             let cnt = |v: Verdict| recalls.iter().filter(|r| r.verdict == v).count();
+            let ngenes: usize = targets[si].regions.iter().map(|r| r.def.genes.len()).sum();
+            let rmin = targets[si]
+                .regions
+                .iter()
+                .map(|r| r.def.genes.len())
+                .min()
+                .unwrap_or(0);
+            let rmax = targets[si]
+                .regions
+                .iter()
+                .map(|r| r.def.genes.len())
+                .max()
+                .unwrap_or(0);
             eprintln!(
                 "[reseq2gene] ploidy[{}]: P={} λ̂={:.1}｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}（表 {} 行）",
                 sp.name,
@@ -1659,6 +1701,14 @@ fn run_pan_assembly(
                 cnt(Verdict::Absence),
                 cnt(Verdict::Ambig),
                 nrow,
+            );
+            eprintln!(
+                "[reseq2gene] ploidy[{}]: 判定单位=参考区域——{} 个基因合并为 {} 个区域（每区 {}–{} 个）",
+                sp.name,
+                ngenes,
+                targets[si].regions.len(),
+                rmin,
+                rmax
             );
             // pan 的 top2 是全画布合并产物，不进逐画布 JSON（banner 报数）。
             ploidy_json_inject(
@@ -1688,31 +1738,30 @@ fn run_pan_assembly(
                 )
             })
             .collect();
-        let nfa = ploidy::write_ploidy_alleles_multi(&fa, &cvs)?;
-        eprintln!(
-            "[reseq2gene] ploidy: 全画布等位序列 {} 条 → {}",
-            nfa,
-            fa.display()
-        );
-        if cfg.ploidy_top2 {
-            let tsv2 =
-                std::path::PathBuf::from(format!("{}.ploidy_top2.tsv", cfg.output.display()));
-            let s1 = std::path::PathBuf::from(format!("{}.sub1.fa", cfg.output.display()));
-            let s2 = std::path::PathBuf::from(format!("{}.sub2.fa", cfg.output.display()));
-            let (trow, tpair, ttie) = ploidy::write_ploidy_top2_multi(&tsv2, &s1, &s2, &cvs)?;
+        if cfg.ploidy_all {
+            let nfa = ploidy::write_ploidy_alleles_multi(&fa, &cvs)?;
             eprintln!(
-                "[reseq2gene] ploidy-top2: 全画布进表 {} 位点（sub 对 {}，其中 sub_tie {}）→ {} / {} / {}",
-                trow,
-                tpair,
-                ttie,
-                tsv2.display(),
-                s1.display(),
-                s2.display()
-            );
-            eprintln!(
-                "[reseq2gene] ploidy-top2: sub1=近参考侧、sub2=远侧——按位点局部标签、非全基因组分相亚基因组；准确归属请用 sub1/sub2 建多物种单基因树"
+                "[reseq2gene] ploidy: 全画布全量等位序列 {} 条 → {}",
+                nfa,
+                fa.display()
             );
         }
+        let tsv2 = std::path::PathBuf::from(format!("{}.ploidy_top2.tsv", cfg.output.display()));
+        let s1 = std::path::PathBuf::from(format!("{}.sub1.fa", cfg.output.display()));
+        let s2 = std::path::PathBuf::from(format!("{}.sub2.fa", cfg.output.display()));
+        let (trow, tpair, ttie) = ploidy::write_ploidy_top2_multi(&tsv2, &s1, &s2, &cvs)?;
+        eprintln!(
+            "[reseq2gene] ploidy-top2: 全画布代表视图 {} 个位点（成对 {}，其中 sub_tie {}）→ {}；sub1.fa {} 条 / sub2.fa {} 条（每对一条进 sub1、一条进 sub2；collapsed/single 只出一条、lowdepth/absence/ambig 不进表）",
+            trow,
+            tpair,
+            ttie,
+            tsv2.display(),
+            tpair,
+            tpair
+        );
+        eprintln!(
+            "[reseq2gene] ploidy-top2: sub1=近参考侧、sub2=远侧——按位点局部标签、非全基因组分相亚基因组；准确归属请用 sub1/sub2 建多物种单基因树"
+        );
     }
     // ---- P：F1 亚基因组分相：互斥归属 → 过滤重抽取 → 纯净切片（禁借用）----
     // gapfill/local-asm 碱基不进 placement，所以 purity 必须整条抽取链重走，

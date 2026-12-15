@@ -148,11 +148,13 @@ pub struct Config {
     pub ploidy: usize,
     /// 独立等位拷贝的最低剂量（默认 0.6，范围 [0.1,0.9]）。
     pub ploidy_min_dosage: f64,
-    /// 多倍体代表视图（配 `--ploidy`）：每位点挑跨列差距最大的一对等位，按
-    /// 到参考的距离定向后写 `out.ploidy_top2.tsv`、`out.sub1.fa`（近参考侧）
-    /// 与 `out.sub2.fa`（远侧）。sub1/sub2 是**按位点的局部标签、不是全基因组
-    /// 分相的亚基因组**——准确归属请拿这两套序列去建多物种单基因树。歧义位点
-    /// 不进表，全量等位仍在 `out.ploidy_alleles.fa`。
+    /// 多倍体全量等位序列（配 `--ploidy`，opt-in）：额外写
+    /// `out.ploidy_alleles.fa`（所有 `recalled` 位点的全部等位拷贝）。默认只出
+    /// 代表视图——`out.ploidy_top2.tsv` 与 `out.sub1.fa`（近参考侧）/
+    /// `out.sub2.fa`（远侧）；sub1/sub2 是**按位点的局部标签、不是全基因组分相
+    /// 的亚基因组**，准确归属请拿这两套序列去建多物种单基因树。
+    pub ploidy_all: bool,
+    /// 兼容保留：多倍体代表视图已默认开启；写出为纯 no-op（旧脚本兼容）。
     pub ploidy_top2: bool,
     /// 拼接受体蛋白招募通道——**默认开启**：零摆放 contig 交 miniprot 子进程
     /// 比对（属内批钉死 missing=100% 零摆放——本通道专治种子层全灭）。
@@ -251,6 +253,7 @@ impl Default for Config {
             phase_lineages: Vec::new(),
             ploidy: 0,
             ploidy_min_dosage: 0.6,
+            ploidy_all: false,
             ploidy_top2: false,
             spliced: false,
             no_spliced: false,
@@ -718,15 +721,16 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      命中 1 个单倍型；判定写入 out.phase_locus.tsv lineage 列
   --ploidy P         多倍体位点召回（3–16，与 --phase 互斥）：按声明倍性给每个
                      位点召回等位拷贝并估剂量；不谎报四律——序列相同只出 1 条
-                     +collapsed×m，证据不足宁缺毋滥；产 out.ploidy.tsv（#ploidy
-                     v1）+ out.ploidy_alleles.fa（仅 recalled 位点出序列）
+                     +collapsed×m，证据不足宁缺毋滥；默认产 out.ploidy.tsv
+                     （#ploidy v1）+ 代表视图 out.ploidy_top2.tsv / out.sub1.fa
+                     （近参考侧）/ out.sub2.fa（远侧）——每个 pair 一条进 sub1、
+                     一条进 sub2；sub1/sub2 是按位点局部标签、非全基因组分相亚
+                     基因组，准确归属请建多物种单基因树
+  --ploidy-all      全量等位序列（配 --ploidy，opt-in）：额外写
+                     out.ploidy_alleles.fa（所有 recalled 位点的全部等位拷贝）
   --ploidy-min-dosage F
                      独立拷贝最低剂量（默认 0.6，范围 [0.1,0.9]）
-  --ploidy-top2    多倍体代表视图（配 --ploidy）：每位点挑差距最大的一对等位，
-                     按到参考距离定向写 out.ploidy_top2.tsv + out.sub1.fa（近参考侧）
-                     + out.sub2.fa（远侧）；sub1/sub2 是按位点局部标签、非全基因组
-                     分相亚基因组，准确归属请建多物种单基因树；collapsed/single
-                     只出一条、歧义位点不进表，全量等位仍在 out.ploidy_alleles.fa
+  --ploidy-top2    兼容保留：代表视图已默认开启，写出为纯 no-op（旧脚本兼容）
   --version          显示版本
   -v, --verbose      详细日志
 ";
@@ -1291,6 +1295,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .parse()
                     .map_err(|_| ParseError(format!("--ploidy-min-dosage 需要数值: {v}")))?;
             }
+            "--ploidy-all" => cfg.ploidy_all = true,
             "--ploidy-top2" => cfg.ploidy_top2 = true,
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
@@ -2056,6 +2061,12 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
             cfg.ploidy_min_dosage
         )));
     }
+    if cfg.ploidy_all && cfg.ploidy == 0 {
+        return Err(ParseError(
+            "--ploidy-all 须配 --ploidy：全量等位序列来自多倍体位点召回，二倍体默认管线没有多等位池"
+                .into(),
+        ));
+    }
     if cfg.ploidy_top2 && cfg.ploidy == 0 {
         return Err(ParseError(
             "--ploidy-top2 须配 --ploidy：top2 是多倍体召回的代表视图，二倍体默认管线没有多等位挑选池"
@@ -2749,8 +2760,21 @@ mod tests {
         assert!(parse(&["--ploidy", "4", "r.fq"]).is_err());
         // 与 --phase 互斥（两种正交机制各管各的）
         assert!(parse(&[&base[..], &["--ploidy", "4", "--phase", "r.fq"][..]].concat()).is_err());
-        // G7 代表视图：默认关；挂靠 --ploidy 才生效
-        assert!(!c.ploidy_top2);
+        // 代表视图已默认开启；全量等位序列 opt-in（--ploidy-all）
+        assert!(!c.ploidy_all);
+        let c = parse(&[&base[..], &["--ploidy", "4", "reads.fq"][..]].concat()).unwrap();
+        assert!(!c.ploidy_all);
+        let c = parse(
+            &[
+                &base[..],
+                &["--ploidy", "4", "--ploidy-all", "reads.fq"][..],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(c.ploidy_all);
+        assert!(parse(&[&base[..], &["--ploidy-all", "reads.fq"][..]].concat()).is_err());
+        // 兼容旗标 --ploidy-top2：仍须配 --ploidy；配了只是 no-op（解析置位）
         let c = parse(
             &[
                 &base[..],

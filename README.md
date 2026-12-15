@@ -122,18 +122,21 @@ reseq2gene predict out --ref-gff near_species.gff3
 - `target_gene_manifest.tsv`：每个参考基因一行，`status` 列就是结果——**完整**
   （`full`，覆盖 ≥90%）、**不全**（`partial`，拿到了一部分）、**没拿到**
   （`missing`，没有任何样本序列）；
-- 如果开了多倍体（`--ploidy`），`ploidy.tsv` 会给每个位点一个结论——**成对**
+- 如果开了多倍体（`--ploidy`），`ploidy.tsv` 会给每个区域一个结论——**成对**
   （`recalled`，拿到两条可区分的等位序列）、**纯合**（`collapsed`，几份拷贝
   一模一样，只能给一条）、**缺份**（`lowdepth`）、**没证据**（`absence`）、
-  **对不上**（`ambig`，读数互相矛盾，不给结论）。
+  **对不上**（`ambig`，读数互相矛盾，不给结论）。每个成对区域默认输出一对
+  序列：一条进 `sub1.fa`、一条进 `sub2.fa`（两个文件条数相同）；需要全部等位
+  序列时加 `--ploidy-all`，才会额外写 `ploidy_alleles.fa`。
 
 注意多倍体判定的单位是**参考区域**而不是单个基因：位置相邻、加上两侧 flank
 后重叠的基因会合并成一个区域（本批 28,133 个基因合并成 6,621 个区域，每区
 1–58 个基因、中位 2 个），基因级结果仍按每个基因一行输出。
 
 拿一次真实运行举例：基因里完整的 24,837 个（88.3%）、不全的 2,334 个
-（8.3%）、没拿到的 962 个（3.4%）；6,621 个区域里成对的 1,193 个（18.0%）、
-纯合的 195 个、缺份的 891 个、没证据的 630 个、对不上的 3,712 个。怎么逐档核对见 [docs/assembly.md](docs/assembly.md)「结果
+（8.3%）、没拿到的 962 个（3.4%）；6,621 个区域里成对的 1,193 个（18.0%）
+——于是 `sub1.fa` 和 `sub2.fa` 各有 1,193 条序列（这些区域覆盖 2,938 个基因，两边是同一批）——纯合的 195 个、缺份的
+891 个、没证据的 630 个、对不上的 3,712 个。怎么逐档核对见 [docs/assembly.md](docs/assembly.md)「结果
 怎么读」与 [docs/ploidy.md](docs/ploidy.md)。
 
 关于 `predict`：该步骤可选，也不是默认推荐的首选。有 GPU 时可直接把
@@ -154,7 +157,7 @@ reseq2gene predict out --ref-gff near_species.gff3
 | dupscan / `--dup-groups` | 注释内串联/邻近重复基因分组，避免重复拷贝在定位时相互干扰 | 可选前置 | [docs/dup.md](docs/dup.md) |
 | 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布 | 可选 | [docs/pan.md](docs/pan.md) |
 | F1 亚基因组分相 | `--phase` 在候选亲本画布间为每条 contig 做互斥归属，按谱系输出各套序列；与 `--ploidy` 互斥 | 可选 | [docs/phase.md](docs/phase.md) |
-| 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量；`--ploidy-top2` 可选投影每 loci 差异最大的一对（sub1/sub2） | 可选 | [docs/ploidy.md](docs/ploidy.md) |
+| 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量，默认输出每区域差异最大的一对（sub1/sub2）；`--ploidy-all` 才写全量等位序列 | 可选 | [docs/ploidy.md](docs/ploidy.md) |
 | 拼接收纳引擎 | miniprot 剪接比对通道；属内高分歧、多外显子基因的主要收纳来源 | 默认开启，`--no-spliced` 关闭 | [docs/spliced.md](docs/spliced.md) |
 | predict | 在样本数据上自训练 Augustus 模型并预测基因结构，附 gffcompare 评估 | 可选第二步，非默认推荐 | [docs/predict.md](docs/predict.md) |
 | 实测与性能 | dup、泛基因组、属内收纳 A/B 实测；运行时间与内存 | — | [docs/bench.md](docs/bench.md) |

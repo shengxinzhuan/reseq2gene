@@ -5,9 +5,12 @@
 ![reseq2gene polyploid locus recall](../ploidy.svg)
 
 The default pipeline assumes diploidy. Given a declared ploidy `P` (3–16; e.g.
-autotetraploids, synthetic polyploids), `--ploidy` performs **per-locus allele
-recall** under `P`: a locus can yield multiple distinguishable allele copies
-plus per-copy dosage readings, but it **never over-claims** — k-mer evidence
+autotetraploids, synthetic polyploids), `--ploidy` performs **per-region allele
+recall** under `P` — a "region" is the interval formed at assembly time by
+merging adjacent genes whose flanked intervals overlap (in this batch, 28,133
+genes merged into 6,621 regions, 1–58 genes each, median 2): a region can yield
+multiple distinguishable allele copies plus per-copy dosage readings, but it
+**never over-claims** — k-mer evidence
 can prove "how many copies this locus has and how many copies each
 distinguishable form has", not "what identical copies look like separately".
 Four rules:
@@ -40,7 +43,8 @@ copies, one consensus emitted), **single form** (`single`, 1 form × P copies),
 `out.ploidy.tsv` (`#ploidy v1`, 13 columns: per-cluster
 `A1:d1.96;A2:d1.96`, locus total dosage, verdict, het-site count,
 direct/purged evidence counts, homologous-pool dosage) contains every locus;
-`out.ploidy_alleles.fa` contains only the allele sequences of `recalled` loci.
+`out.ploidy_alleles.fa` (with `--ploidy-all`) contains all allele sequences of
+`recalled` loci.
 
 Usage (single reference and pangenome canvases alike — in pan mode a canvas
 is only a coordinate anchor; the four rules hold per canvas independently):
@@ -51,6 +55,12 @@ reseq2gene assembly reads.fq.gz --species c1=r1.fa:g1.gff --species c2=r2.fa:g2.
     --pan-loci loci.tsv --ploidy 4 -o out   # per-canvas out.<sp>.ploidy.tsv + one global fasta
 ```
 
+- **The representative view is the default output**: `out.ploidy.tsv` (all
+  region verdicts) plus `out.ploidy_top2.tsv` / `out.sub1.fa` / `out.sub2.fa`
+  — every paired region writes one sequence to sub1 and one to sub2, so the
+  two fastas have the same record count;
+- add `--ploidy-all` to also write `out.ploidy_alleles.fa` with all allele
+  copies; the legacy `--ploidy-top2` flag is still accepted as a pure no-op;
 - Mutually exclusive with `--phase` (cross-canvas exclusive ownership vs
   within-canvas ploidy recall are two independent mechanisms); diploid is the
   default pipeline, so `--ploidy 2` is rejected;
@@ -67,31 +77,34 @@ k=25, self-calibrated λ̂ = 5.15; whole run: 0.10 s wall, ≈0.10 GB peak):
 |---|---|---|---|
 | L1 | block-divergent alleles 2:2 | `recalled` n=2 | 1.96 / 1.96 per copy, het 460 |
 | L2 | four haplotypes, one copy each | `recalled` n=4 | Σ dosage 3.91 |
-| L3 | four identical copies (= reference) | `collapsed` n=1 | dosage 3.92, zero fasta records (rule 1) |
+| L3 | four identical copies (= reference) | `collapsed` n=1 | dosage 3.92, zero records in either fasta (rule 1) |
 | L4 | divergent allele present in 2/4 copies | `lowdepth` | missing copies honest + pool 1.96 booked |
 | L5 | PAV (no anchored evidence) | `absence` | n=0 |
 | L6 | 2 divergent + 2 reference-allele copies | `lowdepth` | cluster 1.96 + capped pool 2.96, never n=2 |
 
 The pan test (same tetraploid sample, two byte-identical canvases) passes all
 12 assertions: per-canvas tables match row by row (confirming a canvas is only
-a coordinate anchor), the global fasta holds exactly the summed recalled
-copies, and the untouched-main-artifacts promise holds byte-for-byte. The
+a coordinate anchor), the `--ploidy-all` global fasta holds exactly the summed
+recalled copies, and the untouched-main-artifacts promise holds byte-for-byte. The
 capability boundary is also measured: the cleanup bubble-collapse ratio
 threshold (2×) limits the lower bound of recallable minor alleles, and
 SNP-scattered alleles shatter into one cluster on the graph — both honestly
 degrade to `collapsed×D`, the other side of rule 1 rather than a defect.
 
-## Representative view: `--ploidy-top2` (opt-in)
+## Representative view (default output)
 
-The complete dosage table mainly serves evidence review; if you only want
-"the most divergent allele pair per locus" for downstream analysis, add
-`--ploidy-top2` (requires `--ploidy`; a pure projection layer — no re-derived
-evidence, and the promise of leaving main artifacts untouched holds for
-`target_*` / `ploidy.*` alike):
+The complete dosage table mainly serves evidence review; routine use only needs
+"the most divergent allele pair per region" — and that is the default output of
+`--ploidy` (a pure projection layer — no re-derived evidence, and the promise
+of leaving main artifacts untouched holds for `target_*` / `ploidy.*` alike).
+Add `--ploidy-all` when all allele copies are needed.
 
 ```bash
-reseq2gene assembly reads.fq.gz --ref ref.fa --gff ref.gff \
-    --ploidy 4 --ploidy-top2 -o out
+# default: ploidy.tsv + representative view (ploidy_top2.tsv / sub1.fa / sub2.fa)
+reseq2gene assembly reads.fq.gz --ref ref.fa --gff ref.gff --ploidy 4 -o out
+
+# full allele sequences: additionally write ploidy_alleles.fa
+reseq2gene assembly reads.fq.gz --ref ref.fa --gff ref.gff --ploidy 4 --ploidy-all -o out
 ```
 
 Three artifacts:
@@ -102,8 +115,10 @@ Three artifacts:
   selection), Collapsed/Single output one row as-is; LowDepth/Absence/Ambig
   are **excluded** — the view carries no untrustworthy conclusions. Original
   A indices are kept so every row reconciles against the main table;
-- `out.sub1.fa` / `out.sub2.fa`: the two sequences of a pair locus, **sub1 =
-  the side nearer to the reference, sub2 = the farther one**. The orientation
+- `out.sub1.fa` / `out.sub2.fa`: the two sequences of a paired region, **sub1
+  = the side nearer to the reference, sub2 = the farther one**; every paired
+  region writes one sequence to each file, so both fastas have the same record
+  count. The orientation
   distance is a per-column Hamming over the consensus grid, scored only where
   both bases are non-N; indels show as N on the grid and are never counted —
   it is a **lower bound on divergence, not alignment pident**. Loci where the
@@ -119,23 +134,30 @@ here.
 Under pan, one merged `out.ploidy_top2.tsv` + `out.sub1.fa`/`out.sub2.fa` is
 written (the canvas column and record-name prefixes carry attribution);
 per-canvas JSONs get no top2 keys. Single-reference JSONs append
-`ploidy_top2_rows` / `ploidy_top2_pairs` / `ploidy_top2_sub_ties`.
+`ploidy_top2_rows` / `ploidy_top2_pairs` / `ploidy_top2_sub_ties`. Add
+`--ploidy-all` to write the merged `out.ploidy_alleles.fa` with all allele
+copies.
 
-Real-batch measurements (Ref-A reference, `--ploidy 4 --ploidy-top2`, other
-flags as the full-feature batch runs; 28,133 genes merged into 6,621 regions
-under the flank rule). Every region first gets a verdict in the main
-`ploidy.tsv`; the top2 view turns only trustworthy results into sequences:
+Real-batch measurements (Ref-A reference, `--ploidy 4` (representative view
+on by default), other flags as the full-feature batch runs; 28,133 genes merged
+into 6,621 regions under the flank rule). Every region first gets a verdict in
+the main `ploidy.tsv`; the representative view turns only trustworthy results
+into sequences:
 
-| Batch | Loci examined | Both alleles recovered (paired) | Copies all identical (homozygous, one sequence only) | Some copies missing | No evidence at all | Contradictory readings, no verdict |
+| Batch | Regions examined | Both alleles recovered (paired) | Copies all identical (homozygous, one sequence only) | Some copies missing | No evidence at all | Contradictory readings, no verdict |
 |---|---:|---:|---:|---:|---:|---:|
 | Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 6,621 | 1,193 (18.0%) | 195 (2.9%) | 891 | 630 | 3,712 |
 | Parent sample (diploid; P=4 calibration control) | 6,621 | 230 (3.5%) | 1,063 (16.1%) | 650 | 421 | 4,257 |
 
 - **Counting your allele pairs**: read the `verdict` column of `ploidy.tsv`.
-  "Paired" (`recalled`) loci have one sequence each in `sub1.fa` / `sub2.fa`
-  (1,193 pairs in the mixed pool, 230 in the parent batch); "homozygous"
-  (`collapsed`) loci have identical copies and yield one consensus, never a
-  sub sequence; "missing copies", "no evidence" and "inconsistent" loci yield
+  "Paired" (`recalled`) regions have one sequence each in `sub1.fa` /
+  `sub2.fa` — mixed pool: 1,193 records in sub1.fa and 1,193 in sub2.fa (one
+  per pair per side), parent batch: 230 each. Those paired regions cover
+  **2,938 genes** (mixed pool) / **464** (parent batch) — the same genes are
+  represented in both sub1 and sub2 by one allele sequence per region, rather
+  than genes being split between the two files; "homozygous" (`collapsed`)
+  regions have identical copies and yield one consensus, never a sub
+  sequence; "missing copies", "no evidence" and "inconsistent" regions yield
   no sequences either.
 - **Why the parent batch has fewer paired and more homozygous loci**: the
   parent itself is diploid, so asking for four copies at `P=4` mostly finds two
@@ -147,4 +169,19 @@ under the flank rule). Every region first gets a verdict in the main
   strictly smaller than sub2's in all cases (1,192/1,192 mixed pool, 230/230
   parent batch); the only tie is one mixed-pool locus, oriented by index and
   flagged `sub_tie=1`; both top2 tables reconcile with the main table row by
-  row, and main artifacts are byte-identical to runs without `--ploidy-top2`.
+  row, and main artifacts are byte-identical to the runs without `--ploidy`.
+
+### Known difficulties of mixed pools
+
+A two-parent mixed pool carries four haplotypes, so the cDBG branches at every
+divergent site: this pool assembled into 62.0 million contigs (N50 35 bp) with
+only 0.8% of bases in contigs ≥1 kb (the single-parent batch: 5.8%); each
+reference region receives a median of ~2,300 and a mean of ~4,000 contig
+placements. The more fragmented the evidence, the harder it is to reconcile
+per-cluster dosages with total depth, which conservatively triggers `ambig` —
+this means "do not guess when the evidence disagrees", not that the alleles
+already separated were called wrong. Note also that automatic coverage-peak
+estimation can fail on mixed pools: this pool was assigned λ=2 (single-parent
+batch λ=16) with a 7.76 Gb genome-size estimate (the reference is ~386 Mb).
+Check the coverage peak and assembly fragmentation before interpreting a mixed
+pool; for repeat arrays, run `dupscan` + `--dup-groups` first.
