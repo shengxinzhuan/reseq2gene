@@ -52,21 +52,20 @@ Main outputs:
 
 ## How to read the results
 
-`target_gene_manifest.tsv` has one row per reference gene; the `status` column
-gives one of three outcomes:
+After a run, start with `target_gene_manifest.tsv`: one row per reference gene,
+and the `status` column tells you what you got —
 
-| status | Meaning |
-|---|---|
-| `full` | gene body coverage ≥90% |
-| `partial` | covered by sample sequence, but below 90% |
-| `missing` | no sample sequence for this gene |
+- `full` (complete): at least 90% of the gene body has sample sequence;
+- `partial` (incomplete): some sequence recovered, but below 90%;
+- `missing` (not recovered): no sample sequence at all.
 
-`target_summary.json` aggregates the counts. In one full-feature measurement
-(the annotation used had 28,133 gene entries): `full` 24,837 (88.3%),
-`partial` 2,334 (8.3%), `missing` 962 (3.4%). Other columns give covered length
-(`covered_bp` / `covered_frac`), concordance with the reference (`identity`),
-placement count (`placements`) and source (`sources`: dna / protein / spliced /
-pe), so every gene can be traced back.
+In one real run (28,133 genes): 24,837 complete (88.3%), 2,334 incomplete
+(8.3%), 962 not recovered (3.4%). `target_summary.json` also aggregates the
+three counts. The same row tells you how much was covered (`covered_bp` /
+`covered_frac`), how similar it is to the reference (`identity`), how many
+contigs landed there (`placements`), and whether they came from DNA, protein,
+spliced acceptance or paired ends (`sources`) — every gene can be inspected
+row by row.
 
 Common options:
 

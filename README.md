@@ -117,16 +117,21 @@ reseq2gene predict out --ref-gff near_species.gff3
 其余产物与参数说明见 [docs/assembly.md](docs/assembly.md)；安装细节见
 [docs/install.md](docs/install.md)。
 
-结果怎么读：`target_gene_manifest.tsv` 用三档状态回答每个参考基因的情况——
-`full`（基因体覆盖 ≥90%）、`partial`（有覆盖但不足 90%）、`missing`（没有
-样本序列），`target_summary.json` 汇总计数；多倍体运行还会在 `ploidy.tsv`
-中给出每个位点的判定——`recalled`（≥2 条可区分等位，输出序列）、`collapsed`
-（纯合塌缩，只有一条共识）、`lowdepth`（缺份）、`absence`（无证据）、`ambig`
-（读数不自洽）。以一组全功能实测为例（注释含 28,133 个基因、6,621 个被评估
-位点）：`full` 24,837 / `partial` 2,334 / `missing` 962；位点 `recalled`
-1,193 / `collapsed` 195 / `lowdepth` 891 / `absence` 630 / `ambig` 3,712。
-逐档说明与产物对应见 [docs/assembly.md](docs/assembly.md)「结果怎么读」与
-[docs/ploidy.md](docs/ploidy.md)。
+跑完之后，先看两个文件就知道结果好不好：
+
+- `target_gene_manifest.tsv`：每个参考基因一行，`status` 列就是结果——**完整**
+  （`full`，覆盖 ≥90%）、**不全**（`partial`，拿到了一部分）、**没拿到**
+  （`missing`，没有任何样本序列）；
+- 如果开了多倍体（`--ploidy`），`ploidy.tsv` 会给每个位点一个结论——**成对**
+  （`recalled`，拿到两条可区分的等位序列）、**纯合**（`collapsed`，几份拷贝
+  一模一样，只能给一条）、**缺份**（`lowdepth`）、**没证据**（`absence`）、
+  **对不上**（`ambig`，读数互相矛盾，不给结论）。
+
+拿一次真实运行举例（28,133 个基因、6,621 个多倍体位点）：基因里完整的
+24,837 个（88.3%）、不全的 2,334 个（8.3%）、没拿到的 962 个（3.4%）；位点里
+成对的 1,193 个（18.0%）、纯合的 195 个、缺份的 891 个、没证据的 630 个、
+对不上的 3,712 个。怎么逐档核对见 [docs/assembly.md](docs/assembly.md)「结果
+怎么读」与 [docs/ploidy.md](docs/ploidy.md)。
 
 关于 `predict`：该步骤可选，也不是默认推荐的首选。有 GPU 时可直接把
 `target_pseudo.fa` 交给 ANNEVO / Helixer / Tiberius；只需要快、不要求精确结构

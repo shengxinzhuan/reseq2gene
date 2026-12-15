@@ -50,19 +50,18 @@ reseq2gene assembly \
 
 ## 结果怎么读
 
-`target_gene_manifest.tsv` 每行一个参考基因，`status` 列给出三档结果：
+跑完之后，先看 `target_gene_manifest.tsv`：每个参考基因一行，`status` 列直接
+告诉你这个基因拿到了什么——
 
-| status | 含义 |
-|---|---|
-| `full` | 基因体覆盖 ≥90% |
-| `partial` | 有样本序列覆盖，但不足 90% |
-| `missing` | 该基因没有任何样本序列 |
+- `full`（完整）：基因体至少 90% 的位置都有样本序列；
+- `partial`（不全）：拿到了一部分序列，但不到 90%；
+- `missing`（没拿到）：这个基因没有任何样本序列。
 
-`target_summary.json` 同时汇总每档计数。以一组全功能实测为例（所用注释含
-28,133 个基因条目）：`full` 24,837（88.3%）、`partial` 2,334（8.3%）、
-`missing` 962（3.4%）。其他列给出覆盖长度（`covered_bp` / `covered_frac`）、
-与参考的一致性（`identity`）、定位条数（`placements`）和来源（`sources`：
-dna / protein / spliced / pe），可以逐基因回溯。
+拿一次真实运行举例（28,133 个基因）：完整 24,837 个（88.3%），不全 2,334 个
+（8.3%），没拿到 962 个（3.4%）。`target_summary.json` 也汇总了这三档计数。
+同一行里还有覆盖了多长（`covered_bp` / `covered_frac`）、和参考像不像
+（`identity`）、有多少条 contig 落上来（`placements`）、来源是 DNA、蛋白、
+拼接收纳还是双端（`sources`），想查哪个基因都可以逐行看。
 
 常用参数：
 

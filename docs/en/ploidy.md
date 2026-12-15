@@ -32,10 +32,11 @@ Four rules:
    fills only up to the accounting gap (capped); better to cap than to invent
    a distinguishable copy.
 
-Six verdicts: `recalled` (≥2 distinguishable clusters, sequences emitted),
-`collapsed` (fewer distinct forms than copies, one collapsed consensus
-emitted), `single` (1 form × P copies), `lowdepth` (missing copies honestly
-demoted), `absence` (zero evidence), `ambig` (inconsistent).
+Six verdicts: **paired** (`recalled`, ≥2 distinguishable clusters, sequences
+emitted), **homozygous collapse** (`collapsed`, fewer distinct forms than
+copies, one consensus emitted), **single form** (`single`, 1 form × P copies),
+**missing copies** (`lowdepth`, honestly demoted), **no evidence**
+(`absence`), **inconsistent** (`ambig`).
 `out.ploidy.tsv` (`#ploidy v1`, 13 columns: per-cluster
 `A1:d1.96;A2:d1.96`, locus total dosage, verdict, het-site count,
 direct/purged evidence counts, homologous-pool dosage) contains every locus;
@@ -124,24 +125,25 @@ Real-batch measurements (Ref-A reference, `--ploidy 4 --ploidy-top2`, other
 flags as the full-feature batch runs). Every locus first gets a verdict in the
 main `ploidy.tsv`; the top2 view turns only trustworthy results into sequences:
 
-| Batch | Loci assessed | Two distinguishable alleles (recalled, sub1/sub2 emitted) | Homozygous collapse (collapsed, one consensus) | Missing copies (lowdepth) | No evidence (absence) | Inconsistent (ambig, no sequence) |
+| Batch | Loci examined | Both alleles recovered (paired) | Copies all identical (homozygous, one sequence only) | Some copies missing | No evidence at all | Contradictory readings, no verdict |
 |---|---:|---:|---:|---:|---:|---:|
 | Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 6,621 | 1,193 (18.0%) | 195 (2.9%) | 891 | 630 | 3,712 |
 | Parent sample (diploid; P=4 calibration control) | 6,621 | 230 (3.5%) | 1,063 (16.1%) | 650 | 421 | 4,257 |
 
-- **What users count**: to see how many allele pairs you obtained, read the
-  `verdict` column of `ploidy.tsv` — `recalled` loci have one sequence each in
-  `sub1.fa` / `sub2.fa` (1,193 pairs in the mixed pool, 230 in the parent
-  batch); `collapsed` loci are homozygous-collapsed, with one consensus and no
-  sub sequences; `lowdepth` / `absence` / `ambig` emit no sequences;
-- **Why the parent batch has fewer recalled and more collapsed loci**: the
-  parent sample is diploid, so under `P=4` most loci have only two identical
-  allele copies — the four rules never invent copies and record them honestly
-  as collapsed; the mixed pool combines both parents, so allele copy numbers
-  approach 4 and the recalled share rises accordingly;
-- **Honesty check (for review)**: among non-tie pairs, sub1's column-wise
-  distance to the reference is strictly smaller than sub2's in all cases
-  (1,192/1,192 mixed pool, 230/230 parent batch); the only tie is 1 case in
-  the mixed pool (`sub_tie=1`, oriented by index and flagged); top2↔main-table
-  row-by-row reconciliation is OK for both batches, and main artifacts are
-  byte-identical to the runs without `--ploidy-top2` (zero pollution).
+- **Counting your allele pairs**: read the `verdict` column of `ploidy.tsv`.
+  "Paired" (`recalled`) loci have one sequence each in `sub1.fa` / `sub2.fa`
+  (1,193 pairs in the mixed pool, 230 in the parent batch); "homozygous"
+  (`collapsed`) loci have identical copies and yield one consensus, never a
+  sub sequence; "missing copies", "no evidence" and "inconsistent" loci yield
+  no sequences either.
+- **Why the parent batch has fewer paired and more homozygous loci**: the
+  parent itself is diploid, so asking for four copies at `P=4` mostly finds two
+  identical ones — the tool does not invent copies and records them honestly as
+  homozygous collapse. The mixed pool combines both parents, so copy numbers
+  approach four and the paired share rises.
+- **How to check that these numbers are trustworthy** (technical detail for
+  review): among paired loci, sub1's column-wise distance to the reference is
+  strictly smaller than sub2's in all cases (1,192/1,192 mixed pool, 230/230
+  parent batch); the only tie is one mixed-pool locus, oriented by index and
+  flagged `sub_tie=1`; both top2 tables reconcile with the main table row by
+  row, and main artifacts are byte-identical to runs without `--ploidy-top2`.
