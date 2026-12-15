@@ -2,46 +2,47 @@
 
 > ← Back to [README.en.md](../../README.en.md) · 中文版：[docs/predict.md](../predict.md)
 
+This step is not required. `target_pseudo.fa` from `assembly` is standard FASTA
+and can be handed directly to any gene predictor; `reseq2gene predict` mainly
+serves users without a GPU who want to complete prediction locally.
 
-This step is not required. `target_pseudo.fa` from `assembly` is standard
-FASTA and can be handed to any gene predictor; `reseq2gene predict` is simply
-a local route for users without a GPU.
-
-Which route to pick (recommended order):
+Selection advice (in recommended order):
 
 | Condition | Recommendation |
 |---|---|
 | You have a GPU | Prefer **ANNEVO / Helixer / Tiberius** directly on `target_pseudo.fa` — fast and accurate |
-| Missing genes are the concern (genus-level divergence, multi-exon) | Already on by default at assembly (built-in miniprot spliced acceptance; see [spliced.md](spliced.md)) |
-| Speed matters, exact structures do not | Project reference proteins with **miniprot / exonerate** |
-| No GPU, but high gene-structure accuracy is required | Use this section's Augustus train + predict flow (i.e. `reseq2gene predict`) |
-| Coding-region sequences are enough, no gene structure needed | Skip `predict`; use assembly outputs directly |
+| Missing genes are the concern (within-genus divergence, multi-exon) | Spliced acceptance is already **on by default** at the assembly stage (built-in miniprot, see [spliced.md](spliced.md)) |
+| Exact gene structures are not required, only speed | Project reference proteins onto the pseudo-genome with **miniprot / exonerate** |
+| No GPU, but relatively accurate gene structures are required | Use the Augustus train + predict workflow of this page (i.e. `reseq2gene predict`) |
+| Only coding-region sequences are needed, not gene structures | Skip `predict` and use the assembly outputs directly |
 
-The Augustus flow here targets the **no-GPU, sample-specific gene-structure**
-scenario: it trains a sample-specific splice model from the sample's own
-conservative genes, runs entirely on CPU, and the model self-trains from your
-data with no pretrained weights; the price is per-record prediction, clearly
-slower than GPU methods. miniprot / exonerate are the lightest option
-(minutes to tens of minutes) but only yield projected gene boundaries, with
-splice-structure accuracy below deep-learning and self-trained models. Our
-spliced-acceptance channel (on by default) uses the same engine family as those projection tools
-(miniprot as a subprocess), but block-level coordinates go straight into the
-column vote, intron columns honestly stay `N`, and true deletions honestly
-stay `missing` — recall numbers are in the [genus A/B benchmark](bench.md).
+The Augustus workflow on this page targets **no-GPU setups that need
+sample-specific gene structures**: it trains a sample-specific splice model on
+the sample's own conservative genes, runs entirely on CPU, and the model is
+self-trained from the data with no pretrained weights; the price is
+per-record prediction, markedly slower than GPU methods. miniprot / exonerate
+are the lightest option, completing in minutes to tens of minutes, but they
+only yield projected gene boundaries, with splice-structure accuracy below
+deep-learning methods and self-trained models. This pipeline's spliced
+acceptance channel (on by default) uses an engine of the same family as those
+projection tools (miniprot as a subprocess); the difference is that
+block-level coordinates enter the column vote directly, intron columns
+honestly stay N, and true deletions honestly stay missing — for the recall
+numbers see [bench.md](bench.md), "Within-genus acceptance A/B".
 
 ## Environment
 
 ```bash
 conda activate reseq2gene
 
-# prediction runtime only (no Rust): lean environment
+# prediction runtime only (no Rust), a lean environment can be used:
 # conda env create -f environment.predict.yml
 # conda activate reseq-predict
 ```
 
 `predict` requires `augustus`, `autoAugTrain.pl`, `gffread` and
-`$CONDA_PREFIX/config` (or an explicit `AUGUSTUS_CONFIG_PATH`) in the active
-environment.
+`$CONDA_PREFIX/config` (or an explicitly set `AUGUSTUS_CONFIG_PATH`) in the
+active environment.
 
 ## Running
 
@@ -78,7 +79,7 @@ Training-set policy (all defaults adjustable):
   keeping only genes that start with M, have no internal stop/N/frameshift,
   and are ≥50 aa long.
 
-Training runs `autoAugTrain.pl --optrounds=0`; prediction splits the
+Model training uses `autoAugTrain.pl --optrounds=0`; prediction splits the
 pseudo-genome into one job per record, runs `augustus` in parallel, then
 merges results, renames gene/transcript IDs and adds `##sequence-region`
 headers.
