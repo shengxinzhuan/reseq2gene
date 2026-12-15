@@ -97,5 +97,5 @@
   </g>
   <line x1="620" y1="528" x2="620" y2="582" stroke="#389E0D" stroke-width="2" marker-end="url(#arrG)"/>
 
-  <text x="620" y="840" font-size="13" text-anchor="middle" fill="#595959">合规实测：默认路径真数据 md5match=ALL12 · 单测 8 + 夹具 27/27 · 子进程 RSS 1.5G · 真批 A/B 数字见 README「拼接收纳引擎」节</text>
+  <text x="620" y="840" font-size="13" text-anchor="middle" fill="#595959">合规实测：默认路径真数据 md5match=ALL12 · 单测 8 + 夹具 27/27 · 子进程 RSS 1.5G · 真批 A/B 数字见 docs/bench.md「属内收纳 A/B」节</text>
 </svg>
