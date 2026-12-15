@@ -61,8 +61,8 @@ reseq2gene assembly \
 - `partial`（不全）：拿到了一部分序列，但不到 90%；
 - `missing`（没拿到）：这个基因没有任何样本序列。
 
-拿一次真实运行举例（28,133 个基因）：完整 24,837 个（88.3%），不全 2,334 个
-（8.3%），没拿到 962 个（3.4%）。`target_summary.json` 也汇总了这三档计数。
+拿一次真实运行举例（28,133 个基因，默认自动 dup 分组开启）：完整 24,926 个
+（88.6%），不全 2,255 个（8.0%），没拿到 952 个（3.4%）。`target_summary.json` 也汇总了这三档计数。
 同一行里还有覆盖了多长（`covered_bp` / `covered_frac`）、和参考像不像
 （`identity`）、有多少条 contig 落上来（`placements`）、来源是 DNA、蛋白、
 拼接收纳还是双端（`sources`），想查哪个基因都可以逐行看。
@@ -86,7 +86,10 @@ reseq2gene assembly \
 | `--pseudo-pad INT` | 伪染色体首尾的 N 长度，默认 1000 |
 | `--alt-pseudo` | 额外输出第二套等位伪染色体 |
 | `--allele-pair-budget INT` | 等位清理的熔断（opt-in，默认 0 = 不限制，与旧行为逐字节一致）：单个 region 的等位 pair 扫描超过预算即放弃该段判定、保留全部定位结果（宁可保留，不删除）；百万级串联阵列画布建议 10000000 |
-| `--dup-groups TSV` | 串联/邻近重复基因分组（`dupscan` 产物）：同一组基因合并为共识域再回填 |
+| `--dup-backend S` | dup 分组后端：`internal`（默认，本仓实现，秒级）或 `jcvi`（外部共线性环境） |
+| `--jcvi-python P` | jcvi 后端解释器（空 = 环境变量回退 `python3`） |
+| `--no-dup-groups` | 关闭默认自动 dup 分组（回旧默认路径，逐字节等价） |
+| `--dup-groups TSV` | 显式覆盖自动分组（`dupscan` 产物）：同一组基因合并为共识域再回填 |
 
 `--contigs FASTA` 可以跳过 contig 的重新构建，直接载入已有的 `out.contigs.fa`
 重跑基因区提取；`--links TSV` 用于恢复双端（PE）连接信息。

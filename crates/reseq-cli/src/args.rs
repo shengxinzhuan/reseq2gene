@@ -114,9 +114,17 @@ pub struct Config {
     pub allele_pair_budget: u64,
     /// 额外输出第二套等位伪染色体。
     pub alt_pseudo: bool,
-    /// 串联/邻位重复分组契约（`reseq2gene dupscan` 产物）；给出后 gene 区
-    /// 按 gang 合并画布、堆回成员（见 reseq-graph::dupscan）。
+    /// 显式串联/邻位重复分组契约（`reseq2gene dupscan` 产物）：给定则覆盖
+    /// 默认自动分组；未给时按 [`Self::dup_backend`] 自动扫描后再做 gang 合并。
     pub dup_groups: Option<PathBuf>,
+    /// 自动分组后端：`internal`（本仓 Rust 实现，默认）或 `jcvi`（外部环境）。
+    pub dup_backend: String,
+    /// jcvi 后端解释器；空 = 按 RESEQ2GENE_JCVI_PYTHON / RESEQ2GENE_PYTHON /
+    /// python3 回退。
+    pub dup_jcvi_python: String,
+    /// `--no-dup-groups`：关闭默认自动分组，回到旧默认路径（逐字节等价）。
+    /// 显式 `--dup-groups` 与它互斥。
+    pub no_dup_groups: bool,
     /// pangenome 输入（assembly）：`--species NAME=GENOME:GFF` 可重复。
     /// 1 个 = `--ref/--gff` sugar（解析后归一化）；≥2 个 = 多参考模式，
     /// 种内 gang 与跨物种堆回全部由 `--pan-loci`（panloci 产物）驱动。
@@ -242,6 +250,9 @@ impl Default for Config {
             allele_pair_budget: 0,
             alt_pseudo: false,
             dup_groups: None,
+            dup_backend: "internal".into(),
+            dup_jcvi_python: String::new(),
+            no_dup_groups: false,
             species: Vec::new(),
             pan_loci: None,
             pan_prune: false,
@@ -685,9 +696,15 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      放弃等位判定、摆放全保（宁留勿删）。默认 0 = 不限（旧行为）；
                      百万级阵列段建议 10000000
   --alt-pseudo       额外输出第二套等位伪染色体（target_pseudo_alt.*）
-  --dup-groups TSV   串联/邻位重复分组（`reseq2gene dupscan` 产物）：同组基因
-                     的 gene 区在参考坐标上合并为一个域做共识，再切片堆回各
-                     成员；缓解拷贝间锚点证据相同造成的投票不一致与误 purge
+  --dup-backend S   dup 分组后端（internal|jcvi，默认 internal）：jcvi 走
+                     environment-jcvi.yml 的外部共线性后端
+  --jcvi-python P   jcvi 后端解释器（空 = RESEQ2GENE_JCVI_PYTHON /
+                     RESEQ2GENE_PYTHON / python3 回退）
+  --no-dup-groups   关闭默认 dup 自动分组，回到旧默认路径（逐字节等价）
+  --dup-groups TSV   显式覆盖默认自动分组（`reseq2gene dupscan` 产物）：同组
+                     基因的 gene 区在参考坐标上合并为一个域做共识，再切片
+                     堆回各成员；缓解拷贝间锚点证据相同造成的投票不一致与
+                     误 purge
   产物: OUT.target_regions.fa / OUT.target_genes.fa /
         OUT.target_placements.tsv / OUT.target_summary.json /
         OUT.target_gene_manifest.tsv（每基因状态/覆盖/一致性）
@@ -1256,6 +1273,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .map_err(|_| ParseError(format!("--spliced-max-intron 需要整数: {v}")))?;
             }
             "--dup-groups" => cfg.dup_groups = Some(PathBuf::from(next_val("--dup-groups")?)),
+            "--dup-backend" => cfg.dup_backend = next_val("--dup-backend")?,
+            "--jcvi-python" => cfg.dup_jcvi_python = next_val("--jcvi-python")?,
+            "--no-dup-groups" => cfg.no_dup_groups = true,
             "--species" => {
                 let tok = next_val("--species")?;
                 let sp = parse_species_token(&tok, cfg.species.len())?;
@@ -2171,6 +2191,32 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
             return Err(ParseError("--coverage-peak 必须 > 0".into()));
         }
     }
+    // dup 分组默认开启：后端 internal|jcvi；`--dup-groups` 是显式覆盖，
+    // `--no-dup-groups` 是旧路径逃生口；伴侣旗标只在自动分组时生效。
+    if cfg.dup_backend != "internal" && cfg.dup_backend != "jcvi" {
+        return Err(ParseError(format!(
+            "--dup-backend 取 internal|jcvi: {}",
+            cfg.dup_backend
+        )));
+    }
+    if cfg.dup_groups.is_some() && cfg.no_dup_groups {
+        return Err(ParseError(
+            "--dup-groups 与 --no-dup-groups 矛盾：显式分组文件与关闭自动分组只能二选一".into(),
+        ));
+    }
+    if cfg.dup_groups.is_some()
+        && (cfg.dup_backend != "internal" || !cfg.dup_jcvi_python.is_empty())
+    {
+        return Err(ParseError(
+            "--dup-backend/--jcvi-python 只在自动分组时生效：给定 --dup-groups 时请去掉".into(),
+        ));
+    }
+    if !cfg.species.is_empty() && (cfg.dup_backend != "internal" || !cfg.dup_jcvi_python.is_empty())
+    {
+        return Err(ParseError(
+            "--dup-backend/--jcvi-python 是单参考自动分组的选项；pan 的 dup 后端在 panloci 的 --dup-backend 选".into(),
+        ));
+    }
     if !(cfg.allele_max_cov_frac > 0.0 && cfg.allele_max_cov_frac <= 1.0) {
         return Err(ParseError("--allele-max-cov-frac 必须在 (0,1]".into()));
     }
@@ -2492,6 +2538,90 @@ mod tests {
         ])
         .is_err());
         assert!(parse(&["--species", "bad/n=a.fa:a.gff", "--pan-loci", "l", "r.fq"]).is_err());
+    }
+
+    #[test]
+    fn assembly_dup_default_and_backend() {
+        let base = ["--ref", "r.fa", "--gff", "r.gff"];
+        // 默认：自动分组、internal、无逃生口
+        let c = parse(&[&base[..], &["reads.fq"][..]].concat()).unwrap();
+        assert_eq!(c.dup_backend, "internal");
+        assert!(c.dup_jcvi_python.is_empty());
+        assert!(!c.no_dup_groups);
+        assert!(c.dup_groups.is_none());
+        // 后端选择
+        let c = parse(
+            &[
+                &base[..],
+                &[
+                    "--dup-backend",
+                    "jcvi",
+                    "--jcvi-python",
+                    "/x/py",
+                    "reads.fq",
+                ][..],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(c.dup_backend, "jcvi");
+        assert_eq!(c.dup_jcvi_python, "/x/py");
+        assert!(
+            parse(&[&base[..], &["--dup-backend", "mcscan", "reads.fq"][..]].concat()).is_err()
+        );
+        // 覆盖/退出互斥；显式文件下伴侣旗标报错
+        assert!(parse(
+            &[
+                &base[..],
+                &["--dup-groups", "d.tsv", "--no-dup-groups", "reads.fq"][..]
+            ]
+            .concat()
+        )
+        .is_err());
+        assert!(parse(
+            &[
+                &base[..],
+                &["--dup-groups", "d.tsv", "--dup-backend", "jcvi", "reads.fq"][..]
+            ]
+            .concat()
+        )
+        .is_err());
+        assert!(parse(
+            &[
+                &base[..],
+                &[
+                    "--dup-groups",
+                    "d.tsv",
+                    "--jcvi-python",
+                    "/x/py",
+                    "reads.fq"
+                ][..]
+            ]
+            .concat()
+        )
+        .is_err());
+        // pan 的后端在 panloci：多物种下拒绝 assembly 后端旗标；--no-dup-groups 允许
+        let two = [
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+        ];
+        assert!(parse(&[&two[..], &["--dup-backend", "jcvi", "reads.fq"][..]].concat()).is_err());
+        let c = parse(&[&two[..], &["--no-dup-groups", "reads.fq"][..]].concat()).unwrap();
+        assert!(c.no_dup_groups);
+        // 单物种 sugar 下 --dup-backend 可用（归一化为单参考）
+        let c = parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--dup-backend",
+            "jcvi",
+            "reads.fq",
+        ])
+        .unwrap();
+        assert_eq!(c.dup_backend, "jcvi");
     }
 
     #[test]

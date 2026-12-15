@@ -121,7 +121,7 @@
   翻译入索引，因此跨外显子连接处的肽段不参与锚定（不影响坐标正确性，
   只降低一点灵敏度）。
 
-### dupscan：串联/邻位重复的 gang 归并（`--dup-groups`）
+### dupscan：串联/邻位重复的 gang 归并（默认自动；`--dup-backend` 选后端）
 
 > Broder AZ. **On the resemblance and containment of documents.** *Proceedings of
 > SEQS*. 1997. doi:[10.1109/SEQUEN.1997.66690](https://doi.org/10.1109/SEQUEN.1997.66690)
@@ -140,7 +140,8 @@
   比较既无必要也违背定义。
 - 未采用（内部后端）：all-vs-all ANI/比对矩阵。内部后端只用 DNA k-mer 签名，
   不建蛋白树——串联拷贝的分歧小，17-mer 足矣。
-- **jcvi 后端（`--backend jcvi`，可选）**：MCScanX/jcvi 式共线性判据以独立
+- 该步骤在 `assembly` 中默认执行（internal 后端）；`--no-dup-groups` 关闭、`--dup-groups FILE` 显式覆盖；pan 的每画布分组由 `panloci` 生成（后端在 `panloci --dup-backend` 选）。
+- **jcvi 后端（`--dup-backend jcvi`，可选）**：MCScanX/jcvi 式共线性判据以独立
   conda 环境（`environment-jcvi.yml`）经子进程接入，产出同一 TSV 契约。
   比对器用 LAST（`lastdb` + `lastal -u 0 -i3G -f BlastTab`，与 jcvi
   `catalog ortholog` 内部同款参数），但**不走 ortholog 的 anchor 链与 P98

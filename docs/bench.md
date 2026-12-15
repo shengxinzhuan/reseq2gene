@@ -34,7 +34,7 @@ gffread 抽蛋白 → BUSCO 6.1（proteins 模式，embryophyta_odb10，n = 1,61
 
 | 伪基因组 | 定位覆盖 | 预测蛋白 | Complete [S / D] | Fragmented | Missing |
 |---|---|---|---|---|---|
-| 基线（不开分组） | 206.0 Mb | 20,538 | 86.1% [84.4 / 1.6] | 4.1% | 9.9%（159） |
+| 基线（`--no-dup-groups`） | 206.0 Mb | 20,538 | 86.1% [84.4 / 1.6] | 4.1% | 9.9%（159） |
 | `--dup-groups` internal | 208.6 Mb | 20,579 | 86.0% [84.3 / 1.7] | 4.3% | 9.7%（157） |
 | `--dup-groups` jcvi | 225.2 Mb | 20,948 | 86.1% [84.5 / 1.6] | 4.3% | 9.6%（155） |
 
@@ -112,6 +112,13 @@ ON 前后 full 20188→20202、partial 5089→5110、missing 2104→2069（−35
 `--spliced` 在新二进制上与旧 ON 轨产物 **5/5 逐字节一致**（实测为纯 no-op）。
 
 ## 性能（assembly 实测）
+
+> 本节性能表与上方初始锚点在默认化之前测得，口径为 `--no-dup-groups`（旧默认
+> 路径仍可用 `--no-dup-groups` 逐字节复现）；开启默认 dup 分组后的 A/B 见
+> [dup.md](dup.md) 的实测节。冻结基线：旧无分组轨
+> `bench/baseline_refA_local_fast.md5` / `bench/baseline_refA_spliced.md5`
+> （`--no-dup-groups` 逐字节命中），新默认轨 `bench/baseline_refA_dup.md5` /
+> `bench/baseline_refA_spliced_dup.md5`（两跑自洽后冻结）。
 
 同一份数据（PE 150，3,134 万对 reads；参考 386 Mb / 27,381 个基因），
 `--cpu 64 --k 25`，并开启全部可选功能（`--max-recall --fill-gaps

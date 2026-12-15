@@ -26,8 +26,8 @@ no-overclaim semantics match the default channels exactly.
 
 ```bash
 reseq2gene assembly r1.fq.gz r2.fq.gz \
-    --ref ref.fa --gff ref.gff3 --dup-groups ref.dup_groups.tsv \
-    --k 25 --flank 5000 --cpu 32 -o out/reseq        # no flag needed: on by default
+    --ref ref.fa --gff ref.gff3 \
+    --k 25 --flank 5000 --cpu 32 -o out/reseq        # no flag needed: on by default (dup grouping too)
 reseq2gene assembly … --no-spliced -o out/reseq      # turn off: back to the old default path
 ```
 

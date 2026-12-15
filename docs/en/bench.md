@@ -39,7 +39,7 @@ full-feature) went through one identical downstream chain: ANNEVO
 
 | pseudo-genome | placed coverage | predicted proteins | Complete [S / D] | Fragmented | Missing |
 |---|---|---|---|---|---|
-| baseline (no grouping) | 206.0 Mb | 20,538 | 86.1% [84.4 / 1.6] | 4.1% | 9.9% (159) |
+| baseline (`--no-dup-groups`) | 206.0 Mb | 20,538 | 86.1% [84.4 / 1.6] | 4.1% | 9.9% (159) |
 | `--dup-groups` internal | 208.6 Mb | 20,579 | 86.0% [84.3 / 1.7] | 4.3% | 9.7% (157) |
 | `--dup-groups` jcvi | 225.2 Mb | 20,948 | 86.1% [84.5 / 1.6] | 4.3% | 9.6% (155) |
 
@@ -139,6 +139,15 @@ new binary matched the previous ON-track artifacts **5/5 byte-for-byte**
 (proven pure no-op).
 
 ## Performance (assembly, measured)
+
+> The performance table below and the initial anchor above were measured before
+> default-on, with `--no-dup-groups` (the old default path is still
+> byte-reproducible with `--no-dup-groups`); for the A/B with default dup
+> grouping on, see the measurements in [dup.md](dup.md). Frozen baselines: the
+> old no-grouping track `bench/baseline_refA_local_fast.md5` /
+> `bench/baseline_refA_spliced.md5` (matched byte-for-byte with
+> `--no-dup-groups`) and the new default track `bench/baseline_refA_dup.md5` /
+> `bench/baseline_refA_spliced_dup.md5` (frozen after two-run self-check).
 
 Same dataset (PE 150, 31.34 M read pairs; reference 386 Mb / 27,381 genes),
 `--cpu 64 --k 25`, with all optional features enabled (`--max-recall

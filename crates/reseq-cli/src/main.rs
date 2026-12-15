@@ -795,9 +795,12 @@ fn run_dupscan(cfg: args::DupConfig) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// gang 分组来源：`--dup-groups` 文件 / pan-loci 内联分组（pangenome）/ 无。
+/// gang 分组来源：自动扫描（单参考默认）/ `--dup-groups` 文件 / pan-loci
+/// 内联分组（pangenome）/ 关闭（`--no-dup-groups`）/ 无。
 enum Grouping<'a> {
     None,
+    Off,
+    Auto,
     File(&'a Path),
     Inline(&'a [reseq_graph::dupscan::DupGroup]),
 }
@@ -859,7 +862,71 @@ fn run_target_phase(
     let groups_opt: Option<Vec<reseq_graph::dupscan::DupGroup>> = match grouping {
         Grouping::File(path) => Some(reseq_graph::dupscan::read_groups(path)?),
         Grouping::Inline(gs) => Some(gs.to_vec()),
-        Grouping::None => None,
+        Grouping::None | Grouping::Off => None,
+        Grouping::Auto => {
+            let t_dup = Instant::now();
+            let sim = reseq_graph::dupscan::DupParams::default();
+            let (groups, st) = if cfg.dup_backend == "jcvi" {
+                let python = if cfg.dup_jcvi_python.is_empty() {
+                    std::env::var("RESEQ2GENE_JCVI_PYTHON")
+                        .ok()
+                        .or_else(|| std::env::var("RESEQ2GENE_PYTHON").ok())
+                        .unwrap_or_else(|| "python3".into())
+                } else {
+                    cfg.dup_jcvi_python.clone()
+                };
+                let jp = reseq_graph::dupjcvi::JcviParams {
+                    python,
+                    sim: sim.clone(),
+                    threads: cfg.cpu.max(1),
+                    ..Default::default()
+                };
+                reseq_graph::dupjcvi::scan_jcvi(refs, &cds, &jp)?
+            } else {
+                reseq_graph::dupscan::scan(refs, &cds, &sim)
+            };
+            let mut dropped = 0usize;
+            let groups =
+                reseq_graph::dupscan::resolve_members_to_genes(gff_path, &groups, &mut dropped)?;
+            if groups.is_empty() {
+                eprintln!(
+                    "[reseq2gene] dup-groups: 自动分组（{}）0 组（无重复，按无分组路径）",
+                    cfg.dup_backend
+                );
+                None
+            } else {
+                let path =
+                    std::path::PathBuf::from(format!("{}.dup_groups.tsv", cfg.output.display()));
+                reseq_graph::dupscan::write_groups(&path, &groups)?;
+                let tandem = groups
+                    .iter()
+                    .filter(|g| g.class == reseq_graph::dupscan::DupClass::Tandem)
+                    .count();
+                let jcvi_note = if cfg.dup_backend == "jcvi" {
+                    format!(
+                        "，jcvi 家族 {}（回映射失败 {}）",
+                        st.jcvi_families, st.jcvi_unknown_ids
+                    )
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "[reseq2gene] dup-groups: 自动分组（{}）{} 基因，{} 条边 → {} 组（tandem {} / proximal {}），成员 {}，transcript→gene 丢弃 {}{}；{:.2}s → {}",
+                    cfg.dup_backend,
+                    st.genes,
+                    st.edges,
+                    groups.len(),
+                    tandem,
+                    groups.len() - tandem,
+                    groups.iter().map(|g| g.members.len()).sum::<usize>(),
+                    dropped,
+                    jcvi_note,
+                    t_dup.elapsed().as_secs_f64(),
+                    path.display()
+                );
+                Some(groups)
+            }
+        }
     };
     tm = Instant::now();
     let (regions, mut dup_ann) = match groups_opt.as_deref() {
@@ -1250,8 +1317,18 @@ fn run_ploidy_single(
     let (nrow, nrec) = ploidy::write_ploidy_tsv(&tsv, &names, &res.regions, &recalls, &pp)?;
     let cnt = |v: Verdict| recalls.iter().filter(|r| r.verdict == v).count();
     let ngenes: usize = res.regions.iter().map(|r| r.def.genes.len()).sum();
-    let rmin = res.regions.iter().map(|r| r.def.genes.len()).min().unwrap_or(0);
-    let rmax = res.regions.iter().map(|r| r.def.genes.len()).max().unwrap_or(0);
+    let rmin = res
+        .regions
+        .iter()
+        .map(|r| r.def.genes.len())
+        .min()
+        .unwrap_or(0);
+    let rmax = res
+        .regions
+        .iter()
+        .map(|r| r.def.genes.len())
+        .max()
+        .unwrap_or(0);
     eprintln!(
         "[reseq2gene] ploidy: P={} λ̂={:.1}｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}（表 {} 行）",
         cfg.ploidy,
@@ -1520,7 +1597,11 @@ fn run_pan_assembly(
                 tm_ref0.elapsed().as_secs_f64()
             );
         }
-        let groups = reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name);
+        let groups = if cfg.no_dup_groups {
+            Vec::new()
+        } else {
+            reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name)
+        };
         let grouping = if groups.is_empty() {
             Grouping::None
         } else {
@@ -1837,7 +1918,11 @@ fn run_pan_assembly(
                 unitigs.len()
             );
             let refs = target::read_reference(&sp.genome)?;
-            let groups = reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name);
+            let groups = if cfg.no_dup_groups {
+                Vec::new()
+            } else {
+                reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name)
+            };
             let grouping = if groups.is_empty() {
                 Grouping::None
             } else {
@@ -1969,7 +2054,8 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         let refs = target::read_reference(ref_path)?;
         let grouping = match &cfg.dup_groups {
             Some(p) => Grouping::File(p.as_path()),
-            None => Grouping::None,
+            None if cfg.no_dup_groups => Grouping::Off,
+            None => Grouping::Auto,
         };
         let (res, tp) = run_target_phase(
             &cfg,

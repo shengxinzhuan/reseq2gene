@@ -1,20 +1,32 @@
-# 串联/邻近重复基因：dupscan + --dup-groups
+# 串联/邻近重复基因：dupscan（默认自动）
 
 > ← 返回 [README](../README.md) · 英文版：[en/dup.md](en/dup.md)
 
 参考注释中位置相近的近同拷贝（例如串联三拷贝，或紧邻其母基因的一个复制
 基因）会干扰逐位点的独立投票：两个拷贝的锚点证据几乎相同，同一位点会收到
 两种“同样正确”的碱基；多数投票无法通过，碱基被判为 N，假杂合位点数量陡增，
-等位清理还可能把真正的旁系同源拷贝当作冗余序列删除。`dupscan` +
-`--dup-groups` 的做法是**先归并、联合招募、完成后再回填**：
+等位清理还可能把真正的旁系同源拷贝当作冗余序列删除。**`assembly` 默认自动做
+dup 分组**（单参考直接自动扫描；pan/phase 的每画布分组来自 panloci），做法是
+**先归并、联合招募、完成后再回填**：
 
 ```bash
-reseq2gene dupscan --ref ref.fa --gff ref.gff3 -o groups.tsv
-reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
-    --dup-groups groups.tsv -o out
+# 默认：自动分组（internal 后端），写 out.dup_groups.tsv 与 manifest dup 列
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 -o out
+
+# 后端选择（唯一要选的）：外部共线性后端 jcvi
+reseq2gene assembly ... --dup-backend jcvi \
+    --jcvi-python $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python -o out
 ```
 
-- **dupscan**（内部后端，结果确定、不依赖外部工具）：把 GFF 的 CDS 按基因
+- **后端与开关**：默认 `internal`（本仓 Rust 实现，秒级，只比“同染色体 + 邻近
+  窗口”内的基因）；`--dup-backend jcvi` 改用外部共线性证据，需
+  `--jcvi-python` 或 `RESEQ2GENE_JCVI_PYTHON` / `RESEQ2GENE_PYTHON` 回退；
+  pan 的每画布分组由 `panloci` 生成，后端在 `panloci --dup-backend` 上选。
+  `--dup-groups FILE` 直接读显式分组表（覆盖自动扫描）；`--no-dup-groups`
+  关闭自动分组、回到旧默认路径（逐字节等价，双轨守卫钉死）；0 组时不写
+  `out.dup_groups.tsv`、不追加 manifest 四列与 JSON 键。单独跑
+  `reseq2gene dupscan --ref ... --gff ... -o groups.tsv` 仍可用于出表与参数调优。
+- **算法（dupscan，内部后端，结果确定、不依赖外部工具）**：把 GFF 的 CDS 按基因
   聚合 → 构建 canonical DNA k-mer（默认 17，可容忍 2–3% 分歧）的 bottom-32
   MinHash 签名 → 只在“同一染色体 + 邻近窗口（10 个基因 / 500 kb）”内两两比较
   Jaccard 相似度 → 以连通分量为一个重复基因群（gang）；成员间间隙 ≤ 50 kb 记为
@@ -38,10 +50,11 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
   ≈0；λ 未知时输出 `-`）。
 
 实测（匿名代号 Ref-A 的真实参考，386 Mb / 27,381 个基因，同一份 PE150 数据，
-`--cpu 64` 全功能）：dupscan 耗时 **1.5 s / 524 MB**，检出 **368 个重复基因群
-（tandem 317 / proximal 51），涉及 795 个基因（3.0%）**。开启 `--dup-groups`
-后总耗时 **15 min 28 s / 43.2 GB**（默认路径守护运行 16 min 07 s，12 项冻结
-md5 **全部一致 ✓**）：region 7,060 → 6,811（吸收邻近区域 67 个），定位数
+`--cpu 64` 全功能；以下 A/B 在默认化之前测量，基线 = 不带分组、现用
+`--no-dup-groups` 复现，internal = 现在的默认）：dupscan 耗时 **1.5 s /
+524 MB**，检出 **368 个重复基因群（tandem 317 / proximal 51），涉及 795 个
+基因（3.0%）**。开启分组后总耗时 **15 min 28 s / 43.2 GB**（无分组基线
+16 min 07 s，12 项冻结 md5 **全部一致 ✓**）：region 7,060 → 6,811（吸收邻近区域 67 个），定位数
 **+17,512**（近同拷贝区域不再因跨拷贝歧义而丢失锚点），覆盖总量 **+2.51 Mb**；
 成员基因 `full` 467 → **586**，`missing` 28 → **15**，覆盖合计 **+84,815 bp
 （+5.3%）**，回填为 **359 个成员借入 140,216 bp 共识**（`dup_share=shared`）。
@@ -56,16 +69,25 @@ md5 **全部一致 ✓**）：region 7,060 → 6,811（吸收邻近区域 67 个
 方向是基于拷贝私有 k-mer 的起源归属；豁免机制的语义由单元测试与合成端到端
 测试固定，在拷贝间距小、contig 长的物种上能够生效。
 
-## 可选 jcvi 后端（`--backend jcvi`）
+**默认化后的守卫 A/B**（Ref-A 守卫数据，`--no-spliced` 轨，27,381 基因）：
+无分组 `full` 20,188 / `partial` 5,089 / `missing` 2,104 → 默认自动分组
+`full` 20,284 / `partial` 5,006 / `missing` 2,091；manifest 的 `dup_share`
+为 direct 421 / shared 359 / none 15，自动分组表 368 组覆盖 795 个基因。
+
+## jcvi 后端（`--dup-backend jcvi`）
 
 内部后端只比较“同一染色体 + 邻近窗口”内的基因；分歧更大或窗口外的旁系扩张
 可以改用外部共线性证据（需要单独的环境 `environment-jcvi.yml`：jcvi + LAST）：
 
 ```bash
 conda env create -f environment-jcvi.yml
+# assembly 直接选后端：
+reseq2gene assembly ... --dup-backend jcvi \
+    --jcvi-python $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python -o out
+# 或单独出表再显式喂给 assembly（覆盖自动分组）：
 reseq2gene dupscan --ref ref.fa --gff ref.gff3 -o groups.tsv \
     --backend jcvi --jcvi-python $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python
-reseq2gene assembly ... --dup-groups groups.tsv -o out     # 下游用法不变
+reseq2gene assembly ... --dup-groups groups.tsv -o out
 ```
 
 分工如下：LAST 做 CDS 全对全比对（与 jcvi ortholog 相同的参数，但**不**启用其
@@ -84,8 +106,8 @@ bp**，`full` 4,425 → 5,022、`missing` 69 → 27，回填为 **1,723 个成�
 759,834 bp 共识**（内部后端对应 359 / 140,216），剂量中位 1.35。值得注意的是：
 **内部成员集（795）是 jcvi 成员集（5,346）的严格子集**；jcvi 额外纳入的
 4,551 个基因在覆盖指标上没有退化，但它们之间的误合并无法仅凭参考验证。因此
-定位是：**internal 是严格的默认选项，jcvi 是高召回选项**；两者输出同一格式，
-可以互相替换、对照。
+定位是：**internal 是严格的默认后端，jcvi 是高召回后端**；两者输出同一格式，
+可以互相替换、对照（pan 下后端在 `panloci --dup-backend` 选）。
 
 三版伪基因组的下游全集评测（ANNEVO + BUSCO 三路对比）见 [bench.md](bench.md)
 「dup 分组全集评测」：**有方向性的收益，无假重复副作用**。

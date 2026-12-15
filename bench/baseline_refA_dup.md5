@@ -1,0 +1,13 @@
+cdffb8359dff827be147a19065f6b485  out.target_pseudo.fa
+0c1d14ae9e897dd7dc9f3d166a1c0d0e  out.target_pseudo.gff3
+0f879a87223a67563ba191794d3c90c0  out.target_gene_manifest.tsv
+964f7b5153246411f977c69eeb68afd1  out.target_alleles.tsv
+f03360af917a3ec70576e65b6bf9771c  out.target_placements.tsv
+059c7c101c44328163348222478779db  out.target_het.tsv
+7a08da9a9006bb3360d9498e4b82cb36  out.target_purged.fa
+dbc3966ce03ee15e2b5657d9fbef283f  out.target_pseudo_alt.fa
+48ec68e1dd8f41459c089e7da237bc38  out.contigs.fa
+5414965266bec05a12db618e4a22780e  out.scaffolds.fa
+6d4eca9cae7c1dbe1b4719c84871553c  out.target_regions.fa
+f76fc3d859d8b0a4782fe71812bfe87d  out.target_genes.fa
+4c8dc843ba0885e8fca8aee8affc4f58  out.dup_groups.tsv

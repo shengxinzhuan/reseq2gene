@@ -1,4 +1,4 @@
-# Tandem / proximal duplicates: dupscan + --dup-groups
+# Tandem / proximal duplicates: dupscan (automatic by default)
 
 > ← Back to [README.en.md](../../README.en.md) · 中文版：[docs/dup.md](../dup.md)
 
@@ -7,17 +7,34 @@ example a tandem triplet, or a duplicated gene right next to its parent) can
 interfere with independent per-locus voting: both copies carry almost the same
 anchor evidence, a site receives two "equally correct" bases, majority voting
 fails and fills N, spurious heterozygous sites surge, and allele purging may
-mistake genuine paralogs for redundant sequences and remove them. `dupscan` +
-`--dup-groups` solves this by **merging first, recruiting jointly, and filling
-back at the end**:
+mistake genuine paralogs for redundant sequences and remove them. **`assembly`
+groups duplicates automatically by default** (single-reference runs scan
+directly; pan/phase per-canvas groups come from panloci), with the same
+strategy: **merging first, recruiting jointly, and filling back at the end**:
 
 ```bash
-reseq2gene dupscan --ref ref.fa --gff ref.gff3 -o groups.tsv
-reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
-    --dup-groups groups.tsv -o out
+# default: automatic grouping (internal backend), writes out.dup_groups.tsv + manifest dup columns
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 -o out
+
+# the one choice: switch to the external collinearity backend
+reseq2gene assembly ... --dup-backend jcvi \
+    --jcvi-python $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python -o out
 ```
 
-- **dupscan** (internal backend, deterministic, no external tools): groups GFF
+- **Backend and switches**: default `internal` (native Rust, seconds, compares
+  only within "same chromosome + proximity window"); `--dup-backend jcvi`
+  switches to external collinearity evidence and needs `--jcvi-python` or the
+  `RESEQ2GENE_JCVI_PYTHON` / `RESEQ2GENE_PYTHON` fallback. Pan per-canvas
+  groups are produced by `panloci`; choose its backend with
+  `panloci --dup-backend`. `--dup-groups FILE` feeds an explicit grouping table
+  (overriding the automatic scan); `--no-dup-groups` turns automatic grouping
+  off and returns to the old default path (byte-identical, pinned by
+  dual-track guards). With 0 groups no `out.dup_groups.tsv` is written and no
+  manifest columns / JSON keys are added. The standalone
+  `reseq2gene dupscan --ref ... --gff ... -o groups.tsv` remains available for
+  tables and parameter tuning.
+- **Algorithm (dupscan, internal backend, deterministic, no external tools)**:
+  groups GFF
   CDS by gene → builds bottom-32 MinHash signatures over canonical DNA k-mers
   (default 17, tolerating 2–3% divergence) → compares Jaccard similarity only
   within a "same chromosome + proximity window (10 genes / 500 kb)" → each
@@ -50,10 +67,12 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz --ref ref.fa --gff ref.gff3 \
   copy; `-` when λ is unknown).
 
 Measured (real reference under the anonymized codename Ref-A, 386 Mb / 27,381
-genes, same PE150 data, `--cpu 64`, all features): dupscan takes **1.5 s /
+genes, same PE150 data, `--cpu 64`, all features; the A/B below was measured
+before default-on: the baseline = no grouping, reproducible today with
+`--no-dup-groups`, and internal = the current default): dupscan takes **1.5 s /
 524 MB** and finds **368 duplicate gene groups (tandem 317 / proximal 51)
-covering 795 genes (3.0%)**. With `--dup-groups` the total run is **15 min 28 s
-/ 43.2 GB** (default-path guard run: 16 min 07 s, all 12 frozen md5s
+covering 795 genes (3.0%)**. With grouping the total run is **15 min 28 s /
+43.2 GB** (no-grouping baseline: 16 min 07 s, all 12 frozen md5s
 **identical ✓**): regions 7,060 → 6,811 (67 neighbouring regions absorbed),
 placements **+17,512** (near-identical copy regions no longer lose anchors to
 cross-copy ambiguity), total coverage **+2.51 Mb**; member genes: `full` 467 →
@@ -77,7 +96,13 @@ origin attribution. The exemption's semantics are pinned by unit tests and a
 synthetic end-to-end test, and it takes effect in species where copy spacing
 is small relative to contig length.
 
-## Optional jcvi backend (`--backend jcvi`)
+**Post-default guard A/B** (Ref-A guard data, `--no-spliced` track, 27,381
+genes): no grouping `full` 20,188 / `partial` 5,089 / `missing` 2,104 →
+default automatic grouping `full` 20,284 / `partial` 5,006 / `missing` 2,091;
+manifest `dup_share`: direct 421 / shared 359 / none 15; the automatic table
+has 368 groups covering 795 genes.
+
+## jcvi backend (`--dup-backend jcvi`)
 
 The internal backend compares only genes within "same chromosome + proximity
 window"; more divergent or out-of-window paralogous expansions can use
@@ -86,9 +111,13 @@ external collinearity evidence (requires the separate environment
 
 ```bash
 conda env create -f environment-jcvi.yml
+# switch the backend in assembly directly:
+reseq2gene assembly ... --dup-backend jcvi \
+    --jcvi-python $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python -o out
+# or scan separately and feed the table explicitly (overrides the automatic scan):
 reseq2gene dupscan --ref ref.fa --gff ref.gff3 -o groups.tsv \
     --backend jcvi --jcvi-python $CONDA_PREFIX/envs/reseq2gene-jcvi/bin/python
-reseq2gene assembly ... --dup-groups groups.tsv -o out     # downstream unchanged
+reseq2gene assembly ... --dup-groups groups.tsv -o out
 ```
 
 Division of labour: LAST performs the CDS all-vs-all alignment (same parameters
@@ -113,9 +142,9 @@ for 1,723 members** (internal backend: 359 / 140,216), dosage median 1.35.
 Notably, **the internal member set (795) is a strict subset of the jcvi member
 set (5,346)**; the 4,551 extra genes jcvi includes show no coverage regression,
 but false merges among them cannot be verified from the reference alone. The
-positioning is therefore: **internal is the strict default, jcvi the
-high-recall option**; both emit the same format and are interchangeable for
-comparison.
+positioning is therefore: **internal is the strict default backend, jcvi the
+high-recall backend**; both emit the same format and are interchangeable for
+comparison (in pan mode the backend is chosen on `panloci --dup-backend`).
 
 The downstream full evaluation of the three pseudo-genomes (ANNEVO + BUSCO
 across all three runs) is in [bench.md](bench.md), "Full evaluation of dup

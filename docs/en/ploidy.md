@@ -8,7 +8,7 @@ The default pipeline assumes diploidy. Given a declared ploidy `P` (3–16; e.g.
 autotetraploids, synthetic polyploids), `--ploidy` performs **per-region allele
 recall** under `P` — a "region" is the interval formed at assembly time by
 merging adjacent genes whose flanked intervals overlap (in this batch, 28,133
-genes merged into 6,621 regions, 1–58 genes each, median 2): a region can yield
+genes merged into 6,465 regions, 1–58 genes each, median 2): a region can yield
 multiple distinguishable allele copies plus per-copy dosage readings, but it
 **never over-claims** — k-mer evidence
 can prove "how many copies this locus has and how many copies each
@@ -139,21 +139,22 @@ per-canvas JSONs get no top2 keys. Single-reference JSONs append
 copies.
 
 Real-batch measurements (Ref-A reference, `--ploidy 4` (representative view
-on by default), other flags as the full-feature batch runs; 28,133 genes merged
-into 6,621 regions under the flank rule). Every region first gets a verdict in
+and automatic dup grouping on by default), other flags as the full-feature
+batch runs; 28,133 genes merged
+into 6,465 regions under the flank rule). Every region first gets a verdict in
 the main `ploidy.tsv`; the representative view turns only trustworthy results
 into sequences:
 
 | Batch | Regions examined | Both alleles recovered (paired) | Copies all identical (homozygous, one sequence only) | Some copies missing | No evidence at all | Contradictory readings, no verdict |
 |---|---:|---:|---:|---:|---:|---:|
-| Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 6,621 | 1,193 (18.0%) | 195 (2.9%) | 891 | 630 | 3,712 |
-| Parent sample (diploid; P=4 calibration control) | 6,621 | 230 (3.5%) | 1,063 (16.1%) | 650 | 421 | 4,257 |
+| Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 6,465 | 1,160 (17.9%) | 182 (2.8%) | 869 | 614 | 3,640 |
+| Parent sample (diploid; P=4 calibration control) | 6,465 | 225 (3.5%) | 1,040 (16.1%) | 642 | 402 | 4,156 |
 
 - **Counting your allele pairs**: read the `verdict` column of `ploidy.tsv`.
   "Paired" (`recalled`) regions have one sequence each in `sub1.fa` /
-  `sub2.fa` — mixed pool: 1,193 records in sub1.fa and 1,193 in sub2.fa (one
-  per pair per side), parent batch: 230 each. Those paired regions cover
-  **2,938 genes** (mixed pool) / **464** (parent batch) — the same genes are
+  `sub2.fa` — mixed pool: 1,160 records in sub1.fa and 1,160 in sub2.fa (one
+  per pair per side), parent batch: 225 each. Those paired regions cover
+  **2,911 genes** (mixed pool) / **461** (parent batch) — the same genes are
   represented in both sub1 and sub2 by one allele sequence per region, rather
   than genes being split between the two files; "homozygous" (`collapsed`)
   regions have identical copies and yield one consensus, never a sub
@@ -166,7 +167,7 @@ into sequences:
   approach four and the paired share rises.
 - **How to check that these numbers are trustworthy** (technical detail for
   review): among paired loci, sub1's column-wise distance to the reference is
-  strictly smaller than sub2's in all cases (1,192/1,192 mixed pool, 230/230
+  strictly smaller than sub2's in all cases (1,159/1,159 mixed pool, 225/225
   parent batch); the only tie is one mixed-pool locus, oriented by index and
   flagged `sub_tie=1`; both top2 tables reconcile with the main table row by
   row, and main artifacts are byte-identical to the runs without `--ploidy`.
@@ -184,4 +185,10 @@ already separated were called wrong. Note also that automatic coverage-peak
 estimation can fail on mixed pools: this pool was assigned λ=2 (single-parent
 batch λ=16) with a 7.76 Gb genome-size estimate (the reference is ~386 Mb).
 Check the coverage peak and assembly fragmentation before interpreting a mixed
-pool; for repeat arrays, run `dupscan` + `--dup-groups` first.
+pool; repeat arrays are merged first by the default automatic dup grouping
+(`--dup-backend jcvi` switches to the external collinearity backend). The
+measured effect of default dup grouping is modest (mixed pool recalled
+1,193→1,160, ambig 3,712→3,640; parent batch recalled 230→225, ambig
+4,257→4,156; old values from the no-grouping A/B) — evidence fragmentation,
+not repeat mixing, remains the main cause, which is what the next step
+(per-gene calling + dup-member evidence assignment) targets.

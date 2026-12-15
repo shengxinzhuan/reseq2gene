@@ -63,8 +63,8 @@ and the `status` column tells you what you got —
 - `partial` (incomplete): some sequence recovered, but below 90%;
 - `missing` (not recovered): no sample sequence at all.
 
-In one real run (28,133 genes): 24,837 complete (88.3%), 2,334 incomplete
-(8.3%), 962 not recovered (3.4%). `target_summary.json` also aggregates the
+In one real run (28,133 genes, default automatic dup grouping on): 24,926
+complete (88.6%), 2,255 incomplete (8.0%), 952 not recovered (3.4%). `target_summary.json` also aggregates the
 three counts. The same row tells you how much was covered (`covered_bp` /
 `covered_frac`), how similar it is to the reference (`identity`), how many
 contigs landed there (`placements`), and whether they came from DNA, protein,
@@ -90,7 +90,10 @@ Common options:
 | `--pseudo-pad INT` | leading/trailing N length on pseudo-chromosomes, default 1000 |
 | `--alt-pseudo` | additionally output a second (alt-allele) pseudo-genome |
 | `--allele-pair-budget INT` | allele-purge fuse (opt-in, default 0 = unlimited, byte-identical to the legacy behavior): when a single region's allele-pair scan exceeds the budget, that region's allele calling is abandoned and every placement is kept (keep rather than delete); 10000000 is recommended for million-copy tandem-array canvases |
-| `--dup-groups TSV` | tandem/proximal duplicate-gene groups (from `dupscan`): merge each group into one consensus domain, then pile back |
+| `--dup-backend S` | dup-grouping backend: `internal` (default, native, seconds) or `jcvi` (external collinearity environment) |
+| `--jcvi-python P` | jcvi-backend interpreter (empty = env fallback to `python3`) |
+| `--no-dup-groups` | turn default automatic dup grouping off (old default path, byte-identical) |
+| `--dup-groups TSV` | override the automatic scan with explicit groups (from `dupscan`): merge each group into one consensus domain, then pile back |
 
 `--contigs FASTA` skips rebuilding contigs and re-runs gene-region extraction
 on an existing `out.contigs.fa`; `--links TSV` restores paired-end (PE)

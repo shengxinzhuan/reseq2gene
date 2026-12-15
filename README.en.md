@@ -121,12 +121,11 @@ Basic usage:
 
 ```bash
 # paired-end reads: assemble, place, and output gene-region sequences + pseudo-genome
+# (duplicate-gene grouping runs automatically by default: internal backend;
+#  --dup-backend jcvi switches backend, --no-dup-groups turns it off,
+#  --dup-groups FILE overrides)
 reseq2gene assembly reads_R1.fq.gz reads_R2.fq.gz \
     --ref near_species.fa --gff near_species.gff3 -o out
-
-# optional: group tandem/proximal duplicate genes for `assembly --dup-groups`
-reseq2gene dupscan --ref near_species.fa --gff near_species.gff3 -o groups.tsv
-reseq2gene assembly ... --dup-groups groups.tsv -o out
 
 # optional: gene-structure prediction
 reseq2gene predict out --ref-gff near_species.gff3
@@ -139,7 +138,8 @@ With `-o out` (an output prefix), the main outputs are:
 | `out.target_genes.fa` | the sample sequence for each reference gene |
 | `out.target_pseudo.fa` | pseudo-genome with sample sequences filled in at reference coordinates |
 | `out.target_placements.tsv` | per-contig placement details: region, orientation, anchor count, source |
-| `out.target_gene_manifest.tsv` | per-gene coverage status and sequence source |
+| `out.target_gene_manifest.tsv` | per-gene coverage status and sequence source (plus dup-grouping columns) |
+| `out.dup_groups.tsv` | default automatic dup-grouping detail (not written when `--dup-groups` is given) |
 
 The full output list and parameters are in [docs/en/assembly.md](docs/en/assembly.md);
 installation details are in [docs/en/install.md](docs/en/install.md).
@@ -160,15 +160,16 @@ After a run, two files tell you how well it went:
 
 Note that polyploid calling works per **reference region**, not per gene:
 adjacent genes whose flanked intervals overlap are merged into one region (in
-this batch, 28,133 genes became 6,621 regions, 1–58 genes each, median 2);
+this batch, 28,133 genes became 6,465 regions, 1–58 genes each, median 2);
 gene-level results are still written one row per gene.
 
-In one real run: 24,837 genes complete (88.3%), 2,334 incomplete (8.3%), 962
-not recovered (3.4%); among the 6,621 regions, 1,193 paired (18.0%) — so
-`sub1.fa` and `sub2.fa` each hold 1,193 sequences (covering 2,938 genes, the same
-set on both sides) — 195 homozygous, 891 with missing copies, 630 without
-evidence, 3,712 inconsistent. For row-by-row guidance see [docs/en/assembly.md](docs/en/assembly.md),
-"How to read the results", and [docs/en/ploidy.md](docs/en/ploidy.md).
+In one real run (default automatic dup grouping on): 24,926 genes complete
+(88.6%), 2,255 incomplete (8.0%), 952 not recovered (3.4%); among the 6,465
+regions, 1,160 paired (17.9%) — so `sub1.fa` and `sub2.fa` each hold 1,160
+sequences (covering 2,911 genes, the same set on both sides) — 182 homozygous,
+869 with missing copies, 614 without evidence, 3,640 inconsistent. For
+row-by-row guidance see [docs/en/assembly.md](docs/en/assembly.md), "How to read
+the results", and [docs/en/ploidy.md](docs/en/ploidy.md).
 
 About `predict`: it is optional and not the default recommendation. With a
 GPU, hand `target_pseudo.fa` directly to ANNEVO / Helixer / Tiberius; if
@@ -186,7 +187,7 @@ paired one-to-one with the English mirror.
 |---|---|---|---|
 | Installation | conda pins every dependency version; output is a single executable | — | [docs/en/install.md](docs/en/install.md) |
 | assembly pipeline | assemble contigs from reads, then place them on reference gene regions; output gene-region sequences and pseudo-genome | main line; all three channels on by default | [docs/en/assembly.md](docs/en/assembly.md) |
-| dupscan / `--dup-groups` | group tandem/proximal duplicate genes within the annotation so copies do not interfere during placement | optional pre-step | [docs/en/dup.md](docs/en/dup.md) |
+| Duplicate grouping (dupscan) | group tandem/proximal duplicate genes within the annotation so copies do not interfere during placement | on by default (internal); `--dup-backend jcvi` switches backend, `--no-dup-groups` turns it off | [docs/en/dup.md](docs/en/dup.md) |
 | Pangenome mode | use multiple reference canvases jointly (panorth / panloci / `--species`), with optional canvas pruning | optional | [docs/en/pan.md](docs/en/pan.md) |
 | F1 sub-genome phasing | `--phase` assigns each contig exclusively to one candidate parental canvas and outputs per-lineage sequence sets; mutually exclusive with `--ploidy` | optional | [docs/en/phase.md](docs/en/phase.md) |
 | Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; it outputs the most divergent pair per region by default (sub1/sub2), with `--ploidy-all` for full allele sequences | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
@@ -208,15 +209,16 @@ paired one-to-one with the English mirror.
 - Only CDS is trained/predicted; UTRs are not predicted. Without RNA-seq,
   splice sites are determined by the training set and the sequence itself.
 - Low-complexity and tandem-repeat regions lack region-unique k-mers and may
-  fail to anchor or be conservatively skipped; `dupscan` + `--dup-groups`
-  mitigates tandem/proximal copies detectable from the annotation (the
-  internal backend stays within the proximity window; more divergent or
-  out-of-window families can use the `--backend jcvi` collinearity backend).
-  Within a duplicate gene group, the consensus of the best-covered member is
-  copied to less covered members (N positions only); real differences between
-  copies cannot be resolved from short reads and are flagged
-  `dup_share=shared` in the manifest. `dup_dosage` is a placement-coverage/λ
-  hint without GC or composition correction; it is not a CNV call.
+  fail to anchor or be conservatively skipped; the default automatic dup
+  grouping mitigates tandem/proximal copies detectable from the annotation
+  (the internal backend stays within the proximity window; more divergent or
+  out-of-window families can switch to the collinearity backend with
+  `--dup-backend jcvi`). Within a duplicate gene group, the consensus of the
+  best-covered member is copied to less covered members (N positions only);
+  real differences between copies cannot be resolved from short reads and are
+  flagged `dup_share=shared` in the manifest. `dup_dosage` is a
+  placement-coverage/λ hint without GC or composition correction; it is not a
+  CNV call.
 - Large-scale rearrangements or inversions between sample and reference are
   not modeled: contigs are only placed at the corresponding reference
   position.

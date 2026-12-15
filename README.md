@@ -94,12 +94,10 @@ reseq2gene --help
 
 ```bash
 # 双端 reads：组装、定位，输出基因区序列与伪基因组
+# （重复基因分组默认自动做：internal 后端；--dup-backend jcvi 换外部后端，
+#   --no-dup-groups 关闭，--dup-groups FILE 显式覆盖）
 reseq2gene assembly reads_R1.fq.gz reads_R2.fq.gz \
     --ref near_species.fa --gff near_species.gff3 -o out
-
-# 可选：串联/邻近重复基因分组，产物供 assembly --dup-groups 使用
-reseq2gene dupscan --ref near_species.fa --gff near_species.gff3 -o groups.tsv
-reseq2gene assembly ... --dup-groups groups.tsv -o out
 
 # 可选：基因结构预测
 reseq2gene predict out --ref-gff near_species.gff3
@@ -112,7 +110,8 @@ reseq2gene predict out --ref-gff near_species.gff3
 | `out.target_genes.fa` | 每个参考基因对应的样本序列 |
 | `out.target_pseudo.fa` | 按参考坐标填入样本序列的伪基因组 |
 | `out.target_placements.tsv` | 每条 contig 的定位明细：区域、朝向、锚点数、来源 |
-| `out.target_gene_manifest.tsv` | 每个基因的覆盖状态与序列来源 |
+| `out.target_gene_manifest.tsv` | 每个基因的覆盖状态与序列来源（含 dup 分组列） |
+| `out.dup_groups.tsv` | 默认自动 dup 分组的明细（`--dup-groups` 显式给定时不写） |
 
 其余产物与参数说明见 [docs/assembly.md](docs/assembly.md)；安装细节见
 [docs/install.md](docs/install.md)。
@@ -130,14 +129,15 @@ reseq2gene predict out --ref-gff near_species.gff3
   序列时加 `--ploidy-all`，才会额外写 `ploidy_alleles.fa`。
 
 注意多倍体判定的单位是**参考区域**而不是单个基因：位置相邻、加上两侧 flank
-后重叠的基因会合并成一个区域（本批 28,133 个基因合并成 6,621 个区域，每区
+后重叠的基因会合并成一个区域（本批 28,133 个基因合并成 6,465 个区域，每区
 1–58 个基因、中位 2 个），基因级结果仍按每个基因一行输出。
 
-拿一次真实运行举例：基因里完整的 24,837 个（88.3%）、不全的 2,334 个
-（8.3%）、没拿到的 962 个（3.4%）；6,621 个区域里成对的 1,193 个（18.0%）
-——于是 `sub1.fa` 和 `sub2.fa` 各有 1,193 条序列（这些区域覆盖 2,938 个基因，两边是同一批）——纯合的 195 个、缺份的
-891 个、没证据的 630 个、对不上的 3,712 个。怎么逐档核对见 [docs/assembly.md](docs/assembly.md)「结果
-怎么读」与 [docs/ploidy.md](docs/ploidy.md)。
+拿一次真实运行举例（默认自动 dup 分组开启）：基因里完整的 24,926 个
+（88.6%）、不全的 2,255 个（8.0%）、没拿到的 952 个（3.4%）；6,465 个区域里
+成对的 1,160 个（17.9%）——于是 `sub1.fa` 和 `sub2.fa` 各有 1,160 条序列（这些
+区域覆盖 2,911 个基因，两边是同一批）——纯合的 182 个、缺份的 869 个、没证据
+的 614 个、对不上的 3,640 个。怎么逐档核对见 [docs/assembly.md](docs/assembly.md)
+「结果怎么读」与 [docs/ploidy.md](docs/ploidy.md)。
 
 关于 `predict`：该步骤可选，也不是默认推荐的首选。有 GPU 时可直接把
 `target_pseudo.fa` 交给 ANNEVO / Helixer / Tiberius；只需要快、不要求精确结构
@@ -154,7 +154,7 @@ reseq2gene predict out --ref-gff near_species.gff3
 |---|---|---|---|
 | 安装 | conda 固定全部依赖版本，产物为单个可执行文件 | — | [docs/install.md](docs/install.md) |
 | assembly 主流程 | 从 reads 组装 contig，再定位到参考基因区，输出基因区序列与伪基因组 | 主线；三通道默认全开 | [docs/assembly.md](docs/assembly.md) |
-| dupscan / `--dup-groups` | 注释内串联/邻近重复基因分组，避免重复拷贝在定位时相互干扰 | 可选前置 | [docs/dup.md](docs/dup.md) |
+| 重复基因分组（dupscan） | 注释内串联/邻近重复基因分组，避免重复拷贝在定位时相互干扰 | 默认自动开启（internal）；`--dup-backend jcvi` 换后端，`--no-dup-groups` 关闭 | [docs/dup.md](docs/dup.md) |
 | 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布 | 可选 | [docs/pan.md](docs/pan.md) |
 | F1 亚基因组分相 | `--phase` 在候选亲本画布间为每条 contig 做互斥归属，按谱系输出各套序列；与 `--ploidy` 互斥 | 可选 | [docs/phase.md](docs/phase.md) |
 | 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量，默认输出每区域差异最大的一对（sub1/sub2）；`--ploidy-all` 才写全量等位序列 | 可选 | [docs/ploidy.md](docs/ploidy.md) |
@@ -173,12 +173,12 @@ reseq2gene predict out --ref-gff near_species.gff3
 - 只训练/预测 CDS，不预测 UTR；没有 RNA-seq 时，剪接位点由训练集与序列本身
   决定。
 - 低复杂度区和串联重复区缺少区内唯一 k-mer，可能无法锚定或被保守地跳过；
-  `dupscan` + `--dup-groups` 可缓解注释内可检出的串联/邻近拷贝（内部后端限于
-  邻近窗口，更高分歧或窗口外的家族可加 `--backend jcvi` 共线性后端）。重复
-  基因群中，覆盖充分的成员共识会填补到覆盖不足的成员（仅填 N 位点）；拷贝间
-  真实存在的序列差异无法从短 reads 中区分，manifest 以 `dup_share=shared`
-  标记。`dup_dosage` 是依据定位覆盖与 λ 的提示值，未做 GC/组成校正，不能当作
-  CNV 调用。
+  默认的 dup 自动分组可缓解注释内可检出的串联/邻近拷贝（internal 后端限于
+  邻近窗口，更高分歧或窗口外的家族可 `--dup-backend jcvi` 换共线性后端）。
+  重复基因群中，覆盖充分的成员共识会填补到覆盖不足的成员（仅填 N 位点）；
+  拷贝间真实存在的序列差异无法从短 reads 中区分，manifest 以
+  `dup_share=shared` 标记。`dup_dosage` 是依据定位覆盖与 λ 的提示值，未做
+  GC/组成校正，不能当作 CNV 调用。
 - 样本与参考之间的大片段重排或倒位不做建模：contig 只会放到参考上的对应
   位置。
 

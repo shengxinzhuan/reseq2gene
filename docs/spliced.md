@@ -20,8 +20,8 @@ jcvi 的做法相同）：对**零定位**的 contig（≥300 bp，未被 DNA、
 
 ```bash
 reseq2gene assembly r1.fq.gz r2.fq.gz \
-    --ref ref.fa --gff ref.gff3 --dup-groups ref.dup_groups.tsv \
-    --k 25 --flank 5000 --cpu 32 -o out/reseq        # 无需旗标：默认开启
+    --ref ref.fa --gff ref.gff3 \
+    --k 25 --flank 5000 --cpu 32 -o out/reseq        # 无需旗标：默认开启（dup 分组也默认）
 reseq2gene assembly … --no-spliced -o out/reseq      # 关闭：回到旧默认路径
 ```
 
