@@ -155,10 +155,14 @@ After a run, two files tell you how well it went:
   evidence** (`absence`), **inconsistent** (`ambig`, contradictory readings, no
   verdict).
 
-In one real run (28,133 genes, 6,621 polyploid loci): 24,837 genes complete
-(88.3%), 2,334 incomplete (8.3%), 962 not recovered (3.4%); 1,193 loci paired
-(18.0%), 195 homozygous, 891 with missing copies, 630 without evidence, 3,712
-inconsistent. For row-by-row guidance see [docs/en/assembly.md](docs/en/assembly.md),
+Note that polyploid calling works per **reference region**, not per gene:
+adjacent genes whose flanked intervals overlap are merged into one region (in
+this batch, 28,133 genes became 6,621 regions, 1–58 genes each, median 2);
+gene-level results are still written one row per gene.
+
+In one real run: 24,837 genes complete (88.3%), 2,334 incomplete (8.3%), 962
+not recovered (3.4%); among the 6,621 regions, 1,193 paired (18.0%), 195
+homozygous, 891 with missing copies, 630 without evidence, 3,712 inconsistent. For row-by-row guidance see [docs/en/assembly.md](docs/en/assembly.md),
 "How to read the results", and [docs/en/ploidy.md](docs/en/ploidy.md).
 
 About `predict`: it is optional and not the default recommendation. With a

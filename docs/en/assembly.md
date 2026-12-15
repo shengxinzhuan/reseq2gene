@@ -31,6 +31,10 @@ Input conventions:
 - if `-o` is an output prefix, outputs are `out.*`; if it is a directory (or
   ends with `/`), outputs are written into it with fixed names `reseq.*`.
 
+Adjacent genes whose flanked intervals overlap are merged into one reference
+region; placement, coverage statistics and polyploid calling all work per
+region, while `target_gene_manifest.tsv` still writes one row per gene.
+
 Main outputs:
 
 | File | Content |

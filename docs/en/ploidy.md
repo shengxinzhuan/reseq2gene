@@ -122,8 +122,9 @@ per-canvas JSONs get no top2 keys. Single-reference JSONs append
 `ploidy_top2_rows` / `ploidy_top2_pairs` / `ploidy_top2_sub_ties`.
 
 Real-batch measurements (Ref-A reference, `--ploidy 4 --ploidy-top2`, other
-flags as the full-feature batch runs). Every locus first gets a verdict in the
-main `ploidy.tsv`; the top2 view turns only trustworthy results into sequences:
+flags as the full-feature batch runs; 28,133 genes merged into 6,621 regions
+under the flank rule). Every region first gets a verdict in the main
+`ploidy.tsv`; the top2 view turns only trustworthy results into sequences:
 
 | Batch | Loci examined | Both alleles recovered (paired) | Copies all identical (homozygous, one sequence only) | Some copies missing | No evidence at all | Contradictory readings, no verdict |
 |---|---:|---:|---:|---:|---:|---:|

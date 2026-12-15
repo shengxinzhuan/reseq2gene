@@ -94,8 +94,9 @@ pan 多画布下合并出一套 `out.ploidy_top2.tsv` + `out.sub1.fa`/`out.sub2.
 （canvas 列与记录名前缀标注归属），逐画布 JSON 不注入 top2 键；单参考模式 JSON
 追加 `ploidy_top2_rows` / `ploidy_top2_pairs` / `ploidy_top2_sub_ties` 三键。
 
-真批实测（Ref-A 参考，`--ploidy 4 --ploidy-top2`，其余开关同批量全功能参数）。
-每个位点先由主表 `ploidy.tsv` 给出判定，top2 视图只把可信的结果变成序列：
+真批实测（Ref-A 参考，`--ploidy 4 --ploidy-top2`，其余开关同批量全功能参数；
+28,133 个基因按 flank 合并为 6,621 个区域）。每个区域先由主表 `ploidy.tsv`
+给出判定，top2 视图只把可信的结果变成序列：
 
 | 批次 | 看了多少位点 | 两套等位都拿到（成对） | 几份拷贝一模一样（纯合，只给一条） | 只拿到一部分份数 | 一点证据都没有 | 读数互相矛盾，不给结论 |
 |---|---:|---:|---:|---:|---:|---:|
