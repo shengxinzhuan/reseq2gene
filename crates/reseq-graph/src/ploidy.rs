@@ -66,7 +66,7 @@ use reseq_common::error::CommonError;
 
 use crate::allele::{pair_identity, PurgeResult};
 use crate::builder::revcomp_seq;
-use crate::target::{PlacementSource, TargetPlacement, TargetRegion};
+use crate::target::{DupAnnotation, PlacementSource, TargetPlacement, TargetRegion};
 use crate::types::Unitig;
 
 /// 召回参数（由 CLI 从 `--ploidy` / `--ploidy-min-dosage` 装配）。
@@ -216,14 +216,17 @@ fn cov_union(ivs: Vec<(i64, i64)>) -> i64 {
     bp
 }
 
-fn body_span(reg: &TargetRegion, p: &PloidyParams) -> (i64, i64) {
-    let win = reg.def.end - reg.def.start;
+fn body_span_win(win: i64, p: &PloidyParams) -> (i64, i64) {
     let s = p.body_shrink.max(0);
     if win - 2 * s >= p.min_overlap_bp as i64 {
         (s, win - s)
     } else {
         (0, win)
     }
+}
+
+fn body_span(reg: &TargetRegion, p: &PloidyParams) -> (i64, i64) {
+    body_span_win(reg.def.end - reg.def.start, p)
 }
 
 /// 摆放与体域 [lo,hi) 的交叠长度（region 局部坐标，防出体部分计深度）。
@@ -383,7 +386,15 @@ pub fn recall_regions(
     for ri in 0..regions.len() {
         let ev = gather_ev(regions, ri, &refs, purge);
         let rw = refwin(ri);
-        let mut rec = recall_one(ri, &ev, contigs, &regions[ri], rw.as_deref(), lam_est, p);
+        let mut rec = recall_one(
+            ri,
+            &ev,
+            contigs,
+            regions[ri].def.end - regions[ri].def.start,
+            rw.as_deref(),
+            lam_est,
+            p,
+        );
         // 召回成功后补分簇共识（Recalled 才有序列，口径见 write 侧）。
         if rec.verdict == Verdict::Recalled {
             let (bl, bh) = body_span(&regions[ri], p);
@@ -411,6 +422,247 @@ pub fn recall_regions(
         out.push(rec);
     }
     (out, lam_est)
+}
+
+/// 基因级 locus 元数据（`recall_gene_regions` 输出，与召回表同序）。
+#[derive(Debug, Clone)]
+pub struct GeneLocusMeta {
+    /// 基因名（GFF Name/ID 解析后的 raw gene name；重名去重在 writer meta 里做）。
+    pub gene: String,
+    pub seqid_idx: usize,
+    /// 基因体参考坐标（0 基、半开）。
+    pub start: i64,
+    pub end: i64,
+    /// 所属（合并后）region 下标。
+    pub region: usize,
+}
+
+#[derive(Clone)]
+struct GeneSlot {
+    meta: usize,
+    lo: i64,
+    hi: i64,
+    hap: Option<usize>,
+}
+
+/// 把某 region 的 placements + purged 快照按基因体 overlap 分派到该 region 的
+/// 各基因 locus（局部坐标 rebase 到基因起点）。多候选：dup_hap 归属优先 →
+/// 最大 overlap ≥2× 次大则归最大者 → 否则归全部并列最大者。
+fn assign_region_gene_ev(
+    slots: &[GeneSlot],
+    placements: &[TargetPlacement],
+    purged_idx: &[usize],
+    purge: &PurgeResult,
+    min_overlap_bp: i64,
+) -> Vec<Vec<Ev>> {
+    let mut out: Vec<Vec<Ev>> = vec![Vec::new(); slots.len()];
+    let push_one = |pl: &TargetPlacement, is_purged: bool, out: &mut Vec<Vec<Ev>>| {
+        let ps = pl.start;
+        let pe = pl.start + pl.len as i64;
+        let mut cands: Vec<(usize, i64)> = Vec::new();
+        for (si, s) in slots.iter().enumerate() {
+            let ov = pe.min(s.hi) - ps.max(s.lo);
+            if ov >= min_overlap_bp {
+                cands.push((si, ov));
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        let chosen: Vec<usize> = if cands.len() == 1 {
+            vec![cands[0].0]
+        } else {
+            let hap_hits: Vec<(usize, i64)> = cands
+                .iter()
+                .copied()
+                .filter(|(si, _)| slots[*si].hap == Some(pl.contig))
+                .collect();
+            if !hap_hits.is_empty() {
+                // dup 归属优先：命中的成员独占（多命中取 overlap 最大、序号最小）。
+                let best = hap_hits
+                    .iter()
+                    .max_by_key(|(si, ov)| (*ov, std::cmp::Reverse(*si)))
+                    .map(|c| c.0)
+                    .unwrap_or(cands[0].0);
+                vec![best]
+            } else {
+                let max_ov = cands.iter().map(|c| c.1).max().unwrap_or(0);
+                let second = cands
+                    .iter()
+                    .map(|c| c.1)
+                    .filter(|&o| o < max_ov)
+                    .max()
+                    .unwrap_or(0);
+                let ties: Vec<usize> = cands
+                    .iter()
+                    .filter(|c| c.1 == max_ov)
+                    .map(|c| c.0)
+                    .collect();
+                if ties.len() == 1 && max_ov >= 2 * second {
+                    vec![ties[0]]
+                } else {
+                    ties
+                }
+            }
+        };
+        for si in chosen {
+            let s = &slots[si];
+            let mut p2 = pl.clone();
+            p2.start = pl.start - s.lo;
+            out[si].push(Ev {
+                pl: p2,
+                purged: is_purged,
+            });
+        }
+    };
+    for pl in placements {
+        push_one(pl, false, &mut out);
+    }
+    for &pi in purged_idx {
+        push_one(&purge.purged[pi].placement, true, &mut out);
+    }
+    for v in out.iter_mut() {
+        v.sort_by_key(|e| (e.pl.start, std::cmp::Reverse(e.pl.len), e.pl.contig));
+    }
+    out
+}
+
+/// 基因级位点召回：每个基因一个 locus（体域 = 基因体，强制 `body_shrink=0`），
+/// 证据按基因体坐标切分（多候选归属见 [`assign_region_gene_ev`]；`dup` 提供
+/// 成员的 `hap` 时其 contig 归属优先）。规则/λ̂ 估计与 [`recall_regions`] 相同，
+/// 返回 `(基因元数据, 召回表, λ̂)`，三者同序；`LocusRecall.region` = 基因 locus
+/// 下标（供 meta writer 索引）。
+pub fn recall_gene_regions(
+    regions: &[TargetRegion],
+    purge: &PurgeResult,
+    contigs: &[Unitig],
+    p: &PloidyParams,
+    coverage_peak_fallback: f64,
+    refwin_gene: impl Fn(usize, i64, i64) -> Option<Vec<u8>>,
+    dup: Option<&DupAnnotation>,
+) -> (Vec<GeneLocusMeta>, Vec<LocusRecall>, f64) {
+    let p_gene = PloidyParams {
+        body_shrink: 0,
+        ..*p
+    };
+    let p = &p_gene;
+    // purged 按 region 预分组（一次线性扫描）。
+    let mut by_region: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
+    for (i, pp) in purge.purged.iter().enumerate() {
+        if pp.region < regions.len() {
+            by_region[pp.region].push(i);
+        }
+    }
+    // 预建每 region 的基因 slot 与全局元数据。
+    let mut metas: Vec<GeneLocusMeta> = Vec::new();
+    let mut slots_by_region: Vec<Vec<GeneSlot>> = Vec::with_capacity(regions.len());
+    for (ri, reg) in regions.iter().enumerate() {
+        let mut slots: Vec<GeneSlot> = Vec::with_capacity(reg.def.genes.len());
+        for g in &reg.def.genes {
+            let lo = g.start - reg.def.start;
+            let hi = g.end - reg.def.start;
+            let meta = metas.len();
+            metas.push(GeneLocusMeta {
+                gene: g.name.clone(),
+                seqid_idx: reg.def.seqid_idx,
+                start: g.start,
+                end: g.end,
+                region: ri,
+            });
+            let hap = dup.and_then(|d| d.hap.get(&(ri, g.name.clone())).copied());
+            slots.push(GeneSlot { meta, lo, hi, hap });
+        }
+        slots_by_region.push(slots);
+    }
+    // pass 1：每基因体域列均深（与 recall_regions 同一公式/同一 q75 标定）。
+    let mut depths = vec![0.0f64; metas.len()];
+    for (ri, reg) in regions.iter().enumerate() {
+        let slots = &slots_by_region[ri];
+        if slots.is_empty() {
+            continue;
+        }
+        let assigned = assign_region_gene_ev(
+            slots,
+            &reg.placements,
+            &by_region[ri],
+            purge,
+            p.min_overlap_bp as i64,
+        );
+        for (si, s) in slots.iter().enumerate() {
+            let ev = &assigned[si];
+            let win = s.hi - s.lo;
+            let (bl, bh) = body_span_win(win, p);
+            let mut total = 0.0f64;
+            let mut ivs: Vec<(i64, i64)> = Vec::new();
+            for e in ev {
+                let w = bclip(&e.pl, bl, bh);
+                if w < p.min_overlap_bp as f64 {
+                    continue;
+                }
+                total += contigs[e.pl.contig].cov_mean * w;
+                ivs.push((e.pl.start.max(bl), (e.pl.start + e.pl.len as i64).min(bh)));
+            }
+            depths[s.meta] = match cov_union(ivs) {
+                u if u > 0 => total / u as f64,
+                _ => 0.0,
+            };
+        }
+    }
+    let mut nz: Vec<f64> = depths.iter().copied().filter(|d| *d > 0.0).collect();
+    let lam_est = if nz.len() >= 2 {
+        nz.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+        let q75 = nz[(nz.len() as f64 * 0.75).ceil() as usize - 1];
+        q75 / p.ploidy as f64
+    } else if coverage_peak_fallback > 0.0 {
+        coverage_peak_fallback / 2.0
+    } else {
+        1.0
+    };
+    // pass 2：逐基因召回 + 共识/diff_ref（与 recall_regions 相同）。
+    let mut recalls: Vec<LocusRecall> = Vec::with_capacity(metas.len());
+    for (ri, reg) in regions.iter().enumerate() {
+        let slots = &slots_by_region[ri];
+        if slots.is_empty() {
+            continue;
+        }
+        let assigned = assign_region_gene_ev(
+            slots,
+            &reg.placements,
+            &by_region[ri],
+            purge,
+            p.min_overlap_bp as i64,
+        );
+        for (si, s) in slots.iter().enumerate() {
+            let ev = &assigned[si];
+            let win = s.hi - s.lo;
+            let meta = &metas[s.meta];
+            let rw = refwin_gene(meta.seqid_idx, meta.start, meta.end);
+            let mut rec = recall_one(s.meta, ev, contigs, win, rw.as_deref(), lam_est, p);
+            if rec.verdict == Verdict::Recalled {
+                let (bl, bh) = body_span_win(win, p);
+                let cons: Vec<Option<Vec<u8>>> = rec
+                    .parts
+                    .iter()
+                    .map(|pt| Some(part_consensus(pt, ev, contigs, bl, bh, p.min_majority)))
+                    .collect();
+                let rsl = rw.as_deref().map(|w| {
+                    let a = bl.max(0) as usize;
+                    let b = (bh as usize).min(w.len()).max(a);
+                    &w[a..b]
+                });
+                for (pt, c) in rec.parts.iter_mut().zip(cons) {
+                    if let (Some(cs), Some(rs)) = (&c, rsl) {
+                        let (d, n) = diff_vs_ref(cs, rs);
+                        pt.diff_ref = d;
+                        pt.ref_cmp = n;
+                    }
+                    pt.consensus = c;
+                }
+            }
+            recalls.push(rec);
+        }
+    }
+    (metas, recalls, lam_est)
 }
 
 /// 分簇列投票共识：只统计该分簇成员摆放，体域内逐列多数否则 N（同主共识
@@ -480,7 +732,7 @@ fn recall_one(
     region: usize,
     ev: &[Ev],
     contigs: &[Unitig],
-    reg: &TargetRegion,
+    win: i64,
     refwin: Option<&[u8]>,
     lam_cov: f64,
     p: &PloidyParams,
@@ -488,7 +740,7 @@ fn recall_one(
     let lam_cov = lam_cov.max(1e-9); // 单拷贝深度（k-mer 覆盖量纲，同 dup_dosage 的 λ）
     let n_direct = ev.iter().filter(|e| !e.purged).count();
     let n_purged = ev.len() - n_direct;
-    let (bl, bh) = body_span(reg, p);
+    let (bl, bh) = body_span_win(win, p);
     // 体域无证据的摆放（体交叠 < min_overlap_bp）：只证明侧翼共线性，对剂量、
     // 分簇、铁律 4 全部不可用——先丢弃，防止共线碎片把真等位拖进合并级联。
     let ev: Vec<Ev> = ev
@@ -781,11 +1033,65 @@ fn recall_one(
     }
 }
 
-/// `out.ploidy.tsv`（契约 `#ploidy v1`）。返回 (行数, recalled 行数)。
-pub fn write_ploidy_tsv(
-    path: &Path,
+/// Writer 侧 locus 元数据：标签 + 已展平的 seqid/坐标（区域级与基因级共用）。
+#[derive(Debug, Clone)]
+pub struct LocusMeta {
+    pub label: String,
+    pub seqid: String,
+    pub start: i64,
+    pub end: i64,
+}
+
+/// 区域级 meta：label=`locus{i+1}`、seqid 取参考名（缺省 `seq{idx}`）。
+pub fn locus_metas_from_regions(
     seqid_names: &[String],
     regions: &[TargetRegion],
+) -> Vec<LocusMeta> {
+    regions
+        .iter()
+        .enumerate()
+        .map(|(i, r)| LocusMeta {
+            label: format!("locus{}", i + 1),
+            seqid: seqid_names
+                .get(r.def.seqid_idx)
+                .cloned()
+                .unwrap_or_else(|| format!("seq{}", r.def.seqid_idx)),
+            start: r.def.start,
+            end: r.def.end,
+        })
+        .collect()
+}
+
+/// 基因级 meta：label=基因名（同一画布重名按 manifest 制式追加 `_2`/`_3`）。
+pub fn locus_metas_from_genes(seqid_names: &[String], genes: &[GeneLocusMeta]) -> Vec<LocusMeta> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    genes
+        .iter()
+        .map(|g| {
+            let n = seen.entry(g.gene.clone()).or_insert(0);
+            *n += 1;
+            let label = if *n == 1 {
+                g.gene.clone()
+            } else {
+                format!("{}_{}", g.gene, *n)
+            };
+            LocusMeta {
+                label,
+                seqid: seqid_names
+                    .get(g.seqid_idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("seq{}", g.seqid_idx)),
+                start: g.start,
+                end: g.end,
+            }
+        })
+        .collect()
+}
+
+/// `out.ploidy.tsv`（契约 `#ploidy v1`）meta 版。返回 (行数, recalled 行数)。
+pub fn write_ploidy_tsv_meta(
+    path: &Path,
+    metas: &[LocusMeta],
     recalls: &[LocusRecall],
     p: &PloidyParams,
 ) -> Result<(usize, usize), CommonError> {
@@ -798,11 +1104,7 @@ pub fn write_ploidy_tsv(
     )?;
     let mut n_recalled = 0usize;
     for rec in recalls {
-        let r = &regions[rec.region];
-        let name = seqid_names
-            .get(r.def.seqid_idx)
-            .cloned()
-            .unwrap_or_else(|| format!("seq{}", r.def.seqid_idx));
+        let m = &metas[rec.region];
         let alleles = rec
             .parts
             .iter()
@@ -815,11 +1117,11 @@ pub fn write_ploidy_tsv(
         n_recalled += (rec.verdict == Verdict::Recalled) as usize;
         writeln!(
             w,
-            "locus{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\tdirect:{}/purged:{}\t{}\t{}",
-            rec.region + 1,
-            name,
-            r.def.start,
-            r.def.end,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\tdirect:{}/purged:{}\t{}\t{}",
+            m.label,
+            m.seqid,
+            m.start,
+            m.end,
             p.ploidy,
             rec.n_alleles,
             rec.dosage_total,
@@ -840,9 +1142,90 @@ pub fn write_ploidy_tsv(
     Ok((recalls.len(), n_recalled))
 }
 
+/// `out.ploidy.tsv` 区域级入口（旧签名，产物逐字节不变）。
+pub fn write_ploidy_tsv(
+    path: &Path,
+    seqid_names: &[String],
+    regions: &[TargetRegion],
+    recalls: &[LocusRecall],
+    p: &PloidyParams,
+) -> Result<(usize, usize), CommonError> {
+    let metas = locus_metas_from_regions(seqid_names, regions);
+    write_ploidy_tsv_meta(path, &metas, recalls, p)
+}
+
+/// `out.ploidy.tsv` 基因级入口：行名/坐标为基因名与基因区间。
+pub fn write_ploidy_tsv_genes(
+    path: &Path,
+    seqid_names: &[String],
+    genes: &[GeneLocusMeta],
+    recalls: &[LocusRecall],
+    p: &PloidyParams,
+) -> Result<(usize, usize), CommonError> {
+    let metas = locus_metas_from_genes(seqid_names, genes);
+    write_ploidy_tsv_meta(path, &metas, recalls, p)
+}
+
 /// 单画布等位 fasta 出集：(画布 tag, seqid 名, regions, 召回表)。tag 为空即
 /// 单参考布局（记录名 `locusN_Ai`，与 pan 前缀制式逐字节兼容）。
 pub type PloidyCanvas<'a> = (&'a str, &'a [String], &'a [TargetRegion], &'a [LocusRecall]);
+
+/// 泛化版画布元组（区域级 / 基因级共用）：(画布 tag, locus metas, 召回表)。
+pub type LocusCanvas<'a> = (&'a str, &'a [LocusMeta], &'a [LocusRecall]);
+
+/// 基因级画布元组：(画布 tag, seqid 名, 基因元数据, 召回表)。
+pub type GenePloidyCanvas<'a> = (
+    &'a str,
+    &'a [String],
+    &'a [GeneLocusMeta],
+    &'a [LocusRecall],
+);
+
+/// `out.ploidy_alleles.fa`：仅 `recalled` 位点的分簇共识逐条写出
+/// （collapse/single 不出序列——铁律 1 的产物面兑现）。返回条数。
+pub fn write_ploidy_alleles_multi_meta(
+    path: &Path,
+    canvases: &[LocusCanvas<'_>],
+) -> Result<usize, CommonError> {
+    let f = crate::phase::create_with_parent(path)?;
+    let mut w = std::io::BufWriter::new(f);
+    let mut n = 0usize;
+    for &(tag, metas, recalls) in canvases {
+        let prefix = if tag.is_empty() {
+            String::new()
+        } else {
+            format!("{tag}_")
+        };
+        for rec in recalls {
+            if rec.verdict != Verdict::Recalled {
+                continue;
+            }
+            let m = &metas[rec.region];
+            for (i, pt) in rec.parts.iter().enumerate() {
+                let Some(cs) = &pt.consensus else { continue };
+                writeln!(
+                    w,
+                    ">{}{}_A{} seqid={} dosage={:.2} het={} fragmented={} contigs={}",
+                    prefix,
+                    m.label,
+                    i + 1,
+                    m.seqid,
+                    pt.dosage,
+                    pt.het_sites,
+                    u8::from(pt.fragmented),
+                    pt.contigs.len(),
+                )?;
+                for chunk in cs.chunks(60) {
+                    w.write_all(chunk)?;
+                    w.write_all(b"\n")?;
+                }
+                n += 1;
+            }
+        }
+    }
+    w.flush()?;
+    Ok(n)
+}
 
 /// `out.ploidy_alleles.fa`：仅 `recalled` 位点的分簇共识逐条写出
 /// （collapse/single 不出序列——铁律 1 的产物面兑现）。返回条数。
@@ -863,48 +1246,43 @@ pub fn write_ploidy_alleles_multi(
     path: &Path,
     canvases: &[PloidyCanvas<'_>],
 ) -> Result<usize, CommonError> {
-    let f = crate::phase::create_with_parent(path)?;
-    let mut w = std::io::BufWriter::new(f);
-    let mut n = 0usize;
-    for &(tag, seqid_names, regions, recalls) in canvases {
-        let prefix = if tag.is_empty() {
-            String::new()
-        } else {
-            format!("{tag}_")
-        };
-        for rec in recalls {
-            if rec.verdict != Verdict::Recalled {
-                continue;
-            }
-            let r = &regions[rec.region];
-            let name = seqid_names
-                .get(r.def.seqid_idx)
-                .cloned()
-                .unwrap_or_else(|| format!("seq{}", r.def.seqid_idx));
-            for (i, pt) in rec.parts.iter().enumerate() {
-                let Some(cs) = &pt.consensus else { continue };
-                writeln!(
-                    w,
-                    ">{}locus{}_A{} seqid={} dosage={:.2} het={} fragmented={} contigs={}",
-                    prefix,
-                    rec.region + 1,
-                    i + 1,
-                    name,
-                    pt.dosage,
-                    pt.het_sites,
-                    u8::from(pt.fragmented),
-                    pt.contigs.len(),
-                )?;
-                for chunk in cs.chunks(60) {
-                    w.write_all(chunk)?;
-                    w.write_all(b"\n")?;
-                }
-                n += 1;
-            }
-        }
-    }
-    w.flush()?;
-    Ok(n)
+    let metas_per: Vec<Vec<LocusMeta>> = canvases
+        .iter()
+        .map(|(_, names, regions, _)| locus_metas_from_regions(names, regions))
+        .collect();
+    let lc: Vec<LocusCanvas<'_>> = canvases
+        .iter()
+        .zip(metas_per.iter())
+        .map(|((tag, _, _, recalls), metas)| (*tag, metas.as_slice(), *recalls))
+        .collect();
+    write_ploidy_alleles_multi_meta(path, &lc)
+}
+
+/// 基因级单画布等位 fasta（记录名 `{gene}_Ai`）。
+pub fn write_ploidy_alleles_genes(
+    path: &Path,
+    seqid_names: &[String],
+    genes: &[GeneLocusMeta],
+    recalls: &[LocusRecall],
+) -> Result<usize, CommonError> {
+    write_ploidy_alleles_multi_genes(path, &[("", seqid_names, genes, recalls)])
+}
+
+/// 基因级 pan 等位 fasta（记录名 `{sp}_{gene}_Ai`）。
+pub fn write_ploidy_alleles_multi_genes(
+    path: &Path,
+    canvases: &[GenePloidyCanvas<'_>],
+) -> Result<usize, CommonError> {
+    let metas_per: Vec<Vec<LocusMeta>> = canvases
+        .iter()
+        .map(|(_, names, genes, _)| locus_metas_from_genes(names, genes))
+        .collect();
+    let lc: Vec<LocusCanvas<'_>> = canvases
+        .iter()
+        .zip(metas_per.iter())
+        .map(|((tag, _, _, recalls), metas)| (*tag, metas.as_slice(), *recalls))
+        .collect();
+    write_ploidy_alleles_multi_meta(path, &lc)
 }
 
 // ================= G7：代表视图（默认输出；--ploidy-all 全量） =================
@@ -950,19 +1328,12 @@ pub fn order_sub(i: usize, j: usize, pi: &AllelePart, pj: &AllelePart) -> (usize
 }
 
 /// `out.ploidy_top2.tsv` + `out.sub1.fa` + `out.sub2.fa`（契约
-/// `#ploidy-top2 v1`）：多倍体召回的代表视图——每位点至多两条序列。Recalled
-/// 位点取跨列差异最大的一对，再按到真参考的逐列距离定向：近侧进 sub1、远侧
-/// 进 sub2（`order_sub`；距离只是下界参考，打平位点 `sub_tie=1` 按 A 序号
-/// 定向）。**sub1/sub2 是按位点的局部标签，不是全基因组分相的亚基因组**——
-/// 准确归属要用这两个 fasta 去建多物种单基因树（文件头注释同话）。
-/// Collapsed/Single 一行一条不进 fasta（铁律 1）；LowDepth/Absence/Ambig
-/// 不进表。ploidy.tsv / ploidy_alleles.fa 全集不受影响。
-/// 返回 (表行数, 双序列对数, 打平对数)。
-pub fn write_ploidy_top2_multi(
+/// `#ploidy-top2 v1`）meta 版。返回 (表行数, 双序列对数, 打平对数)。
+pub fn write_ploidy_top2_multi_meta(
     path_tsv: &Path,
     path_sub1: &Path,
     path_sub2: &Path,
-    canvases: &[PloidyCanvas<'_>],
+    canvases: &[LocusCanvas<'_>],
 ) -> Result<(usize, usize, usize), CommonError> {
     let f = crate::phase::create_with_parent(path_tsv)?;
     let mut w = std::io::BufWriter::new(f);
@@ -983,7 +1354,7 @@ pub fn write_ploidy_top2_multi(
     let mut nrow = 0usize;
     let mut npair = 0usize;
     let mut ntie = 0usize;
-    for &(tag, seqid_names, regions, recalls) in canvases {
+    for &(tag, metas, recalls) in canvases {
         let canvas = if tag.is_empty() { "-" } else { tag };
         let prefix = if tag.is_empty() {
             String::new()
@@ -997,11 +1368,7 @@ pub fn write_ploidy_top2_multi(
             ) {
                 continue;
             }
-            let r = &regions[rec.region];
-            let name = seqid_names
-                .get(r.def.seqid_idx)
-                .cloned()
-                .unwrap_or_else(|| format!("seq{}", r.def.seqid_idx));
+            let m = &metas[rec.region];
             let frag = u8::from(rec.parts.iter().any(|pt| pt.fragmented));
             let (pick, s_ix, s_d, t_ix, t_d, diff, dref_s, dref_t, tie) = match top2_pair(
                 &rec.parts,
@@ -1018,19 +1385,19 @@ pub fn write_ploidy_top2_multi(
                             "NA".to_string()
                         };
                         writeln!(
-                            wf,
-                            ">{}locus{}_A{} seqid={} dosage={:.2} diff_sites={} diff_ref={} n_alleles={} sub={} pair_with=A{}",
-                            prefix,
-                            rec.region + 1,
-                            k + 1,
-                            name,
-                            pt.dosage,
-                            d,
-                            dr,
-                            rec.n_alleles,
-                            subn,
-                            other + 1,
-                        )?;
+                                wf,
+                                ">{}{}_A{} seqid={} dosage={:.2} diff_sites={} diff_ref={} n_alleles={} sub={} pair_with=A{}",
+                                prefix,
+                                m.label,
+                                k + 1,
+                                m.seqid,
+                                pt.dosage,
+                                d,
+                                dr,
+                                rec.n_alleles,
+                                subn,
+                                other + 1,
+                            )?;
                         for chunk in pt.consensus.as_deref().unwrap_or(&[]).chunks(60) {
                             wf.write_all(chunk)?;
                             wf.write_all(b"\n")?;
@@ -1071,12 +1438,12 @@ pub fn write_ploidy_top2_multi(
             nrow += 1;
             writeln!(
                 w,
-                "{}\tlocus{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 canvas,
-                rec.region + 1,
-                name,
-                r.def.start,
-                r.def.end,
+                m.label,
+                m.seqid,
+                m.start,
+                m.end,
                 rec.verdict.as_str(),
                 rec.n_alleles,
                 pick,
@@ -1098,6 +1465,33 @@ pub fn write_ploidy_top2_multi(
     Ok((nrow, npair, ntie))
 }
 
+/// `out.ploidy_top2.tsv` + `out.sub1.fa` + `out.sub2.fa`（契约
+/// `#ploidy-top2 v1`）：多倍体召回的代表视图——每位点至多两条序列。Recalled
+/// 位点取跨列差异最大的一对，再按到真参考的逐列距离定向：近侧进 sub1、远侧
+/// 进 sub2（`order_sub`；距离只是下界参考，打平位点 `sub_tie=1` 按 A 序号
+/// 定向）。**sub1/sub2 是按位点的局部标签，不是全基因组分相的亚基因组**——
+/// 准确归属要用这两个 fasta 去建多物种单基因树（文件头注释同话）。
+/// Collapsed/Single 一行一条不进 fasta（铁律 1）；LowDepth/Absence/Ambig
+/// 不进表。ploidy.tsv / ploidy_alleles.fa 全集不受影响。
+/// 返回 (表行数, 双序列对数, 打平对数)。
+pub fn write_ploidy_top2_multi(
+    path_tsv: &Path,
+    path_sub1: &Path,
+    path_sub2: &Path,
+    canvases: &[PloidyCanvas<'_>],
+) -> Result<(usize, usize, usize), CommonError> {
+    let metas_per: Vec<Vec<LocusMeta>> = canvases
+        .iter()
+        .map(|(_, names, regions, _)| locus_metas_from_regions(names, regions))
+        .collect();
+    let lc: Vec<LocusCanvas<'_>> = canvases
+        .iter()
+        .zip(metas_per.iter())
+        .map(|((tag, _, _, recalls), metas)| (*tag, metas.as_slice(), *recalls))
+        .collect();
+    write_ploidy_top2_multi_meta(path_tsv, path_sub1, path_sub2, &lc)
+}
+
 /// 单画布入口（空 tag，即 [`write_ploidy_top2_multi`] 的单参考特例）。
 pub fn write_ploidy_top2(
     path_tsv: &Path,
@@ -1115,11 +1509,47 @@ pub fn write_ploidy_top2(
     )
 }
 
+/// 基因级 `ploidy_top2.tsv` + `sub1.fa`/`sub2.fa`（记录名 `{gene}_Ai`）。
+pub fn write_ploidy_top2_genes(
+    path_tsv: &Path,
+    path_sub1: &Path,
+    path_sub2: &Path,
+    seqid_names: &[String],
+    genes: &[GeneLocusMeta],
+    recalls: &[LocusRecall],
+) -> Result<(usize, usize, usize), CommonError> {
+    write_ploidy_top2_multi_genes(
+        path_tsv,
+        path_sub1,
+        path_sub2,
+        &[("", seqid_names, genes, recalls)],
+    )
+}
+
+/// 基因级 pan top2/sub（记录名 `{sp}_{gene}_Ai`，row region=基因名）。
+pub fn write_ploidy_top2_multi_genes(
+    path_tsv: &Path,
+    path_sub1: &Path,
+    path_sub2: &Path,
+    canvases: &[GenePloidyCanvas<'_>],
+) -> Result<(usize, usize, usize), CommonError> {
+    let metas_per: Vec<Vec<LocusMeta>> = canvases
+        .iter()
+        .map(|(_, names, genes, _)| locus_metas_from_genes(names, genes))
+        .collect();
+    let lc: Vec<LocusCanvas<'_>> = canvases
+        .iter()
+        .zip(metas_per.iter())
+        .map(|((tag, _, _, recalls), metas)| (*tag, metas.as_slice(), *recalls))
+        .collect();
+    write_ploidy_top2_multi_meta(path_tsv, path_sub1, path_sub2, &lc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::allele::{PurgeClass, PurgedPlacement};
-    use crate::target::RegionDef;
+    use crate::target::{Gene, RegionDef};
 
     fn unitig(seq: &[u8], cov: f64) -> Unitig {
         Unitig {
@@ -1228,7 +1658,7 @@ mod tests {
             0,
             &ev,
             contigs,
-            &reg,
+            reg.def.end - reg.def.start,
             (!reg.seq.is_empty()).then_some(reg.seq.as_slice()),
             lam_cov,
             p,
@@ -1524,8 +1954,7 @@ mod tests {
                 purged: true,
             },
         ];
-        let reg = region(0, 300, Vec::new());
-        let rec = recall_one(0, &ev, &c, &reg, None, 1.0, &params(4));
+        let rec = recall_one(0, &ev, &c, 300, None, 1.0, &params(4));
         assert_eq!(rec.verdict, Verdict::Recalled);
         assert_eq!(rec.n_purged, 1);
         assert_eq!(rec.n_direct, 1);
@@ -1539,8 +1968,7 @@ mod tests {
         let y = mutate(&base, &[200]);
         let c = [unitig(&x, 2.5), unitig(&y, 1.5)];
         let run = |order: [Ev; 2]| {
-            let reg = region(0, 300, Vec::new());
-            let r = recall_one(0, &order, &c, &reg, None, 1.0, &params(4));
+            let r = recall_one(0, &order, &c, 300, None, 1.0, &params(4));
             (
                 r.verdict,
                 r.n_alleles,
@@ -1791,5 +2219,216 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn gene_locus_prefers_dup_hap_on_ambiguous_overlap() {
+        // 证据分派规则：单候选 rebase；跨两基因等 overlap 归两处；dup_hap 命中的
+        // 成员独占；purged 快照同样入账并标 purged。
+        let mk = |contig: usize, start: i64, len: usize| TargetPlacement {
+            contig,
+            start,
+            len,
+            qstart: 0,
+            flip: false,
+            anchors: 5,
+            source: PlacementSource::Dna,
+        };
+        let slots = vec![
+            GeneSlot {
+                meta: 0,
+                lo: 100,
+                hi: 300,
+                hap: None,
+            },
+            GeneSlot {
+                meta: 1,
+                lo: 400,
+                hi: 600,
+                hap: Some(5),
+            },
+        ];
+        let only0 = mk(0, 100, 200);
+        let tie = mk(1, 150, 400); // 与两基因各 150bp 重叠 → 并列最大
+        let hap_p = mk(5, 150, 400); // contig=5 是 g1 的 hap → 仅归 g1
+        let purge = PurgeResult {
+            purged: vec![PurgedPlacement {
+                region: 0,
+                placement: mk(9, 400, 200),
+                primary_contig: 9,
+                class: PurgeClass::Allelic,
+                identity: 0.99,
+                overlap_bp: 200,
+                shift: 0,
+                het_sites: 0,
+            }],
+            ..PurgeResult::default()
+        };
+        let got = assign_region_gene_ev(&slots, &[only0, tie, hap_p], &[0], &purge, 60);
+        let g0: Vec<(i64, bool)> = got[0].iter().map(|e| (e.pl.start, e.purged)).collect();
+        assert_eq!(g0, vec![(0, false), (50, false)]);
+        let g1: Vec<(i64, bool)> = got[1].iter().map(|e| (e.pl.start, e.purged)).collect();
+        assert_eq!(got[1].len(), 3);
+        assert_eq!(g1.iter().filter(|x| x.0 == -250).count(), 2); // tie + hap_p
+        assert!(g1.contains(&(0, true))); // purged 快照 rebase 到 g1 起点
+        assert!(
+            !got[0].iter().any(|e| e.pl.contig == 5),
+            "hap 命中独占：g0 不得拿 contig5"
+        );
+    }
+
+    #[test]
+    fn recall_gene_regions_splits_region_by_gene_body() {
+        // 同一 region 里两个基因各自有等位证据：基因级应拆成两个 recalled×2；
+        // 区域级混算不得把两个基因合成一个 recalled。
+        let ref1 = seq_of(101, 1000);
+        let ref2 = seq_of(202, 1000);
+        // 两等位各自与参考不同（各 20 处突变、彼此错位 20bp：identity 0.98 <
+        // 0.995 同源池门；都不等于参考 → 不落同源池，才构成两独立分簇）。
+        let muts_a: Vec<usize> = (0..20).map(|i| 25 + i * 50).collect();
+        let muts_b: Vec<usize> = (0..20).map(|i| 45 + i * 50).collect();
+        let alt1 = mutate(&ref1, &muts_a);
+        let alt1b = mutate(&ref1, &muts_b);
+        let alt2 = mutate(&ref2, &muts_a);
+        let alt2b = mutate(&ref2, &muts_b);
+        let c = [
+            unitig(&alt1, 1.0),
+            unitig(&alt1b, 1.0),
+            unitig(&alt2, 1.0),
+            unitig(&alt2b, 1.0),
+        ];
+        let mut reg = region(0, 4000, Vec::new());
+        reg.def.genes = vec![
+            Gene {
+                seqid: "chr1".into(),
+                start: 500,
+                end: 1500,
+                name: "g1".into(),
+                strand: '+',
+            },
+            Gene {
+                seqid: "chr1".into(),
+                start: 2500,
+                end: 3500,
+                name: "g2".into(),
+                strand: '+',
+            },
+        ];
+        reg.placements = vec![
+            pl(0, 500, 1000),
+            pl(1, 500, 1000),
+            pl(2, 2500, 1000),
+            pl(3, 2500, 1000),
+        ];
+        let refwin = |si: usize, s: i64, e: i64| -> Option<Vec<u8>> {
+            if si != 0 {
+                return None;
+            }
+            if s == 500 && e == 1500 {
+                Some(ref1.clone())
+            } else if s == 2500 && e == 3500 {
+                Some(ref2.clone())
+            } else {
+                None
+            }
+        };
+        let (reg_rec, _) = recall_regions(
+            &[reg.clone()],
+            &PurgeResult::default(),
+            &c,
+            &params(4),
+            0.0,
+            |_| None,
+        );
+        assert_ne!(reg_rec[0].verdict, Verdict::Recalled);
+        let (metas, recalls, lam) = recall_gene_regions(
+            &[reg],
+            &PurgeResult::default(),
+            &c,
+            &params(4),
+            0.0,
+            refwin,
+            None,
+        );
+        assert_eq!(metas.len(), 2);
+        assert_eq!(recalls.len(), 2);
+        assert!((lam - 0.5).abs() < 1e-6, "lam={lam}");
+        assert_eq!(
+            (metas[0].gene.as_str(), metas[0].start, metas[0].end),
+            ("g1", 500, 1500)
+        );
+        assert_eq!(
+            (metas[1].gene.as_str(), metas[1].start, metas[1].end),
+            ("g2", 2500, 3500)
+        );
+        for r in &recalls {
+            assert_eq!(r.verdict, Verdict::Recalled, "{:?}", r.verdict);
+            assert_eq!(r.n_alleles, 2);
+            assert!(r.parts.iter().all(|pt| pt.consensus.is_some()));
+        }
+        // g1 两等位到参考的差异：各 20 处突变（与参考的距离相等 → 打平由序号定向）
+        let d: Vec<usize> = recalls[0].parts.iter().map(|p| p.diff_ref).collect();
+        assert_eq!(d, vec![20, 20]);
+        // 写出面：基因名进 tsv/top2/sub 头。
+        let dir = std::env::temp_dir().join(format!("r2g_ploidy_gene_test_{}", std::process::id()));
+        let names = vec!["chr1".to_string()];
+        let (nrow, nrec) =
+            write_ploidy_tsv_genes(&dir.join("p.tsv"), &names, &metas, &recalls, &params(4))
+                .unwrap();
+        assert_eq!((nrow, nrec), (2, 2));
+        let tsv = std::fs::read_to_string(dir.join("p.tsv")).unwrap();
+        assert!(tsv
+            .lines()
+            .nth(2)
+            .unwrap()
+            .starts_with("g1\tchr1\t500\t1500\t4\t2"));
+        let (trow, tpair, _) = write_ploidy_top2_genes(
+            &dir.join("t.tsv"),
+            &dir.join("s1.fa"),
+            &dir.join("s2.fa"),
+            &names,
+            &metas,
+            &recalls,
+        )
+        .unwrap();
+        assert_eq!((trow, tpair), (2, 2));
+        let s1 = std::fs::read_to_string(dir.join("s1.fa")).unwrap();
+        assert!(s1.lines().any(|l| l.starts_with(">g1_A")));
+        assert!(s1.lines().any(|l| l.starts_with(">g2_A")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn locus_metas_from_genes_dedups_labels() {
+        let names = vec!["chr1".to_string()];
+        let genes = vec![
+            GeneLocusMeta {
+                gene: "g1".into(),
+                seqid_idx: 0,
+                start: 0,
+                end: 10,
+                region: 0,
+            },
+            GeneLocusMeta {
+                gene: "g1".into(),
+                seqid_idx: 0,
+                start: 20,
+                end: 30,
+                region: 0,
+            },
+            GeneLocusMeta {
+                gene: "g2".into(),
+                seqid_idx: 0,
+                start: 40,
+                end: 50,
+                region: 0,
+            },
+        ];
+        let metas = locus_metas_from_genes(&names, &genes);
+        let labels: Vec<&str> = metas.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, vec!["g1", "g1_2", "g2"]);
+        assert_eq!(
+            (metas[0].seqid.as_str(), metas[0].start, metas[0].end),
+            ("chr1", 0, 10)
+        );
     }
 }

@@ -158,10 +158,12 @@ After a run, two files tell you how well it went:
   `--ploidy-all` to additionally write `ploidy_alleles.fa` with every allele
   copy.
 
-Note that polyploid calling works per **reference region**, not per gene:
-adjacent genes whose flanked intervals overlap are merged into one region (in
-this batch, 28,133 genes became 6,465 regions, 1–58 genes each, median 2);
-gene-level results are still written one row per gene.
+Note that polyploid calling works per **reference region** by default, not
+per gene: adjacent genes whose flanked intervals overlap are merged into one
+region (in this batch, 28,133 genes became 6,465 regions, 1–58 genes each,
+median 2); gene-level results are still written one row per gene. Add
+`--ploidy-genes` (opt-in; see [docs/en/ploidy.md](docs/en/ploidy.md),
+"Gene-level representative view") for per-gene calling.
 
 In one real run (default automatic dup grouping on): 24,926 genes complete
 (88.6%), 2,255 incomplete (8.0%), 952 not recovered (3.4%); among the 6,465
@@ -188,9 +190,9 @@ paired one-to-one with the English mirror.
 | Installation | conda pins every dependency version; output is a single executable | — | [docs/en/install.md](docs/en/install.md) |
 | assembly pipeline | assemble contigs from reads, then place them on reference gene regions; output gene-region sequences and pseudo-genome | main line; all three channels on by default | [docs/en/assembly.md](docs/en/assembly.md) |
 | Duplicate grouping (dupscan) | group tandem/proximal duplicate genes within the annotation so copies do not interfere during placement | on by default (internal); `--dup-backend jcvi` switches backend, `--no-dup-groups` turns it off | [docs/en/dup.md](docs/en/dup.md) |
-| Pangenome mode | use multiple reference canvases jointly (panorth / panloci / `--species`), with optional canvas pruning | optional | [docs/en/pan.md](docs/en/pan.md) |
+| Pangenome mode | use multiple reference canvases jointly (panorth / panloci / `--species`), with optional canvas pruning; non-polyploid runs output merged pan representatives `pan_pseudo.fa` | optional | [docs/en/pan.md](docs/en/pan.md) |
 | F1 sub-genome phasing | `--phase` assigns each contig exclusively to one candidate parental canvas and outputs per-lineage sequence sets; mutually exclusive with `--ploidy` | optional | [docs/en/phase.md](docs/en/phase.md) |
-| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; it outputs the most divergent pair per region by default (sub1/sub2), with `--ploidy-all` for full allele sequences | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
+| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; it outputs the most divergent pair per region by default (sub1/sub2), with `--ploidy-all` for full allele sequences and `--ploidy-genes` for gene-level calling (opt-in) | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
 | Spliced acceptance | miniprot spliced-alignment channel; the main rescue route under within-genus divergence and for multi-exon genes | on by default (`--no-spliced` turns it off) | [docs/en/spliced.md](docs/en/spliced.md) |
 | predict | sample-specific Augustus self-training and prediction, with gffcompare evaluation | optional step 2, not the default advice | [docs/en/predict.md](docs/en/predict.md) |
 | Benchmarks & performance | dup, pangenome and within-genus acceptance A/B measurements; wall time and memory | — | [docs/en/bench.md](docs/en/bench.md) |

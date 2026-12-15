@@ -38,7 +38,16 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   物种与单参考结果逐字节一致）+ 总表 `out.pan_locus.tsv`（locus × 物种 →
   gene / share / covered / copy，缺席为 MISSING）。只有一个 `--species` 时
   等价于旧的 `--ref/--gff`，默认路径不做任何改动。
-- 合成端到端测试的 22 条断言全部通过：缺失拷贝的物种通过同 locus 的他物种
+- **pan 合并代表序列（非多倍体）**：未开 `--ploidy` 时额外输出
+  `out.pan_pseudo.fa` + 坐标表 `out.pan_pseudo.tsv`（`#pan-pseudo v1`）——
+  每个 pan-locus 选**一条代表序列**：成员体覆盖比例最高者；平手时锚画布
+  （默认第一幅 `--species`，`--pan-anchor` 可改）优先，再按物种声明序 / 基因名。
+  序列取自所选成员画布的样本共识（已含 dup 堆回与 xspecies 回填），坐标 =
+  该成员基因体（0 基半开、参考正向）；表内给出 species/gene/seqid/start/end/
+  length/covered_bp/covered_frac/share 与成员数（无可用成员的 locus 字段记
+  `-`、不写 fasta 记录）。下行可直接拿去跑二倍体下游；`--ploidy` 时由代表
+  视图（sub1/sub2）承担。
+- 合成端到端测试全部断言通过（含 pan_pseudo 代表序列）：缺失拷贝的物种通过同 locus 的他物种
   成员借得 `dup_share=xspecies`、覆盖 >1,000 bp，而证据充足的一侧与单参考
   基线**逐字节一致**（无影响）。
 

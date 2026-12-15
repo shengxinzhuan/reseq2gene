@@ -162,6 +162,10 @@ pub struct Config {
     /// `out.sub2.fa`（远侧）；sub1/sub2 是**按位点的局部标签、不是全基因组分相
     /// 的亚基因组**，准确归属请拿这两套序列去建多物种单基因树。
     pub ploidy_all: bool,
+    /// 基因级代表视图（配 `--ploidy`，opt-in）：每个基因一个 locus（按基因体
+    /// 坐标切分证据、dup 归属优先），ploidy.tsv / ploidy_top2.tsv / sub1.fa /
+    /// sub2.fa 的 region 列与记录名为基因名；默认仍是参考区域级。
+    pub ploidy_genes: bool,
     /// 兼容保留：多倍体代表视图已默认开启；写出为纯 no-op（旧脚本兼容）。
     pub ploidy_top2: bool,
     /// 拼接受体蛋白招募通道——**默认开启**：零摆放 contig 交 miniprot 子进程
@@ -265,6 +269,7 @@ impl Default for Config {
             ploidy: 0,
             ploidy_min_dosage: 0.6,
             ploidy_all: false,
+            ploidy_genes: false,
             ploidy_top2: false,
             spliced: false,
             no_spliced: false,
@@ -745,6 +750,9 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      基因组，准确归属请建多物种单基因树
   --ploidy-all      全量等位序列（配 --ploidy，opt-in）：额外写
                      out.ploidy_alleles.fa（所有 recalled 位点的全部等位拷贝）
+  --ploidy-genes    基因级代表视图（opt-in）：每个基因一个 locus（按基因体坐标
+                     切分证据，dup_hap 归属优先）；ploidy.tsv / top2 / sub1.fa /
+                     sub2.fa 的 region 列与记录名为基因名；默认仍是参考区域级
   --ploidy-min-dosage F
                      独立拷贝最低剂量（默认 0.6，范围 [0.1,0.9]）
   --ploidy-top2    兼容保留：代表视图已默认开启，写出为纯 no-op（旧脚本兼容）
@@ -1316,6 +1324,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .map_err(|_| ParseError(format!("--ploidy-min-dosage 需要数值: {v}")))?;
             }
             "--ploidy-all" => cfg.ploidy_all = true,
+            "--ploidy-genes" => cfg.ploidy_genes = true,
             "--ploidy-top2" => cfg.ploidy_top2 = true,
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
@@ -2084,6 +2093,12 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     if cfg.ploidy_all && cfg.ploidy == 0 {
         return Err(ParseError(
             "--ploidy-all 须配 --ploidy：全量等位序列来自多倍体位点召回，二倍体默认管线没有多等位池"
+                .into(),
+        ));
+    }
+    if cfg.ploidy_genes && cfg.ploidy == 0 {
+        return Err(ParseError(
+            "--ploidy-genes 须配 --ploidy：基因级代表视图来自多倍体位点召回，二倍体默认管线没有多等位池"
                 .into(),
         ));
     }
@@ -2890,8 +2905,9 @@ mod tests {
         assert!(parse(&["--ploidy", "4", "r.fq"]).is_err());
         // 与 --phase 互斥（两种正交机制各管各的）
         assert!(parse(&[&base[..], &["--ploidy", "4", "--phase", "r.fq"][..]].concat()).is_err());
-        // 代表视图已默认开启；全量等位序列 opt-in（--ploidy-all）
+        // 代表视图已默认开启；全量等位序列 opt-in（--ploidy-all）；基因级 opt-in（--ploidy-genes）
         assert!(!c.ploidy_all);
+        assert!(!c.ploidy_genes);
         let c = parse(&[&base[..], &["--ploidy", "4", "reads.fq"][..]].concat()).unwrap();
         assert!(!c.ploidy_all);
         let c = parse(
@@ -2904,6 +2920,16 @@ mod tests {
         .unwrap();
         assert!(c.ploidy_all);
         assert!(parse(&[&base[..], &["--ploidy-all", "reads.fq"][..]].concat()).is_err());
+        let c = parse(
+            &[
+                &base[..],
+                &["--ploidy", "4", "--ploidy-genes", "reads.fq"][..],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(c.ploidy_genes);
+        assert!(parse(&[&base[..], &["--ploidy-genes", "reads.fq"][..]].concat()).is_err());
         // 兼容旗标 --ploidy-top2：仍须配 --ploidy；配了只是 no-op（解析置位）
         let c = parse(
             &[

@@ -28,7 +28,7 @@ use crate::dupjcvi::{scan_jcvi, JcviParams};
 use crate::dupscan::{resolve_members_to_genes, scan, DupGroup, DupParams};
 use crate::panorth::{gene_proteins, OrthEdge, SpeciesInput};
 use crate::protein::parse_cds;
-use crate::target::read_reference;
+use crate::target::{dup_share_of, read_reference, TargetResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocusSrc {
@@ -507,6 +507,182 @@ pub fn dup_groups_for_species(loci: &[PanLocus], species: &str) -> Vec<crate::du
         }
     }
     out
+}
+
+/// pan 合并代表序列（非多倍体 pan 输出）：每个 pan-locus 从成员中选一条代表
+/// 序列——成员体覆盖比例最高；平手时锚画布优先，再按物种声明序 / 基因名。
+/// 序列取自该成员所在画布的样本共识（已含 dup 堆回与 xspecies 回填），坐标
+/// 为该成员基因体（0 基半开、参考正向，与 manifest/ploidy 一致）。
+/// 产物：`{fa}`（`>L{id} species=... gene=... seqid=... start=... end=...
+/// length=... covered_bp=... covered_frac=... share=...`，60 列折行；无可用成员
+/// 的 locus 不写序列）与 `{tsv}`（`#pan-pseudo v1` + `#columns`，逐 locus 一行，
+/// 无可用成员字段记 `-`）。返回 (代表序列条数, locus 行数)。
+pub fn write_pan_pseudo(
+    fa_path: &Path,
+    tsv_path: &Path,
+    names: &[String],
+    targets: &[TargetResult],
+    loci: &[PanLocus],
+    anchor: Option<&str>,
+) -> Result<(usize, usize), CommonError> {
+    fn tok(s: &str) -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_graphic() && c != '>' && c != '|' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+    let sp_index: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let anchor_idx = anchor.and_then(|a| sp_index.get(a).copied()).unwrap_or(0);
+    let mut gene_idx: Vec<HashMap<String, (usize, usize)>> = Vec::with_capacity(targets.len());
+    for t in targets {
+        let mut m: HashMap<String, (usize, usize)> = HashMap::new();
+        for (ri, r) in t.regions.iter().enumerate() {
+            for (gi, g) in r.def.genes.iter().enumerate() {
+                m.entry(g.name.clone()).or_insert((ri, gi));
+            }
+        }
+        gene_idx.push(m);
+    }
+    let mut wf = std::io::BufWriter::new(create_with_parent(fa_path)?);
+    let mut wt = std::io::BufWriter::new(create_with_parent(tsv_path)?);
+    writeln!(wt, "#pan-pseudo v1")?;
+    writeln!(
+        wt,
+        "#columns\tlocus_id\tspecies\tgene\tseqid\tstart\tend\tlength\tcovered_bp\tcovered_frac\tshare\tn_members"
+    )?;
+    let mut order: Vec<&PanLocus> = loci.iter().collect();
+    order.sort_by_key(|l| l.id);
+    struct Cand<'a> {
+        si: usize,
+        sp: &'a str,
+        gene: &'a str,
+        seqid: &'a str,
+        ri: usize,
+        gi: usize,
+        a: usize,
+        b: usize,
+        covered: u64,
+        len: u64,
+        share: String,
+    }
+    let mut nrec = 0usize;
+    for l in &order {
+        let mut best: Option<Cand<'_>> = None;
+        for m in &l.members {
+            let Some(&si) = sp_index.get(m.species.as_str()) else {
+                continue;
+            };
+            let Some(&(ri, gi)) = gene_idx[si].get(m.gene.as_str()) else {
+                continue;
+            };
+            let t = &targets[si];
+            let r = &t.regions[ri];
+            let g = &r.def.genes[gi];
+            let sl = r.seq.len() as i64;
+            let a = (g.start - r.def.start).max(0).min(sl) as usize;
+            let b = (g.end - r.def.start).max(0).min(sl) as usize;
+            if b <= a {
+                continue;
+            }
+            let covered = r.seq[a..b].iter().filter(|&&c| c != b'N').count() as u64;
+            let len = (b - a) as u64;
+            let share = dup_share_of(t, ri, &m.gene).0;
+            let c = Cand {
+                si,
+                sp: &m.species,
+                gene: &m.gene,
+                seqid: &m.seqid,
+                ri,
+                gi,
+                a,
+                b,
+                covered,
+                len,
+                share,
+            };
+            let better = match &best {
+                None => true,
+                Some(cur) => {
+                    // 覆盖比例高者胜（整数交叉乘）；平手锚画布优先，再物种序/基因名
+                    let lhs = c.covered * cur.len;
+                    let rhs = cur.covered * c.len;
+                    if lhs != rhs {
+                        lhs > rhs
+                    } else if (c.si == anchor_idx) != (cur.si == anchor_idx) {
+                        c.si == anchor_idx
+                    } else if c.si != cur.si {
+                        c.si < cur.si
+                    } else {
+                        c.gene < cur.gene
+                    }
+                }
+            };
+            if better {
+                best = Some(c);
+            }
+        }
+        match best {
+            Some(c) => {
+                let r = &targets[c.si].regions[c.ri];
+                let g = &r.def.genes[c.gi];
+                let frac = c.covered as f64 / c.len.max(1) as f64;
+                writeln!(
+                    wf,
+                    ">L{} species={} gene={} seqid={} start={} end={} length={} covered_bp={} covered_frac={:.4} share={}",
+                    l.id,
+                    tok(c.sp),
+                    tok(c.gene),
+                    tok(c.seqid),
+                    g.start,
+                    g.end,
+                    c.len,
+                    c.covered,
+                    frac,
+                    tok(&c.share)
+                )?;
+                for chunk in r.seq[c.a..c.b].chunks(60) {
+                    wf.write_all(chunk)?;
+                    wf.write_all(b"\n")?;
+                }
+                writeln!(
+                    wt,
+                    "L{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}",
+                    l.id,
+                    c.sp,
+                    c.gene,
+                    c.seqid,
+                    g.start,
+                    g.end,
+                    c.len,
+                    c.covered,
+                    frac,
+                    c.share,
+                    l.members.len()
+                )?;
+                nrec += 1;
+            }
+            None => {
+                writeln!(
+                    wt,
+                    "L{}\t-\t-\t-\t-\t-\t0\t0\t0.0000\t-\t{}",
+                    l.id,
+                    l.members.len()
+                )?;
+            }
+        }
+    }
+    wf.flush()?;
+    wt.flush()?;
+    Ok((nrec, order.len()))
 }
 
 /// 读主表（assembly --pan-loci 消费）。物种名须能按当前 names 定位。

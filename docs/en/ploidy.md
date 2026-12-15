@@ -60,7 +60,11 @@ reseq2gene assembly reads.fq.gz --species c1=r1.fa:g1.gff --species c2=r2.fa:g2.
   — every paired region writes one sequence to sub1 and one to sub2, so the
   two fastas have the same record count;
 - add `--ploidy-all` to also write `out.ploidy_alleles.fa` with all allele
-  copies; the legacy `--ploidy-top2` flag is still accepted as a pure no-op;
+  copies; `--ploidy-genes` (opt-in) switches to **gene-level** calling: one
+  locus per gene (evidence split by gene body, dup_hap attribution first),
+  same contracts with gene names in the region column / record names (see
+  "Gene-level representative view" below); the legacy `--ploidy-top2` flag is
+  still accepted as a pure no-op;
 - Mutually exclusive with `--phase` (cross-canvas exclusive ownership vs
   within-canvas ploidy recall are two independent mechanisms); diploid is the
   default pipeline, so `--ploidy 2` is rejected;
@@ -83,7 +87,7 @@ k=25, self-calibrated λ̂ = 5.15; whole run: 0.10 s wall, ≈0.10 GB peak):
 | L6 | 2 divergent + 2 reference-allele copies | `lowdepth` | cluster 1.96 + capped pool 2.96, never n=2 |
 
 The pan test (same tetraploid sample, two byte-identical canvases) passes all
-12 assertions: per-canvas tables match row by row (confirming a canvas is only
+assertions: per-canvas tables match row by row (confirming a canvas is only
 a coordinate anchor), the `--ploidy-all` global fasta holds exactly the summed
 recalled copies, and the untouched-main-artifacts promise holds byte-for-byte. The
 capability boundary is also measured: the cleanup bubble-collapse ratio
@@ -189,6 +193,53 @@ pool; repeat arrays are merged first by the default automatic dup grouping
 (`--dup-backend jcvi` switches to the external collinearity backend). The
 measured effect of default dup grouping is modest (mixed pool recalled
 1,193→1,160, ambig 3,712→3,640; parent batch recalled 230→225, ambig
-4,257→4,156; old values from the no-grouping A/B) — evidence fragmentation,
-not repeat mixing, remains the main cause, which is what the next step
-(per-gene calling + dup-member evidence assignment) targets.
+4,257→4,156; old values from the no-grouping A/B) — evidence fragmentation
+plus region-level mixing, not repeat mixing, remains the main cause.
+Per-gene calling with dup-member evidence assignment is now available as
+`--ploidy-genes` (opt-in): mixed-pool recalled genes 2,911 → 8,667 and ambig
+genes 22,367 → 6,332 (see "Gene-level representative view").
+
+## Gene-level representative view: `--ploidy-genes` (opt-in)
+
+By default `--ploidy` calls per merged reference region (adjacent genes share a
+verdict and a top2 pair can span genes). With `--ploidy-genes` each gene
+becomes its own locus:
+
+- **Evidence split**: a region's placements and purged snapshots are assigned
+  to genes by body overlap (≥ `min_overlap_bp`) and rebased to the gene start;
+  with multiple candidates, dup attribution wins (`DupAnnotation.hap`-matching
+  contig belongs exclusively to that member), otherwise the max-overlap gene
+  (ties at max shared). Body = gene body (`body_shrink=0`).
+- **Same rules**: λ̂ calibration and the four rules/verdicts/consensus/diff_ref
+  reuse the region implementation unchanged, only the locus unit changes.
+  `ploidy.tsv` keeps `#ploidy v1` / 13 columns with the `region` column = gene
+  name and `start/end` = gene body; `ploidy_top2.tsv` `region` column = gene
+  name; `sub1.fa`/`sub2.fa` records `{gene}_Ai` (pan `{sp}_{gene}_Ai`);
+  `--ploidy-all` `ploidy_alleles.fa` follows the same naming; `ploidy_loci` =
+  number of genes.
+- **Banner**: an extra line `ploidy: 判定单位=单个基因——{N} 个基因（每个基因一个 locus）`
+  (pan: `ploidy[sp]: ...`).
+- **Opt-in**: the default region path is byte-identical; `--ploidy-genes` only
+  changes ploidy artifacts and appended JSON keys, `target_*` unchanged.
+
+Real-batch measurements (Ref-A, default dup grouping + `--ploidy-genes`; versus
+region-level `--ploidy 4`):
+
+| Batch | Mode | Rows | recalled | collapsed | lowdepth | absence | ambig | sub1 / sub2 | wall / peak |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Two-parent mixed pool | region-level (default) | 6,465 regions | 1,160 (covering 2,911 genes) | 182 | 869 | 614 | 3,640 (covering 22,367 genes) | — | 1:27:04 / 142.2 GB |
+| Two-parent mixed pool | gene-level | 28,133 genes | **8,667 (30.8%)** | 1,794 | 6,814 | 4,526 | **6,332 (22.5%)** | 8,667 / 8,667 | 50:56 / 140.7 GB |
+| Parent sample | region-level (default) | 6,465 regions | 225 (covering 461 genes) | 1,040 | 642 | 402 | 4,156 | — | 19:59 / 45.8 GB |
+| Parent sample | gene-level | 28,133 genes | **1,546 (5.5%)** | 11,663 | 2,746 | 2,908 | **9,270 (33.0%)** | 1,546 / 1,546 | 26:42 / 44.3 GB |
+
+- **Signal**: recalled genes rise from 2,911 to 8,667 in the mixed pool (≈3.0×)
+  and from 461 to 1,546 in the parent batch (≈3.4×); mixed-pool ambig drops from
+  22,367 genes (region-level) to 6,332 genes (22.5%). Mixing multiple genes in
+  one region was the main loss.
+- **Orientation self-consistency**: among non-tie pairs, sub1's distance is
+  strictly smaller than sub2's in 100% of cases (8,647/8,647 mixed pool,
+  1,515/1,515 parent batch); ties (`sub_tie`) are 20 in the mixed pool and 31
+  in the parent batch (oriented by index and flagged).
+- **Zero pollution**: `target_*` is byte-identical to runs without
+  `--ploidy-genes`; gene-level only changes ploidy artifacts and appended JSON
+  keys.

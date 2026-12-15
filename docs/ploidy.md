@@ -46,6 +46,9 @@ reseq2gene assembly reads.fq.gz --species c1=r1.fa:g1.gff --species c2=r2.fa:g2.
   `out.ploidy_top2.tsv` / `out.sub1.fa` / `out.sub2.fa`——每个成对区域写一条进
   sub1、一条进 sub2，所以两个 fasta 条数相同；
 - 需要全部等位拷贝序列时加 `--ploidy-all`，额外写 `out.ploidy_alleles.fa`；
+  `--ploidy-genes`（opt-in）改为**基因级**代表视图：每个基因一个 locus（证据按
+  基因体坐标切分、多候选时 dup_hap 归属优先），输出同契约、region 列/记录名
+  为基因名（见下文「基因级代表视图」节）；
   旧脚本的 `--ploidy-top2` 仍可传，已默认开启、为纯 no-op；
 - 与 `--phase` 互斥（跨画布互斥归属与画布内倍性召回是两种独立机制）；
   二倍体即默认管线，`--ploidy 2` 会被拒绝；
@@ -65,7 +68,7 @@ reseq2gene assembly reads.fq.gz --species c1=r1.fa:g1.gff --species c2=r2.fa:g2.
 | L5 | PAV 全缺 | `absence` | n=0 |
 | L6 | 2 份等位 + 2 份参考等位 | `lowdepth` | 分簇 1.96 + 池封顶 2.96，绝不虚构 n=2 |
 
-pan 测试（同一四倍体样本、两幅字节完全相同的画布）12 条断言全部通过：逐画布
+pan 测试（同一四倍体样本、两幅字节完全相同的画布）全部断言通过：逐画布
 表逐行相等（说明画布确实只作为坐标锚）、`--ploidy-all` 的全画布 fasta 条数
 等于两画布 recalled 之和、不改动主产物的承诺逐字节成立。能力边界同样来自实测：cleanup 的泡塌缩
 覆盖比阈值（2×）限制了可召回小等位的下限，散点 SNP 型等位在图上碎成同一
@@ -143,5 +146,43 @@ pan 多画布下合并出一套 `out.ploidy_top2.tsv` + `out.sub1.fa`/`out.sub2.
 区域会由默认的 dup 自动分组先归并（`--dup-backend jcvi` 可换外部共线性后端）。
 默认 dup 分组的实际影响有限（混合池 recalled 1,193→1,160、ambig 3,712→3,640；
 亲本批 recalled 230→225、ambig 4,257→4,156，旧值见无分组 A/B）——主因仍是
-证据碎片化而非重复阵列混杂，这正是后续「按基因判定 + 按 dup 成员分派证据」
-要解决的。
+证据碎片化+区域混算而非重复阵列混杂。按基因判定 + dup 归属分派证据已由
+`--ploidy-genes`（opt-in）实现：混合池 recalled 基因 2,911 → 8,667、ambig
+基因 22,367 → 6,332（见「基因级代表视图」节）。
+
+## 基因级代表视图：`--ploidy-genes`（opt-in）
+
+默认 `--ploidy` 以合并后的参考区域为判定单位（相邻基因共享一个判定，top2 的
+一对可能跨基因）。加 `--ploidy-genes` 后改为**每个基因一个 locus**：
+
+- **证据切分**：把该 region 的 placements 与 purged 快照按基因体 overlap（≥
+  `min_overlap_bp`）分派到各基因并 rebase 到基因起点；多候选时先看 dup 归属
+  （`DupAnnotation.hap` 命中的成员独占），否则归最大 overlap 者、并列最大者
+  共同入账。体域 = 基因体（`body_shrink=0`）。
+- **规则不变**：λ̂ 标定与四条规则/判定/共识/diff_ref 完全复用区域级实现，只是
+  locus 换成基因；`ploidy.tsv` 仍是 `#ploidy v1` 13 列，`region` 列变成基因名、
+  `start/end` = 基因体坐标；`ploidy_top2.tsv` 的 `region` 列=基因名；`sub1.fa`/
+  `sub2.fa` 记录名 `{gene}_Ai`（pan 为 `{sp}_{gene}_Ai`）；`--ploidy-all` 的
+  `ploidy_alleles.fa` 同名规则；`ploidy_loci` = 基因数。
+- **banner**：多一行 `ploidy: 判定单位=单个基因——{N} 个基因（每个基因一个 locus）`
+  （pan 为 `ploidy[sp]: ...`）。
+- **opt-in**：默认区域级路径逐字节不变；`--ploidy-genes` 只动 ploidy 产物与
+  JSON 追加键，`target_*` 不变。
+
+真批实测（Ref-A，默认 dup 分组 + `--ploidy-genes`，对照区域级 `--ploidy 4`）：
+
+| 批次 | 口径 | 行数 | recalled | collapsed | lowdepth | absence | ambig | sub1 / sub2 | 耗时 / 峰值 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 两亲本混合池 | 区域级（默认） | 6,465 区域 | 1,160（覆盖 2,911 基因） | 182 | 869 | 614 | 3,640（覆盖 22,367 基因） | — | 1:27:04 / 142.2 GB |
+| 两亲本混合池 | 基因级 | 28,133 基因 | **8,667（30.8%）** | 1,794 | 6,814 | 4,526 | **6,332（22.5%）** | 8,667 / 8,667 | 50:56 / 140.7 GB |
+| 亲本样本 | 区域级（默认） | 6,465 区域 | 225（覆盖 461 基因） | 1,040 | 642 | 402 | 4,156 | — | 19:59 / 45.8 GB |
+| 亲本样本 | 基因级 | 28,133 基因 | **1,546（5.5%）** | 11,663 | 2,746 | 2,908 | **9,270（33.0%）** | 1,546 / 1,546 | 26:42 / 44.3 GB |
+
+- **信号**：基因级 recalled 基因数混合池 2,911 → 8,667（≈3.0×）、亲本批
+  461 → 1,546（≈3.4×）；混合池 ambig 从区域级覆盖 22,367 个基因降到 6,332
+  个基因（22.5%）。多基因区域里的“混算”是主因，按基因切分后大幅改善。
+- **定向自洽**：非打平 pair 中 sub1 距离严格小于 sub2 的占 100%（混合池
+  8,647/8,647、亲本批 1,515/1,515）；打平（`sub_tie`）混合池 20、亲本批 31
+  （按序号定向并标记）。
+- **零污染**：`target_*` 与不带 `--ploidy-genes` 的运行逐字节相同；基因级只动
+  ploidy 产物与 JSON 追加键。

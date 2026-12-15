@@ -128,9 +128,11 @@ reseq2gene predict out --ref-gff near_species.gff3
   序列：一条进 `sub1.fa`、一条进 `sub2.fa`（两个文件条数相同）；需要全部等位
   序列时加 `--ploidy-all`，才会额外写 `ploidy_alleles.fa`。
 
-注意多倍体判定的单位是**参考区域**而不是单个基因：位置相邻、加上两侧 flank
+注意多倍体判定的单位默认是**参考区域**而不是单个基因：位置相邻、加上两侧 flank
 后重叠的基因会合并成一个区域（本批 28,133 个基因合并成 6,465 个区域，每区
-1–58 个基因、中位 2 个），基因级结果仍按每个基因一行输出。
+1–58 个基因、中位 2 个），基因级结果仍按每个基因一行输出。需要逐基因单独判定
+时加 `--ploidy-genes`（opt-in，见 [docs/ploidy.md](docs/ploidy.md)「基因级代表
+视图」）。
 
 拿一次真实运行举例（默认自动 dup 分组开启）：基因里完整的 24,926 个
 （88.6%）、不全的 2,255 个（8.0%）、没拿到的 952 个（3.4%）；6,465 个区域里
@@ -155,9 +157,9 @@ reseq2gene predict out --ref-gff near_species.gff3
 | 安装 | conda 固定全部依赖版本，产物为单个可执行文件 | — | [docs/install.md](docs/install.md) |
 | assembly 主流程 | 从 reads 组装 contig，再定位到参考基因区，输出基因区序列与伪基因组 | 主线；三通道默认全开 | [docs/assembly.md](docs/assembly.md) |
 | 重复基因分组（dupscan） | 注释内串联/邻近重复基因分组，避免重复拷贝在定位时相互干扰 | 默认自动开启（internal）；`--dup-backend jcvi` 换后端，`--no-dup-groups` 关闭 | [docs/dup.md](docs/dup.md) |
-| 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布 | 可选 | [docs/pan.md](docs/pan.md) |
+| 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布；非多倍体输出 pan 代表序列 `pan_pseudo.fa` | 可选 | [docs/pan.md](docs/pan.md) |
 | F1 亚基因组分相 | `--phase` 在候选亲本画布间为每条 contig 做互斥归属，按谱系输出各套序列；与 `--ploidy` 互斥 | 可选 | [docs/phase.md](docs/phase.md) |
-| 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量，默认输出每区域差异最大的一对（sub1/sub2）；`--ploidy-all` 才写全量等位序列 | 可选 | [docs/ploidy.md](docs/ploidy.md) |
+| 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量，默认输出每区域差异最大的一对（sub1/sub2）；`--ploidy-all` 写全量等位序列，`--ploidy-genes` 切基因级（opt-in） | 可选 | [docs/ploidy.md](docs/ploidy.md) |
 | 拼接收纳引擎 | miniprot 剪接比对通道；属内高分歧、多外显子基因的主要收纳来源 | 默认开启，`--no-spliced` 关闭 | [docs/spliced.md](docs/spliced.md) |
 | predict | 在样本数据上自训练 Augustus 模型并预测基因结构，附 gffcompare 评估 | 可选第二步，非默认推荐 | [docs/predict.md](docs/predict.md) |
 | 实测与性能 | dup、泛基因组、属内收纳 A/B 实测；运行时间与内存 | — | [docs/bench.md](docs/bench.md) |

@@ -1240,6 +1240,48 @@ fn ploidy_recall_canvas(
     (pp, names, recalls, lam_est)
 }
 
+/// 基因级 ploidy（`--ploidy-genes`，opt-in）：每个基因一个 locus（体域 = 基因体，
+/// body_shrink 强制 0），证据按基因体切分并优先用 `DupAnnotation.hap` 归属。
+fn ploidy_recall_genes_canvas(
+    cfg: &Config,
+    res: &target::TargetResult,
+    refs: &[target::RefRecord],
+    unitigs: &[Unitig],
+    coverage_peak: f64,
+) -> (
+    reseq_graph::ploidy::PloidyParams,
+    Vec<String>,
+    Vec<reseq_graph::ploidy::GeneLocusMeta>,
+    Vec<reseq_graph::ploidy::LocusRecall>,
+    f64,
+) {
+    use reseq_graph::ploidy::{self, PloidyParams};
+    let pp = PloidyParams {
+        ploidy: cfg.ploidy,
+        min_dosage: cfg.ploidy_min_dosage,
+        body_shrink: 0,
+        ..PloidyParams::default()
+    };
+    let refwin_gene = |seqid_idx: usize, s: i64, e: i64| -> Option<Vec<u8>> {
+        let rec = refs.get(seqid_idx)?;
+        if s < 0 || e <= s || e as usize > rec.seq.len() {
+            return None;
+        }
+        Some(rec.seq[s as usize..e as usize].to_ascii_uppercase())
+    };
+    let (genes, recalls, lam_est) = ploidy::recall_gene_regions(
+        &res.regions,
+        &res.purge,
+        unitigs,
+        &pp,
+        coverage_peak,
+        refwin_gene,
+        res.dup.as_ref(),
+    );
+    let names: Vec<String> = refs.iter().map(|r| r.accession.clone()).collect();
+    (pp, names, genes, recalls, lam_est)
+}
+
 /// ploidy JSON 注入面需要的计数集（聚成快照结构，参数面不涨）。
 struct PloidyJson {
     lam: f64,
@@ -1310,11 +1352,25 @@ fn run_ploidy_single(
     coverage_peak: f64,
 ) -> Result<(), Box<dyn Error>> {
     use reseq_graph::ploidy::{self, Verdict};
-    let (pp, names, recalls, lam_est) =
-        ploidy_recall_canvas(cfg, res, refs, unitigs, coverage_peak);
+    enum Loci {
+        Regions,
+        Genes(Vec<reseq_graph::ploidy::GeneLocusMeta>),
+    }
+    let (pp, names, recalls, lam_est, loci) = if cfg.ploidy_genes {
+        let (pp, names, genes, recalls, lam) =
+            ploidy_recall_genes_canvas(cfg, res, refs, unitigs, coverage_peak);
+        (pp, names, recalls, lam, Loci::Genes(genes))
+    } else {
+        let (pp, names, recalls, lam) =
+            ploidy_recall_canvas(cfg, res, refs, unitigs, coverage_peak);
+        (pp, names, recalls, lam, Loci::Regions)
+    };
     let tsv = std::path::PathBuf::from(format!("{}.ploidy.tsv", cfg.output.display()));
     let fa = std::path::PathBuf::from(format!("{}.ploidy_alleles.fa", cfg.output.display()));
-    let (nrow, nrec) = ploidy::write_ploidy_tsv(&tsv, &names, &res.regions, &recalls, &pp)?;
+    let (nrow, nrec) = match &loci {
+        Loci::Regions => ploidy::write_ploidy_tsv(&tsv, &names, &res.regions, &recalls, &pp)?,
+        Loci::Genes(genes) => ploidy::write_ploidy_tsv_genes(&tsv, &names, genes, &recalls, &pp)?,
+    };
     let cnt = |v: Verdict| recalls.iter().filter(|r| r.verdict == v).count();
     let ngenes: usize = res.regions.iter().map(|r| r.def.genes.len()).sum();
     let rmin = res
@@ -1341,15 +1397,24 @@ fn run_ploidy_single(
         cnt(Verdict::Ambig),
         nrow,
     );
-    eprintln!(
-        "[reseq2gene] ploidy: 判定单位=参考区域——{} 个基因合并为 {} 个区域（每区 {}–{} 个）；基因级结果见 target_gene_manifest.tsv",
-        ngenes,
-        res.regions.len(),
-        rmin,
-        rmax
-    );
+    match &loci {
+        Loci::Regions => eprintln!(
+            "[reseq2gene] ploidy: 判定单位=参考区域——{} 个基因合并为 {} 个区域（每区 {}–{} 个）；基因级结果见 target_gene_manifest.tsv",
+            ngenes,
+            res.regions.len(),
+            rmin,
+            rmax
+        ),
+        Loci::Genes(_) => eprintln!(
+            "[reseq2gene] ploidy: 判定单位=单个基因——{} 个基因（每个基因一个 locus）",
+            recalls.len()
+        ),
+    }
     if cfg.ploidy_all {
-        let nfa = ploidy::write_ploidy_alleles(&fa, &names, &res.regions, &recalls)?;
+        let nfa = match &loci {
+            Loci::Regions => ploidy::write_ploidy_alleles(&fa, &names, &res.regions, &recalls)?,
+            Loci::Genes(genes) => ploidy::write_ploidy_alleles_genes(&fa, &names, genes, &recalls)?,
+        };
         eprintln!(
             "[reseq2gene] ploidy: 全量等位序列 {} 条 → {}",
             nfa,
@@ -1359,8 +1424,14 @@ fn run_ploidy_single(
     let tsv2 = std::path::PathBuf::from(format!("{}.ploidy_top2.tsv", cfg.output.display()));
     let s1 = std::path::PathBuf::from(format!("{}.sub1.fa", cfg.output.display()));
     let s2 = std::path::PathBuf::from(format!("{}.sub2.fa", cfg.output.display()));
-    let (trow, tpair, ttie) =
-        ploidy::write_ploidy_top2(&tsv2, &s1, &s2, &names, &res.regions, &recalls)?;
+    let (trow, tpair, ttie) = match &loci {
+        Loci::Regions => {
+            ploidy::write_ploidy_top2(&tsv2, &s1, &s2, &names, &res.regions, &recalls)?
+        }
+        Loci::Genes(genes) => {
+            ploidy::write_ploidy_top2_genes(&tsv2, &s1, &s2, &names, genes, &recalls)?
+        }
+    };
     eprintln!(
         "[reseq2gene] ploidy-top2: 代表视图 {} 个位点（成对 {}，其中 sub_tie {}；collapsed/single 只出一条、lowdepth/absence/ambig 不进表）→ {}；sub1.fa {} 条 / sub2.fa {} 条（每对一条进 sub1、一条进 sub2）",
         trow,
@@ -1740,11 +1811,119 @@ fn run_pan_assembly(
         }
     })?;
     eprintln!("[reseq2gene] → {}", pan_path.display());
+    // 非多倍体 pan：输出 pan-locus 代表序列（每个 pan-locus 一条；覆盖比例最高，
+    // 平手锚画布优先；序列已含 dup 堆回与 xspecies 回填；坐标=所选成员基因体）。
+    if cfg.ploidy == 0 {
+        let pan_fa = std::path::PathBuf::from(format!("{}.pan_pseudo.fa", cfg.output.display()));
+        let pan_tsv = std::path::PathBuf::from(format!("{}.pan_pseudo.tsv", cfg.output.display()));
+        let (nrec, nloci) = reseq_graph::panloci::write_pan_pseudo(
+            &pan_fa,
+            &pan_tsv,
+            &names,
+            &targets,
+            &loci,
+            cfg.pan_anchor.as_deref(),
+        )?;
+        eprintln!(
+            "[reseq2gene] pan_pseudo: {}/{} 个 pan-locus 代表序列（覆盖比例最高；平手锚画布优先）→ {} / {}",
+            nrec,
+            nloci,
+            pan_fa.display(),
+            pan_tsv.display()
+        );
+    }
     // ---- G：多倍体位点召回（--ploidy，与 --phase 互斥）：画布只当坐标锚，
     // 四律逐画布独立成立；逐画布 ploidy.tsv，等位序列全画布一个文件（记录名
     // 带画布前缀）。参考仍逐画布重载（任一时刻只驻留一个基因组；召回共识序列
     // 驻留到 fasta 落盘——量级 = 目标区，不是基因组）。----
-    if cfg.ploidy > 0 {
+    if cfg.ploidy > 0 && cfg.ploidy_genes {
+        use reseq_graph::ploidy::{self, Verdict};
+        type GeneStore = (
+            String,
+            Vec<String>,
+            Vec<ploidy::GeneLocusMeta>,
+            Vec<ploidy::LocusRecall>,
+            f64,
+        );
+        let mut store: Vec<GeneStore> = Vec::new();
+        for (si, sp) in cfg.species.iter().enumerate() {
+            let refs = target::read_reference(&sp.genome)?;
+            let (pp, names, genes, recalls, lam) =
+                ploidy_recall_genes_canvas(cfg, &targets[si], &refs, unitigs, coverage_peak);
+            let stem = std::path::PathBuf::from(format!("{}.{}", cfg.output.display(), sp.name));
+            let art_sp = artifact_paths(&stem)?;
+            let tsv = std::path::PathBuf::from(format!("{}.ploidy.tsv", stem.display()));
+            let (nrow, _) = ploidy::write_ploidy_tsv_genes(&tsv, &names, &genes, &recalls, &pp)?;
+            let cnt = |v: Verdict| recalls.iter().filter(|r| r.verdict == v).count();
+            eprintln!(
+                "[reseq2gene] ploidy[{}]: P={} λ̂={:.1}｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}（表 {} 行）",
+                sp.name,
+                cfg.ploidy,
+                lam,
+                cnt(Verdict::Recalled),
+                cnt(Verdict::Collapsed),
+                cnt(Verdict::Single),
+                cnt(Verdict::LowDepth),
+                cnt(Verdict::Absence),
+                cnt(Verdict::Ambig),
+                nrow,
+            );
+            eprintln!(
+                "[reseq2gene] ploidy[{}]: 判定单位=单个基因——{} 个基因（每个基因一个 locus）",
+                sp.name,
+                recalls.len()
+            );
+            ploidy_json_inject(
+                cfg,
+                &art_sp.target_summary,
+                PloidyJson {
+                    lam,
+                    nrow,
+                    recalled: cnt(Verdict::Recalled),
+                    collapsed: cnt(Verdict::Collapsed),
+                    ambig: cnt(Verdict::Ambig),
+                    top2: None,
+                },
+            )?;
+            store.push((sp.name.clone(), names, genes, recalls, lam));
+        }
+        let fa = std::path::PathBuf::from(format!("{}.ploidy_alleles.fa", cfg.output.display()));
+        let cvs: Vec<ploidy::GenePloidyCanvas<'_>> = store
+            .iter()
+            .map(|(sp, names, genes, recalls, _)| {
+                (
+                    sp.as_str(),
+                    names.as_slice(),
+                    genes.as_slice(),
+                    recalls.as_slice(),
+                )
+            })
+            .collect();
+        if cfg.ploidy_all {
+            let nfa = ploidy::write_ploidy_alleles_multi_genes(&fa, &cvs)?;
+            eprintln!(
+                "[reseq2gene] ploidy: 全画布全量等位序列 {} 条 → {}",
+                nfa,
+                fa.display()
+            );
+        }
+        let tsv2 = std::path::PathBuf::from(format!("{}.ploidy_top2.tsv", cfg.output.display()));
+        let s1 = std::path::PathBuf::from(format!("{}.sub1.fa", cfg.output.display()));
+        let s2 = std::path::PathBuf::from(format!("{}.sub2.fa", cfg.output.display()));
+        let (trow, tpair, ttie) = ploidy::write_ploidy_top2_multi_genes(&tsv2, &s1, &s2, &cvs)?;
+        eprintln!(
+            "[reseq2gene] ploidy-top2: 全画布代表视图 {} 个位点（成对 {}，其中 sub_tie {}）→ {}；sub1.fa {} 条 / sub2.fa {} 条（每对一条进 sub1、一条进 sub2；collapsed/single 只出一条、lowdepth/absence/ambig 不进表）",
+            trow,
+            tpair,
+            ttie,
+            tsv2.display(),
+            tpair,
+            tpair
+        );
+        eprintln!(
+            "[reseq2gene] ploidy-top2: sub1=近参考侧、sub2=远侧——按位点局部标签、非全基因组分相亚基因组；准确归属请用 sub1/sub2 建多物种单基因树"
+        );
+    } else if cfg.ploidy > 0 {
         use reseq_graph::ploidy::{self, Verdict};
         let mut store: Vec<(String, Vec<String>, Vec<ploidy::LocusRecall>, f64)> = Vec::new();
         for (si, sp) in cfg.species.iter().enumerate() {

@@ -49,7 +49,20 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   species → gene / share / covered / copy, absent = MISSING). A single
   `--species` is equivalent to the old `--ref/--gff`; the default path is
   untouched.
-- The synthetic end-to-end test passes all 22 assertions: a species missing a
+- **Merged pan representative sequences (non-polyploid)**: without `--ploidy`
+  the run also writes `out.pan_pseudo.fa` + coordinate table
+  `out.pan_pseudo.tsv` (`#pan-pseudo v1`) — one representative sequence per
+  pan-locus: the member with the highest covered fraction; ties prefer the
+  anchor canvas (default first `--species`, changeable with `--pan-anchor`),
+  then species declaration order / gene name. The sequence is the chosen
+  member's canvas sample consensus (already includes dup pile-back and
+  xspecies backfill), with coordinates = that member's gene body (0-based
+  half-open, reference forward). The table carries species/gene/seqid/start/
+  end/length/covered_bp/covered_frac/share and member count (loci with no
+  available member get `-` fields and no fasta record). Downstream diploid
+  workflows can use this single file directly; with `--ploidy` the
+  representative views (sub1/sub2) take over.
+- The synthetic end-to-end test passes all assertions (including pan_pseudo representatives): a species missing a
   copy borrows one via `dup_share=xspecies` with coverage >1,000 bp, while the
   well-covered side stays **byte-identical** to its single-reference baseline
   (no impact).
