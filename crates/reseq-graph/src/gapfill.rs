@@ -253,7 +253,7 @@ fn process_batch(
             let mut reads = 0u64;
             let mut anchored = 0u64;
             for (s1, s2) in chunk {
-                for seq in [s1.as_ref(), s2.as_ref()] {
+                for seq in [s1.as_slice(), s2.as_slice()] {
                     if seq.is_empty() {
                         continue;
                     }
@@ -289,7 +289,7 @@ pub fn fill_region_gaps(
         refs,
         |cb| {
             for_each_read(left, right, seq_type, |a, b| {
-                batch.push((a.to_vec().into_boxed_slice(), b.to_vec().into_boxed_slice()));
+                batch.push((a.to_vec(), b.to_vec()));
                 if batch.len() >= BATCH_PAIRS {
                     cb(&batch);
                     batch.clear();

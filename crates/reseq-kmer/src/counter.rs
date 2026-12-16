@@ -368,31 +368,294 @@ fn read_sequences(
 }
 
 /// 一条 PE 读段对（缓存/计数共用；单端时第二项为空）。
-pub type ReadPair = (Box<[u8]>, Box<[u8]>);
+pub type ReadPair = (Vec<u8>, Vec<u8>);
+
+/// 单条缓存块：紧致编码 reads（默认 2-bit ACGT + 稀疏异常；异常占比高时退
+/// 4-bit；出现 16 符号表外字节才原样保存）。顺序与原始解码 reads 完全一致。
+pub(crate) enum PackedChunk {
+    TwoBit {
+        lens: Vec<u16>,
+        data: Vec<u8>,
+        exc: Vec<(u32, u8)>,
+    },
+    FourBit {
+        lens: Vec<u16>,
+        data: Vec<u8>,
+    },
+    Raw(Arc<Vec<ReadPair>>),
+}
+
+const SYM4: [u8; 16] = *b"ACGTNRYSWKMBDHVU";
+
+const fn make_lut2() -> [u8; 256] {
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t
+}
+const fn make_lut4() -> [u8; 256] {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 16 {
+        t[SYM4[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+}
+static LUT2: [u8; 256] = make_lut2();
+static LUT4: [u8; 256] = make_lut4();
+
+fn code4(b: u8) -> Option<u8> {
+    let c = LUT4[b as usize];
+    (c != 0xFF).then_some(c)
+}
+
+impl PackedChunk {
+    fn npairs(&self) -> usize {
+        match self {
+            Self::TwoBit { lens, .. } | Self::FourBit { lens, .. } => lens.len() / 2,
+            Self::Raw(raw) => raw.len(),
+        }
+    }
+
+    pub(crate) fn pack(pairs: Arc<Vec<ReadPair>>) -> Arc<Self> {
+        let mut lens: Vec<u16> = Vec::with_capacity(pairs.len() * 2);
+        let mut total = 0usize;
+        let mut bytes2 = 0usize;
+        for (a, b) in pairs.iter() {
+            if a.len() > u16::MAX as usize || b.len() > u16::MAX as usize {
+                return Arc::new(Self::Raw(pairs));
+            }
+            lens.push(a.len() as u16);
+            lens.push(b.len() as u16);
+            total = match total.checked_add(a.len() + b.len()) {
+                Some(v) if v <= u32::MAX as usize => v,
+                _ => return Arc::new(Self::Raw(pairs)),
+            };
+            bytes2 += a.len().div_ceil(4) + b.len().div_ceil(4);
+        }
+        if bytes2 > u32::MAX as usize {
+            return Arc::new(Self::Raw(pairs));
+        }
+        let mut data = Vec::with_capacity(bytes2);
+        let mut exc: Vec<(u32, u8)> = Vec::new();
+        let mut four_ok = true;
+        let mut use_exc = true;
+        let mut base_i = 0u32;
+        for (a, b) in pairs.iter() {
+            for seq in [a.as_slice(), b.as_slice()] {
+                let len = seq.len();
+                let mut off = 0usize;
+                while off < len {
+                    let take = (len - off).min(4);
+                    let c0 = LUT2[seq[off] as usize];
+                    let c1 = if take > 1 { LUT2[seq[off + 1] as usize] } else { 0 };
+                    let c2 = if take > 2 { LUT2[seq[off + 2] as usize] } else { 0 };
+                    let c3 = if take > 3 { LUT2[seq[off + 3] as usize] } else { 0 };
+                    let packed = ((c0 & 3) << 6)
+                        | ((c1 & 3) << 4)
+                        | ((c2 & 3) << 2)
+                        | (c3 & 3);
+                    data.push(packed);
+                    if (c0 | c1 | c2 | c3) & 4 != 0 {
+                        for k in 0..take {
+                            let ch = seq[off + k];
+                            if LUT2[ch as usize] >= 4 {
+                                if four_ok && code4(ch).is_none() {
+                                    four_ok = false;
+                                }
+                                if use_exc {
+                                    if (exc.len() as u64 + 1).saturating_mul(32) <= total as u64 {
+                                        exc.push((base_i + (off + k) as u32, ch));
+                                    } else {
+                                        use_exc = false;
+                                        exc.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    off += 4;
+                }
+                base_i += len as u32;
+            }
+        }
+        if !four_ok {
+            return Arc::new(Self::Raw(pairs));
+        }
+        if use_exc {
+            return Arc::new(Self::TwoBit { lens, data, exc });
+        }
+        let mut data4 = Vec::with_capacity(total.div_ceil(2) + pairs.len());
+        for (a, b) in pairs.iter() {
+            for seq in [a.as_slice(), b.as_slice()] {
+                let mut off = 0usize;
+                while off < seq.len() {
+                    let c0 = code4(seq[off]).unwrap_or(4);
+                    let c1 = if off + 1 < seq.len() {
+                        code4(seq[off + 1]).unwrap_or(4)
+                    } else {
+                        0
+                    };
+                    data4.push((c0 << 4) | c1);
+                    off += 2;
+                }
+            }
+        }
+        Arc::new(Self::FourBit {
+            lens,
+            data: data4,
+        })
+    }
+
+    fn decode_into(&self, out: &mut Vec<ReadPair>) {
+        let np = self.npairs();
+        if out.len() < np {
+            out.resize_with(np, || (Vec::new(), Vec::new()));
+        }
+        match self {
+            Self::Raw(raw) => {
+                for i in 0..np {
+                    out[i].0.clear();
+                    out[i].0.extend_from_slice(&raw[i].0);
+                    out[i].1.clear();
+                    out[i].1.extend_from_slice(&raw[i].1);
+                }
+            }
+            Self::TwoBit { lens, data, exc } => {
+                let mut di = 0usize;
+                let mut ex = 0usize;
+                let mut base_i = 0u32;
+                for i in 0..np {
+                    for which in 0..2 {
+                        let len = lens[2 * i + which] as usize;
+                        let dst = if which == 0 {
+                            &mut out[i].0
+                        } else {
+                            &mut out[i].1
+                        };
+                        dst.resize(len, 0);
+                        let nb = len.div_ceil(4);
+                        let src = &data[di..di + nb];
+                        di += nb;
+                        let full = len / 4;
+                        for (k, &b) in src.iter().take(full).enumerate() {
+                            let j = k * 4;
+                            dst[j] = b"ACGT"[((b >> 6) & 3) as usize];
+                            dst[j + 1] = b"ACGT"[((b >> 4) & 3) as usize];
+                            dst[j + 2] = b"ACGT"[((b >> 2) & 3) as usize];
+                            dst[j + 3] = b"ACGT"[(b & 3) as usize];
+                        }
+                        let rem = len % 4;
+                        if rem > 0 {
+                            let b = src[full];
+                            let j = full * 4;
+                            if rem >= 1 {
+                                dst[j] = b"ACGT"[((b >> 6) & 3) as usize];
+                            }
+                            if rem >= 2 {
+                                dst[j + 1] = b"ACGT"[((b >> 4) & 3) as usize];
+                            }
+                            if rem >= 3 {
+                                dst[j + 2] = b"ACGT"[((b >> 2) & 3) as usize];
+                            }
+                        }
+                        while ex < exc.len() && exc[ex].0 < base_i + len as u32 {
+                            let pos = (exc[ex].0 - base_i) as usize;
+                            if pos < len {
+                                dst[pos] = exc[ex].1;
+                            }
+                            ex += 1;
+                        }
+                        base_i += len as u32;
+                    }
+                }
+            }
+            Self::FourBit { lens, data } => {
+                let mut di = 0usize;
+                for i in 0..np {
+                    for which in 0..2 {
+                        let len = lens[2 * i + which] as usize;
+                        let dst = if which == 0 {
+                            &mut out[i].0
+                        } else {
+                            &mut out[i].1
+                        };
+                        dst.resize(len, 0);
+                        let nb = len.div_ceil(2);
+                        let src = &data[di..di + nb];
+                        di += nb;
+                        let full = len / 2;
+                        for (k, &b) in src.iter().take(full).enumerate() {
+                            let j = k * 2;
+                            dst[j] = SYM4[((b >> 4) & 15) as usize];
+                            dst[j + 1] = SYM4[(b & 15) as usize];
+                        }
+                        if len % 2 == 1 {
+                            dst[full * 2] = SYM4[((src[full] >> 4) & 15) as usize];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn feed(&self, cap: usize, decoded: &mut Vec<ReadPair>, f: &mut dyn FnMut(&[ReadPair])) {
+        if let Self::Raw(raw) = self {
+            if cap >= 4096 {
+                f(raw);
+            } else {
+                for sub in raw.chunks(cap) {
+                    f(sub);
+                }
+            }
+            return;
+        }
+        self.decode_into(decoded);
+        let np = self.npairs();
+        let slice = &decoded[..np];
+        if cap >= 4096 {
+            f(slice);
+        } else {
+            for sub in slice.chunks(cap) {
+                f(sub);
+            }
+        }
+    }
+}
 
 /// 计数阶段顺带缓存的解码 reads，供 scaffolding 直接复用，避免二次解压。
 pub struct CachedReads {
-    chunks: Vec<Arc<Vec<ReadPair>>>,
+    chunks: Vec<Arc<PackedChunk>>,
 }
 
 impl CachedReads {
-    pub(crate) fn from_chunks(chunks: Vec<Arc<Vec<ReadPair>>>) -> Self {
+    pub(crate) fn from_packed(chunks: Vec<Arc<PackedChunk>>) -> Self {
         Self { chunks }
     }
-    pub fn chunks(&self) -> &[Arc<Vec<ReadPair>>] {
-        &self.chunks
+    #[cfg(test)]
+    pub(crate) fn from_chunks(chunks: Vec<Arc<Vec<ReadPair>>>) -> Self {
+        let mut packed: Vec<Arc<PackedChunk>> = Vec::with_capacity(chunks.len());
+        for ch in chunks {
+            packed.push(PackedChunk::pack(ch));
+        }
+        Self { chunks: packed }
     }
     pub fn len(&self) -> usize {
-        self.chunks.iter().map(|c| c.len()).sum()
+        self.chunks.iter().map(|c| c.npairs()).sum()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
-/// 计数阶段解析出的 reads 复用源。`Ram` 常驻（~2×bases+开销）；`Disk` 流式
-/// 回读，峰值内存换一次顺序写/多轮顺序读（对 scaffold/gapfill/local-asm 的
-/// 消费者语义完全一致：同一解析顺序、批次边界无关）。Drop 即删临时文件。
+/// 计数阶段解析出的 reads 复用源。`Ram` 常驻紧致编码（2-bit ACGT + 稀疏
+/// 异常表，异常多时退 4-bit，超过符号表才原样保存；约 0.25 B/base + 长度表），
+/// 读取时按块解码到可复用缓冲；`Disk` 流式回读，峰值内存换一次顺序写/多轮
+/// 顺序读（对 scaffold/gapfill/local-asm 的消费者语义完全一致：同一解析顺序、
+/// 批次边界无关）。Drop 即删临时文件。
 pub enum ReadCache {
     Ram(CachedReads),
     Disk(DiskCache),
@@ -415,17 +678,9 @@ impl ReadCache {
         let cap = want_batch.max(1024);
         match self {
             Self::Ram(c) => {
-                if cap >= 4096 {
-                    // 与历史行为一致：整块直接喂，避免多余拷贝视图
-                    for ch in c.chunks() {
-                        f(ch);
-                    }
-                } else {
-                    for ch in c.chunks() {
-                        for sub in ch.chunks(cap) {
-                            f(sub);
-                        }
-                    }
+                let mut decoded: Vec<ReadPair> = Vec::new();
+                for ch in &c.chunks {
+                    ch.feed(cap, &mut decoded, &mut f);
                 }
             }
             Self::Disk(d) => d.stream(cap, &mut f),
@@ -467,7 +722,7 @@ impl DiskCache {
             let mut b = vec![0u8; nb];
             r.read_exact(&mut a).expect("缓存截断（A 序列）");
             r.read_exact(&mut b).expect("缓存截断（B 序列）");
-            buf.push((a.into_boxed_slice(), b.into_boxed_slice()));
+            buf.push((a, b));
             if buf.len() >= batch {
                 f(&buf);
                 buf.clear();
@@ -610,7 +865,7 @@ pub(crate) fn read_pairs(
                 }
                 (Some(a), Some(mut b)) => {
                     b.make_ascii_uppercase();
-                    cb((a.into_boxed_slice(), b.into_boxed_slice()))?;
+                    cb((a, b))?;
                 }
             }
         }
@@ -706,7 +961,8 @@ struct ShardWorkers {
 
 impl ShardWorkers {
     fn new(n: usize, k: usize) -> Self {
-        let nshard = n.next_power_of_two().min(MAX_SHARDS);
+        // 固定 64 分片：与历史 cpu64 基线分片布局一致，使计数表键序与 --cpu 无关。
+        let nshard = 64usize.min(MAX_SHARDS);
         let shift = if nshard <= 1 {
             0
         } else {
@@ -726,7 +982,7 @@ impl ShardWorkers {
                     match msg {
                         Msg::Batch(b) => {
                             for (s1, s2) in b.iter() {
-                                for seq in [s1.as_ref(), s2.as_ref()] {
+                                for seq in [s1.as_slice(), s2.as_slice()] {
                                     for_each_kmer(seq, k, |x| {
                                         let s = shard_of(x, shift, mask);
                                         if s % n == w {
@@ -815,7 +1071,7 @@ pub fn count_inputs(cfg: &CountConfig<'_>) -> Result<ShardedCounter, CommonError
     };
     for p in cfg.paths {
         read_sequences(p, cfg.seq_type, cfg.k, |seq| {
-            batch.push((seq.into_boxed_slice(), Box::new([])));
+            batch.push((seq, Vec::new()));
             if batch.len() >= BATCH_SEQS {
                 flush(&mut batch)?;
             }
@@ -856,7 +1112,7 @@ pub fn count_pairs_cached(
         ReadCacheMode::Disk(dir) => Some(DiskCacheWriter::create(dir)?),
         _ => None,
     };
-    let mut chunks: Vec<Arc<Vec<ReadPair>>> = Vec::new();
+    let mut chunks: Vec<Arc<PackedChunk>> = Vec::new();
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BATCH_SEQS);
     let mut workers = if n > 1 { Some(ShardWorkers::new(n, cfg.k)) } else { None };
     let mut single = if n == 1 { Some(CompactCounter::new()) } else { None };
@@ -875,13 +1131,13 @@ pub fn count_pairs_cached(
             } else {
                 let c = single.as_mut().unwrap();
                 for (s1, s2) in b.iter() {
-                    for seq in [s1.as_ref(), s2.as_ref()] {
+                    for seq in [s1.as_slice(), s2.as_slice()] {
                         for_each_kmer(seq, cfg.k, |x| c.add(x));
                     }
                 }
             }
             if matches!(mode, ReadCacheMode::Ram) {
-                chunks.push(b);
+                chunks.push(PackedChunk::pack(Arc::clone(&b)));
             }
             Ok(())
         };
@@ -900,7 +1156,7 @@ pub fn count_pairs_cached(
         None => ShardedCounter::from_single(single.take().unwrap()),
     };
     let cache = match mode {
-        ReadCacheMode::Ram => Some(ReadCache::Ram(CachedReads { chunks })),
+        ReadCacheMode::Ram => Some(ReadCache::Ram(CachedReads::from_packed(chunks))),
         ReadCacheMode::Disk(_) => Some(ReadCache::Disk(dw.take().unwrap().finish()?)),
         ReadCacheMode::None => {
             let _ = chunks;
@@ -1011,5 +1267,44 @@ mod tests {
         bv.sort();
         assert_eq!(av, bv);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn ram_cache_packed_roundtrip_and_batch_order() {
+        let mk = |s: &str| s.as_bytes().to_vec();
+        let clean = vec![
+            (mk("ACGTACGT"), mk("TTTTGGGGCCCC")),
+            (mk("G"), mk("")),
+            (mk("ACGTACGTACGTACG"), mk("CGTACGTACGTACGTACGTA")),
+        ];
+        // 少量 N/R 走 2-bit + 异常表
+        let few = vec![
+            (mk("ACGTNCGT"), mk("RYSWKMBDHVU")),
+            (mk("ACGT"), mk("ACGTN")),
+        ];
+        // 大量非 ACGT 触发 4-bit
+        let many = vec![(mk(&"N".repeat(400)), mk(&"R".repeat(300)))];
+        // 16 符号表外字节触发 Raw 回退
+        let raw = vec![(mk("ACGTXACGT"), mk("ACGT"))];
+        let chunks: Vec<Arc<Vec<ReadPair>>> = vec![
+            Arc::new(clean.clone()),
+            Arc::new(few.clone()),
+            Arc::new(many.clone()),
+            Arc::new(raw.clone()),
+        ];
+        let mut expect: Vec<ReadPair> = Vec::new();
+        for c in [&clean, &few, &many, &raw] {
+            expect.extend(c.iter().cloned());
+        }
+        let cache = ReadCache::Ram(CachedReads::from_chunks(chunks));
+        assert_eq!(cache.len(), expect.len());
+        for want_batch in [4096usize, 1024usize] {
+            let mut got: Vec<ReadPair> = Vec::new();
+            cache.for_each_batch(want_batch, |b| {
+                for p in b {
+                    got.push(p.clone());
+                }
+            });
+            assert_eq!(got, expect, "batch={want_batch}");
+        }
     }
 }

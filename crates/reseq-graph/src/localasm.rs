@@ -588,7 +588,7 @@ pub fn local_assemble_regions_with_evidence(
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BIN_BATCH);
     local_assemble_core(regions, refs, tmp_dir, p, |cb| {
         for_each_read(left, right, seq_type, |a, b| {
-            batch.push((a.to_vec().into_boxed_slice(), b.to_vec().into_boxed_slice()));
+            batch.push((a.to_vec(), b.to_vec()));
             if batch.len() >= BIN_BATCH {
                 cb(&batch);
                 batch.clear();
@@ -680,11 +680,11 @@ fn local_assemble_core(
                 let mut groups: Vec<(u32, usize)> = Vec::with_capacity(8);
                 let mut out: Vec<(Option<u32>, Option<u32>)> = Vec::with_capacity(chunk.len());
                 for (a, b) in chunk {
-                    let ra = index.anchor_region(a.as_ref(), p.stride, &mut hits, &mut groups);
+                    let ra = index.anchor_region(a.as_slice(), p.stride, &mut hits, &mut groups);
                     let rb = if b.is_empty() {
                         None
                     } else {
-                        index.anchor_region(b.as_ref(), p.stride, &mut hits, &mut groups)
+                        index.anchor_region(b.as_slice(), p.stride, &mut hits, &mut groups)
                     };
                     out.push((ra, rb));
                 }
@@ -698,15 +698,15 @@ fn local_assemble_core(
                 k += 1;
                 match (ra, rb) {
                     (Some(x), Some(y)) if x == y => {
-                        write_pair(writers, st, x, a.as_ref(), b.as_ref(), p.k)?;
+                        write_pair(writers, st, x, a.as_slice(), b.as_slice(), p.k)?;
                     }
                     (Some(x), Some(y)) => {
                         // 两端落到不同 region（罕见）：各写一份，保证局部组装有 mate。
-                        write_pair(writers, st, x, a.as_ref(), b.as_ref(), p.k)?;
-                        write_pair(writers, st, y, b.as_ref(), a.as_ref(), p.k)?;
+                        write_pair(writers, st, x, a.as_slice(), b.as_slice(), p.k)?;
+                        write_pair(writers, st, y, b.as_slice(), a.as_slice(), p.k)?;
                     }
-                    (Some(x), None) => write_pair(writers, st, x, a.as_ref(), b.as_ref(), p.k)?,
-                    (None, Some(y)) => write_pair(writers, st, y, b.as_ref(), a.as_ref(), p.k)?,
+                    (Some(x), None) => write_pair(writers, st, x, a.as_slice(), b.as_slice(), p.k)?,
+                    (None, Some(y)) => write_pair(writers, st, y, b.as_slice(), a.as_slice(), p.k)?,
                     (None, None) => {}
                 }
             }

@@ -575,7 +575,9 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
     let keys = lookup.keys();
     let nkeys = keys.len();
 
-    let nchunks = rayon::current_num_threads().max(1);
+    // 分块数固定（不再绑定 rayon 线程数）：确保 contigs/scaffolds 等产物
+    // 与 --cpu 无关、可跨机器逐字节复现；64 与历史冻结守卫基线一致。
+    let nchunks = 64usize;
     let chunk = nkeys.div_ceil(nchunks).max(1);
 
     let parts: Vec<(Vec<Unitig>, VisitedSet)> = keys
@@ -608,26 +610,24 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
                     local.push(walk_forward(lookup, &ctx, o, &mut visited));
                 }
             }
+            if local.capacity() > local.len() + local.len() / 4 {
+                local.shrink_to_fit();
+            }
             (local, visited)
         })
         .collect();
-
-    // 不要把容量按 k-mer 全表来估：Unitig 结构约 56 B，按全表容量会瞬间
-    // 申请几十 GB 地址空间。实测 solid 3.7 亿 k-mer → 1826 万 unitig。
-    let mut out: Vec<Unitig> = Vec::with_capacity(nkeys / 20 + 1024);
 
     // 合并各块 visited：块顺序与串行遍历键表的顺序一致，去重保留首次出现
     // 即可复现串行版本输出顺序。槽号模式下一张位图直接承接（1 bit/槽），
     // 旧"先拆 shard 再重插 64 片哈希集合"的 ~8 GB 瞬态被消掉。
     let mut visited = merge_visited(lookup, &parts);
-    for (local, _) in parts {
-        out.extend(local);
-    }
 
     // ---- 环（无起点连通分量）：数量少，串行收尾 ----
     // 先用并行扫描找出未被 step1 覆盖的节点（正常就是环上的节点），再串行
     // 提取。3.7 亿 key 的 visited 查询若串行做，随机访存会把这一步拖到与
     // step1 的 CPU 总量相当（分钟级→小时级）；并行后只剩环本身的行走成本。
+    // 先算 candidates 并释放 keys，再做 out 拼接，避免 keys（~6.4 GB）与
+    // 拼接峰值重叠。
     let candidates: Vec<u64> = keys
         .par_chunks(chunk)
         .map(|ks| {
@@ -640,6 +640,14 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
         .into_iter()
         .flatten()
         .collect();
+    drop(keys);
+
+    // 不要把容量按 k-mer 全表来估：Unitig 结构约 56 B，按全表容量会瞬间
+    // 申请几十 GB 地址空间。实测 solid 3.7 亿 k-mer → 1826 万 unitig。
+    let mut out: Vec<Unitig> = Vec::with_capacity(nkeys / 20 + 1024);
+    for (local, _) in parts {
+        out.extend(local);
+    }
 
     for c in candidates {
         let rc = revcomp_key(c, k);
@@ -656,15 +664,14 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
             }
         }
     }
-    drop(keys);
     drop(visited);
 
     // 去重但保留首次出现顺序：正/反向副本会保留与串行版本相同的那一份。
+    // 原地 retain 避免旧/新两份 out 缓冲同时驻留。
     let mut seen: FxHashSet<Vec<u8>> =
         FxHashSet::with_capacity_and_hasher(out.len(), Default::default());
-    out.into_iter()
-        .filter(|u| seen.insert(u.seq.clone()))
-        .collect()
+    out.retain(|u| seen.insert(u.seq.clone()));
+    out
 }
 
 /// 串行版 unitig 提取，供分桶路径处理"人工子图"。

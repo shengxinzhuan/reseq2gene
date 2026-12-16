@@ -174,14 +174,26 @@ is not a direct comparison; the table above is the full pipeline over all
 27,381 annotated genes + pseudo-genome + allele purging + secondary gap
 filling.
 
-**Mixed-pool memory fix (two parents mixed 1:1, four haplotypes)**: this
-batch's counting table has exactly 2^32 slots; the old `slot_mode` boundary
-misclassified a full table as "slots do not fit u32" and made the unitig stage
-fall back to u64 key sets (64-shard rehash), causing the transient peak.
-Allowing `slot_count ≤ 2^32` and dropping `keys`/`visited` earlier brought the
-same-flags single-run VmHWM from **141.9 to 99.5 GB (−42.4 GB, −29.9%)**, with
-all 27 output files (`contigs.fa`/`scaffolds.fa`/full `target_*`/`ploidy.tsv`)
-**byte-identical** to before; wall in that run was 37:41 → 43:27 (same-machine
-load variation, logically equivalent). The residual peak is dominated by the
-exact counting table (42.95 GB) plus the RAM read cache; for lower memory use
-the existing `--read-cache disk` / low-memory approximate backend.
+**Mixed-pool memory optimization measurements (two parents mixed 1:1, four
+haplotypes)**: this batch's counting table has exactly 2^32 slots; the old
+`slot_mode` boundary misclassified a full table as "slots do not fit u32" and
+made the unitig stage fall back to u64 key sets (64-shard rehash), causing the
+transient peak. Same-flags mixed-pool single-run results by step:
+1. Fixing the `slot_mode` boundary + releasing `keys`/`visited` earlier:
+   VmHWM **141.9 → 99.5 GB** (−42.4 GB); 27 outputs byte-identical;
+2. Packed RAM read-cache (2-bit ACGT + sparse exception table / 4-bit fallback,
+   decoded into reusable buffers) + concat-after-keys-drop unitig, in-place
+   dedup and per-chunk vector shrink: VmHWM **99.5 → 80.6 GB** (−18.9 GB);
+   the same 27 outputs still byte-identical;
+3. Fixed counting shards = 64 and unitig chunks = 64 (decoupled from `--cpu`;
+   deterministic output across thread counts; the 16-thread guards match the
+   historical `--cpu 64` frozen baselines ALL12/ALL13/ALL13/ALL14 + ALL5
+   byte-for-byte): final 16-thread mixed-pool VmHWM **75.0 GB** (cumulative
+   **141.9 → 75.0 GB, −66.9 GB / −47.1%**), count HWM 63.6→45.8 GB, unitig HWM
+   141.9→75.0 GB, and ploidy counts unchanged (recalled 8,870 / collapsed 1,933
+   / lowdepth 7,190 / absence 3,500 / ambig 6,640). Wall: 60:11 at 16 threads
+   (45:31 at 48 threads; different thread counts are not directly comparable).
+   The residual peak is dominated by the exact counting table (42.95 GB), the
+   packed read cache (~5.5 GB) and unitig temporaries; the existing
+   `--read-cache disk` / low-memory approximate backends remain available for
+   even lower memory.

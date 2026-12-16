@@ -17,8 +17,8 @@ use reseq_common::error::CommonError;
 
 use crate::bf::{BloomGate, Gate};
 use crate::counter::{
-    shard_of, CachedReads, CompactCounter, CountConfig, Msg, ReadCache, ReadCacheMode, ReadPair,
-    ShardedCounter, BATCH_SEQS, CHANNEL_BOUND, MAX_SHARDS,
+    shard_of, CachedReads, CompactCounter, CountConfig, Msg, PackedChunk, ReadCache,
+    ReadCacheMode, ReadPair, ShardedCounter, BATCH_SEQS, CHANNEL_BOUND, MAX_SHARDS,
 };
 use crate::counter::{read_pairs, DiskCacheWriter};
 use crate::kmer::for_each_kmer;
@@ -34,7 +34,8 @@ struct SketchWorkers {
 
 impl SketchWorkers {
     fn new(n: usize, k: usize, bf_fp: f64, est_distinct: usize) -> Self {
-        let nshard = n.next_power_of_two().min(MAX_SHARDS);
+        // 固定 64 分片：与历史 cpu64 基线分片布局一致，使计数表键序与 --cpu 无关。
+        let nshard = 64usize.min(MAX_SHARDS);
         let shift = if nshard <= 1 {
             0
         } else {
@@ -58,7 +59,7 @@ impl SketchWorkers {
                     match msg {
                         Msg::Batch(b) => {
                             for (s1, s2) in b.iter() {
-                                for seq in [s1.as_ref(), s2.as_ref()] {
+                                for seq in [s1.as_slice(), s2.as_slice()] {
                                     for_each_kmer(seq, k, |x| {
                                         let s = shard_of(x, shift, mask);
                                         if s % n != w {
@@ -149,7 +150,7 @@ pub fn count_pairs_sketch(
         _ => None,
     };
     let want_chunks = matches!(mode, ReadCacheMode::Ram);
-    let mut chunks: Vec<Arc<Vec<ReadPair>>> = Vec::new();
+    let mut chunks: Vec<Arc<PackedChunk>> = Vec::new();
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BATCH_SEQS);
     let mut workers = if n > 1 {
         Some(SketchWorkers::new(n, cfg.k, bf_fp, est_distinct))
@@ -179,7 +180,7 @@ pub fn count_pairs_sketch(
             } else {
                 let (c, gate) = single.as_mut().unwrap();
                 for (s1, s2) in b.iter() {
-                    for seq in [s1.as_ref(), s2.as_ref()] {
+                    for seq in [s1.as_slice(), s2.as_slice()] {
                         for_each_kmer(seq, cfg.k, |x| {
                             if gate.gate(x) == Gate::Promote {
                                 c.add_promoted(x);
@@ -189,7 +190,7 @@ pub fn count_pairs_sketch(
                 }
             }
             if want_chunks {
-                chunks.push(b);
+                chunks.push(PackedChunk::pack(Arc::clone(&b)));
             }
             Ok(())
         };
@@ -211,7 +212,7 @@ pub fn count_pairs_sketch(
         }
     };
     let cache = match mode {
-        ReadCacheMode::Ram => Some(ReadCache::Ram(CachedReads::from_chunks(chunks))),
+        ReadCacheMode::Ram => Some(ReadCache::Ram(CachedReads::from_packed(chunks))),
         ReadCacheMode::Disk(_) => Some(ReadCache::Disk(dw.take().unwrap().finish()?)),
         ReadCacheMode::None => None,
     };
