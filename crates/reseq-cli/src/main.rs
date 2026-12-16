@@ -1229,6 +1229,7 @@ fn ploidy_recall_canvas(
         // 体域 = def 收缩 flank（区域由 gene±flank 合并而来；合并区多出的基因间
         // 段是共线内容，由同源池兜住），侧翼共线性不入剂量。
         body_shrink: cfg.flank.max(0),
+        ref_allele: cfg.ploidy_ref_allele,
         ..PloidyParams::default()
     };
     // 真参考窗口字节（同源池比对专用；`TargetRegion.seq` 是样本共识不可用）。
@@ -1278,6 +1279,7 @@ fn ploidy_recall_genes_canvas(
         // 保持默认 0（逐字节旧口径）。
         short_overlap_bp: 30,
         short_gene_max_bp: 500,
+        ref_allele: cfg.ploidy_ref_allele,
         ..PloidyParams::default()
     };
     let refwin_gene = |seqid_idx: usize, s: i64, e: i64| -> Option<Vec<u8>> {

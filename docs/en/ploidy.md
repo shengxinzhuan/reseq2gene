@@ -221,6 +221,42 @@ results into sequences:
   pattern: recalled 1,546 → 1,630 (+84), absence 2,908 → 1,915 (−993), λ̂
   stays 5.44, existing-evidence genes are unchanged, and `target_*` matches.
 
+### Reference homolog-pool accounting: `--ploidy-ref-allele` (opt-in)
+
+By default, placements matching the reference at ≥0.995 identity enter the
+homologous pool (`homol` column) but are not emitted as an independent allele —
+pool depth may be the conserved intersection of existing clusters rather than
+a separate reference-like allele. `--ploidy-ref-allele` (with `--ploidy`;
+works for both gene-level and `--ploidy-regions`, off by default = old
+behaviour) only examines loci that would otherwise be called `lowdepth`:
+
+- Consensus of kept non-reference clusters is compared column-wise with the
+  true reference to find **discriminating columns** (both bases callable and
+  different). Homologous DNA placements must cover those discriminating columns
+  and support the reference base there before a reference-like allele dosage is
+  estimated (weighted depth over covered discriminating columns ÷ λ̂).
+  Homologous fragments covering only conserved blocks do not count as evidence.
+- The estimated dosage must be ≥ `--ploidy-min-dosage`; after adding the
+  allele, total locus dosage must lie in `[0.6·P, P+0.5]`, and the capped
+  rule-4 consistency check (including the homologous pool) must pass. Then the
+  reference-like consensus is added as an independent cluster (its `contigs`
+  are the homologous placements; consensus is built in the output stage like
+  other alleles), upgrading `lowdepth` to `recalled`; `n_alleles` still obeys
+  `≤P`.
+- Once consumed as an allele, the `homol` column is left empty (shown as `-`;
+  same no-double-count convention as the `pool_only` case). The flag only accepts
+  candidates that actually become `recalled` and pass rules 3/4; it never
+  turns `lowdepth` into `ambig` and leaves all other verdict paths unchanged.
+- **Mixed-pool measurement (vs default gene-level v3)**: with
+  `--ploidy-ref-allele` on, recalled 8,870 → **10,670 (+1,800, +20.3%)** and
+  lowdepth 7,190 → **5,390 (−1,800)**; all other verdict counts are unchanged
+  (collapsed 1,933 / absence 3,500 / ambig 6,640). All 1,800 changed genes are
+  `lowdepth → recalled` (no other verdict path changed); `n_alleles` 2/3/4 =
+  1,537 / 262 / 1, median dosage 3.8, `homol` consumed and left empty; λ̂ stays
+  8.14, `target_*` is byte-identical, and orientation is 10,637/10,637 strict
+  (33 ties); wall/peak 43:52 / 145.4 GB (off: 37:41 / 141.9 GB; the extra time
+  is discriminating-column consensus accounting).
+
 ### Legacy region-level view: `--ploidy-regions` (opt-in)
 
 With `--ploidy-regions`, calling returns to the legacy unit: merged reference

@@ -87,6 +87,9 @@ pub struct PloidyParams {
     /// 短证据门仅对体域长度 ≤ 本值的基因开启（bp；0 = 不限制）。长基因里
     /// 数十 bp 碎片成百上千，全量参与两两比较会组合爆炸；默认只服务短基因。
     pub short_gene_max_bp: usize,
+    /// 参考同源池考据（opt-in）：lowdepth 候选若同源摆放覆盖了区分列并支持
+    /// 参考碱基，则把参考样共识作为独立等位入簇参与四律（默认 false 旧行为）。
+    pub ref_allele: bool,
     /// 对齐允许的坐标微调（bp），吸收小 indel。
     pub max_shift: i64,
     /// 分簇共识列投票多数阈值（同 target 主共识制式）。
@@ -106,6 +109,7 @@ impl Default for PloidyParams {
             min_overlap_bp: 60,
             short_overlap_bp: 0,
             short_gene_max_bp: 0,
+            ref_allele: false,
             max_shift: 10,
             min_majority: 0.6,
             min_complexity: 0.5,
@@ -845,6 +849,97 @@ fn diff_vs_ref(cons: &[u8], rs: &[u8]) -> (usize, usize) {
     (d, n)
 }
 
+/// 参考同源池的区分列考据：只在“已保留非参考簇一致判为与参考不同”的
+/// 体域列上，统计与参考 ≥0.995 一致的 DNA 摆放（hom）覆盖且支持参考碱基
+/// 的深度；返回 (参考等位剂量, 有覆盖的区分列数)。只有同源摆放真的覆盖
+/// 这些区分列才返回 Some——仅覆盖保守块的同源片段不构成参考等位证据。
+#[allow(clippy::too_many_arguments)]
+fn ref_allele_evidence(
+    ev: &[Ev],
+    hom: &[bool],
+    kept: &[AllelePart],
+    contigs: &ContigRefs<'_>,
+    refwin: &[u8],
+    bl: i64,
+    bh: i64,
+    p: &PloidyParams,
+    lam_cov: f64,
+) -> Option<(f64, usize)> {
+    if bl < 0 || bh <= bl {
+        return None;
+    }
+    let b0 = bl as usize;
+    let b1 = bh as usize;
+    if b1 > refwin.len() {
+        return None;
+    }
+    let rbody = &refwin[b0..b1];
+    let body_len = b1 - b0;
+    let mut disc = vec![false; body_len];
+    let mut any = false;
+    for part in kept {
+        let cons = part_consensus(part, ev, contigs, bl, bh, p.min_majority);
+        if cons.len() != body_len {
+            continue;
+        }
+        for (i, &r) in rbody.iter().enumerate() {
+            if bidx(r).is_some() && bidx(cons[i]).is_some() && cons[i] != r {
+                disc[i] = true;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut covered = vec![false; body_len];
+    let mut depth_w = 0.0f64;
+    for (i, &is_hom) in hom.iter().enumerate() {
+        if !is_hom {
+            continue;
+        }
+        let e = &ev[i];
+        let u = contigs.get(e.pl.contig);
+        let proj: std::borrow::Cow<'_, [u8]> = if e.pl.flip {
+            std::borrow::Cow::Owned(revcomp_seq(&u.seq))
+        } else {
+            std::borrow::Cow::Borrowed(&u.seq[..])
+        };
+        let mut supp = 0usize;
+        for (j, &b) in proj.iter().enumerate() {
+            let pos = e.pl.start + j as i64;
+            if pos < bl || pos >= bh {
+                continue;
+            }
+            let idx = (pos - bl) as usize;
+            if !disc[idx] {
+                continue;
+            }
+            if bidx(b).is_some() && b == rbody[idx] {
+                supp += 1;
+                covered[idx] = true;
+            }
+        }
+        if supp > 0 {
+            depth_w += u.cov_mean * supp as f64;
+        }
+    }
+    let union_cols = covered.iter().filter(|&&x| x).count();
+    if union_cols == 0 {
+        return None;
+    }
+    let dosage = (depth_w / union_cols as f64) / lam_cov.max(1e-9);
+    Some((dosage, union_cols))
+}
+
+fn capped_round_sum(kept: &[AllelePart], homol_d: f64, d_win: f64, pool_present: bool) -> f64 {
+    let mut sum: f64 = kept.iter().map(|pt| pt.dosage.round().max(0.0)).sum();
+    if pool_present {
+        sum += homol_d.round().max(0.0).min((d_win.round() - sum).max(0.0));
+    }
+    sum
+}
+
 /// 单点召回：同源池 → 分簇 → 不可判合并 → 剂量 → 四律判定。
 fn recall_one(
     region: usize,
@@ -1086,7 +1181,7 @@ fn recall_one(
     let pool_only = kept.is_empty() && pool_present;
     if pool_only {
         kept.push(AllelePart {
-            contigs: hom_ids,
+            contigs: hom_ids.clone(),
             depth: hom_sum,
             dosage: homol_d,
             het_sites: 0,
@@ -1096,12 +1191,72 @@ fn recall_one(
             ref_cmp: 0,
         });
     }
+    let d_locus_base = if !kept.is_empty() {
+        kept.iter().map(|pt| pt.dosage).sum()
+    } else {
+        d_win
+    };
+    // opt-in 参考同源池考据：仅候选将被判 lowdepth（非 pool_only、剂量在
+    // [0.25P,0.6P)）且同源摆放覆盖区分列支持参考碱基时，尝试把参考样
+    // 等位作为独立簇入账；只有入账后能升级为 recalled 且同时通过铁律 3/4
+    // 才接受（不把 lowdepth 改成 ambig，也不虚报）。
+    let mut ref_consumed = false;
+    let base_law4 =
+        (capped_round_sum(&kept, homol_d, d_win, pool_present) - d_win.round()).abs() >= 2.0;
+    if p.ref_allele
+        && pool_present
+        && !pool_only
+        && !kept.is_empty()
+        && kept.len() < p.ploidy
+        && !base_law4
+        && d_locus_base >= 0.25 * p.ploidy as f64
+        && d_locus_base < 0.6 * p.ploidy as f64
+    {
+        if let Some(refw) = refwin {
+            if let Some((d_ref, n_disc)) =
+                ref_allele_evidence(&ev, &hom, &kept, contigs, refw, bl, bh, p, lam_cov)
+            {
+                let new_d = d_locus_base + d_ref;
+                if d_ref >= p.min_dosage
+                    && new_d >= 0.6 * p.ploidy as f64
+                    && new_d <= p.ploidy as f64 + 0.5
+                {
+                    let mut trial = kept.clone();
+                    trial.push(AllelePart {
+                        contigs: hom_ids.clone(),
+                        depth: d_ref * lam_cov,
+                        dosage: d_ref,
+                        het_sites: n_disc,
+                        fragmented: false,
+                        consensus: None,
+                        diff_ref: 0,
+                        ref_cmp: 0,
+                    });
+                    let trial_sum = capped_round_sum(&trial, homol_d, d_win, pool_present);
+                    if (trial_sum - d_win.round()).abs() < 2.0 {
+                        trial.sort_by(|a, b| {
+                            b.dosage
+                                .partial_cmp(&a.dosage)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then(a.contigs[0].cmp(&b.contigs[0]))
+                        });
+                        kept = trial;
+                        ref_consumed = true;
+                    }
+                }
+            }
+        }
+    }
     let d_locus = if !kept.is_empty() {
         kept.iter().map(|pt| pt.dosage).sum()
     } else {
         d_win
     };
-    let col_hom = if pool_only { 0.0 } else { homol_d };
+    let col_hom = if pool_only || ref_consumed {
+        0.0
+    } else {
+        homol_d
+    };
     if d_locus < 0.25 * p.ploidy as f64 {
         return empty(Verdict::Absence, homol_d); // 深度不足声明的四分之一：判缺失
     }
@@ -1114,13 +1269,7 @@ fn recall_one(
     // 交集（L1：分簇读数已饱和 D，池一份都不另计），也可能含独立参考等位
     // （L4：分簇读数低于 D 的部分由池补足）。列与拷贝的映射在 kmer 层面
     // 不可判，取保守形式：池最多补到 D 的缺口，超出即交集、不足即疑缺。
-    let mut sum_round: f64 = kept.iter().map(|pt| pt.dosage.round().max(0.0)).sum();
-    if pool_present {
-        sum_round += homol_d
-            .round()
-            .max(0.0)
-            .min((d_win.round() - sum_round).max(0.0));
-    }
+    let sum_round = capped_round_sum(&kept, homol_d, d_win, pool_present);
     let law4 = !pool_only && (sum_round - d_win.round()).abs() >= 2.0;
     let mut verdict = if law4 {
         Verdict::Ambig
@@ -2638,5 +2787,56 @@ mod tests {
         assert_eq!(r1[0].verdict, Verdict::Recalled, "{:?}", r1[0]);
         assert_eq!(r1[0].n_alleles, 2);
         assert!(r1[0].parts.iter().all(|pt| (pt.dosage - 2.0).abs() < 1e-6));
+    }
+    #[test]
+    fn ref_allele_evidence_rescues_divergent_plus_reference_pair() {
+        // 2 份分化等位 + 1 份参考样等位：判别列上同源摆放直接支持参考碱基，
+        // opt-in 后参考样共识作为独立等位入簇，lowdepth → recalled×2。
+        let refseq = seq_of(9, 300);
+        let alt = mutate(&refseq, &[50, 120, 260]);
+        let r = region_with_seq(0, 300, vec![pl(0, 0, 300), pl(1, 0, 300)], refseq.clone());
+        let c = [unitig(&refseq, 1.0), unitig(&alt, 2.0)];
+        let mut p = params(4);
+        let old = one(&c, r.clone(), 1.0, &p);
+        assert_eq!(old.verdict, Verdict::LowDepth);
+        assert_eq!(old.n_alleles, 1);
+        p.ref_allele = true;
+        let got = one(&c, r, 1.0, &p);
+        assert_eq!(got.verdict, Verdict::Recalled, "{:?}", got);
+        assert_eq!(got.n_alleles, 2);
+        assert!(
+            (got.dosage_total - 3.0).abs() < 1e-6,
+            "{:.3}",
+            got.dosage_total
+        );
+        assert!((got.parts[0].dosage - 2.0).abs() < 1e-6);
+        assert!((got.parts[1].dosage - 1.0).abs() < 1e-6);
+        assert_eq!(got.homol_d, 0.0, "同源池被消费为参考等位后不双计");
+    }
+
+    #[test]
+    fn ref_allele_not_inferred_from_conserved_only_hom() {
+        // 同源摆放只在保守侧翼、未覆盖分化块的判别列：不得凭空造参考等位。
+        let refseq = seq_of(7, 300);
+        let a = mutate(&refseq, &[50, 80, 110]);
+        let b = mutate(&refseq, &[60, 90, 120]);
+        let mut r = region(
+            0,
+            300,
+            vec![pl(0, 0, 80), pl(3, 220, 80), pl(1, 80, 140), pl(2, 80, 140)],
+        );
+        r.seq = refseq.clone();
+        let c = [
+            unitig(&refseq[..80], 2.0),
+            unitig(&a[80..220], 1.0),
+            unitig(&b[80..220], 1.0),
+            unitig(&refseq[220..], 2.0),
+        ];
+        let mut p = params(4);
+        p.ref_allele = true;
+        let got = one(&c, r, 1.0, &p);
+        assert_eq!(got.verdict, Verdict::LowDepth, "{:?}", got);
+        assert_eq!(got.n_alleles, 2);
+        assert!((got.homol_d - 2.0).abs() < 1e-6);
     }
 }
