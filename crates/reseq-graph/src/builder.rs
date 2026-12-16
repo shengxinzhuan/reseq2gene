@@ -185,9 +185,15 @@ impl VisitedSet {
     /// 与 `merge_visited` 同一判别：表后端且总槽数可由 u32 表达 → 槽号模式。
     fn new_for<L: KmerLookup>(lookup: &L, capacity: usize) -> Self {
         if slot_mode(lookup) {
-            Self::Slots(FxHashSet::with_capacity_and_hasher(capacity, Default::default()))
+            Self::Slots(FxHashSet::with_capacity_and_hasher(
+                capacity,
+                Default::default(),
+            ))
         } else {
-            Self::Keys(FxHashSet::with_capacity_and_hasher(capacity, Default::default()))
+            Self::Keys(FxHashSet::with_capacity_and_hasher(
+                capacity,
+                Default::default(),
+            ))
         }
     }
 }
@@ -223,7 +229,11 @@ impl Visit for VisitedSet {
 
 #[inline]
 fn slot_mode<L: KmerLookup>(lookup: &L) -> bool {
-    (1..=(u32::MAX as usize)).contains(&lookup.slot_count())
+    // 槽号范围 0..slot_count-1；slot_count == 2^32 时最大槽号恰为
+    // u32::MAX，仍然放得进 u32（满表 2^32 槽是常见情形，不能按 >u32::MAX
+    // 误判退回键集合模式，否则 visited 会退化成 u64 哈希集合、瞬态爆内存）。
+    let n = lookup.slot_count();
+    n > 0 && (n as u128) <= (u32::MAX as u128) + 1
 }
 
 /// 槽号位图：原子 OR / 普通读。构造期各块并行置位（OR 满足交换律），
@@ -289,15 +299,13 @@ fn merge_visited<L: KmerLookup + Sync>(
 ) -> MergedVisited {
     if slot_mode(lookup) {
         let bits = Bitset::new(lookup.slot_count());
-        parts
-            .par_iter()
-            .for_each(|(_, v)| {
-                if let VisitedSet::Slots(s) = v {
-                    for &sl in s {
-                        bits.set(sl as usize);
-                    }
+        parts.par_iter().for_each(|(_, v)| {
+            if let VisitedSet::Slots(s) = v {
+                for &sl in s {
+                    bits.set(sl as usize);
                 }
-            });
+            }
+        });
         return MergedVisited::Bits(bits);
     }
     // ---- 键模式回退：分片并行插入（语义与旧实现一致） ----
@@ -316,14 +324,18 @@ fn merge_visited<L: KmerLookup + Sync>(
             v
         })
         .collect();
-    let total: usize = parts.iter().map(|(_, v)| match v {
-        VisitedSet::Keys(s) => s.len(),
-        VisitedSet::Slots(_) => 0,
-    }).sum();
+    let total: usize = parts
+        .iter()
+        .map(|(_, v)| match v {
+            VisitedSet::Keys(s) => s.len(),
+            VisitedSet::Slots(_) => 0,
+        })
+        .sum();
     let shards: Vec<FxHashSet<u64>> = (0..NSHARD)
         .into_par_iter()
         .map(|s| {
-            let mut set = FxHashSet::with_capacity_and_hasher(total / NSHARD + 1024, Default::default());
+            let mut set =
+                FxHashSet::with_capacity_and_hasher(total / NSHARD + 1024, Default::default());
             for part in &split {
                 for &k in &part[s] {
                     set.insert(k);
@@ -644,6 +656,8 @@ pub fn build_unitigs<L: KmerLookup + Sync>(lookup: &L, k: usize) -> Vec<Unitig> 
             }
         }
     }
+    drop(keys);
+    drop(visited);
 
     // 去重但保留首次出现顺序：正/反向副本会保留与串行版本相同的那一份。
     let mut seen: FxHashSet<Vec<u8>> =
@@ -1112,5 +1126,31 @@ mod tests {
                 assert_eq!(got, want, "k={k} seed={seed}");
             }
         }
+    }
+    #[test]
+    fn slot_mode_accepts_full_u32_slot_range() {
+        struct Fake(usize);
+        impl KmerLookup for Fake {
+            fn get(&self, _key: u64) -> Option<u16> {
+                None
+            }
+            fn len(&self) -> usize {
+                0
+            }
+            fn iter_counts(&self) -> Box<dyn Iterator<Item = (u64, u16)> + '_> {
+                Box::new(std::iter::empty())
+            }
+            fn slot_count(&self) -> usize {
+                self.0
+            }
+        }
+        assert!(!slot_mode(&Fake(0)));
+        assert!(slot_mode(&Fake(1 << 32)));
+        assert!(!slot_mode(&Fake((1 << 32) + 1)));
+        let mut c = CompactCounter::new();
+        for s in [b"AAAAA", b"CCCCC"] {
+            c.add(kmer::encode(s).unwrap());
+        }
+        assert!(slot_mode(&c));
     }
 }

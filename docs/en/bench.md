@@ -173,3 +173,15 @@ processes only the 353 loci and defines the task differently, so that figure
 is not a direct comparison; the table above is the full pipeline over all
 27,381 annotated genes + pseudo-genome + allele purging + secondary gap
 filling.
+
+**Mixed-pool memory fix (two parents mixed 1:1, four haplotypes)**: this
+batch's counting table has exactly 2^32 slots; the old `slot_mode` boundary
+misclassified a full table as "slots do not fit u32" and made the unitig stage
+fall back to u64 key sets (64-shard rehash), causing the transient peak.
+Allowing `slot_count ≤ 2^32` and dropping `keys`/`visited` earlier brought the
+same-flags single-run VmHWM from **141.9 to 99.5 GB (−42.4 GB, −29.9%)**, with
+all 27 output files (`contigs.fa`/`scaffolds.fa`/full `target_*`/`ploidy.tsv`)
+**byte-identical** to before; wall in that run was 37:41 → 43:27 (same-machine
+load variation, logically equivalent). The residual peak is dominated by the
+exact counting table (42.95 GB) plus the RAM read cache; for lower memory use
+the existing `--read-cache disk` / low-memory approximate backend.
