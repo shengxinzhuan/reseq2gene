@@ -31,10 +31,16 @@ use reseq_kmer::{kmer, SeqType};
 pub(crate) const BIN_BATCH: usize = 8192;
 
 use crate::builder::{build_unitigs_for_bucket, revcomp_seq, SolidView};
-use crate::target::{pack_loc, unpack_loc, RefRecord, TargetRegion};
+use crate::target::{
+    pack_loc, unpack_loc, PlacementSource, RefRecord, TargetPlacement, TargetRegion,
+};
 use crate::ukindex::UniqueIndex;
 
 const NBINS: usize = 64;
+
+type FillList = Vec<(usize, u8)>;
+type AssembledExtra = Vec<(Vec<u8>, f64, TargetPlacement)>;
+type RegionAsmOut = (u32, usize, u64, FillList, bool, AssembledExtra);
 
 #[derive(Debug, Clone)]
 pub struct LocalAsmParams {
@@ -56,6 +62,8 @@ pub struct LocalAsmParams {
     /// 填洞门槛。
     pub min_depth: u32,
     pub min_frac: f64,
+    /// 额外收集局部组装 contig 作为 ploidy 证据（默认 false = 逐字节旧行为）。
+    pub collect_evidence: bool,
 }
 
 impl Default for LocalAsmParams {
@@ -71,8 +79,19 @@ impl Default for LocalAsmParams {
             stride: 4,
             min_depth: 1,
             min_frac: 0.5,
+            collect_evidence: false,
         }
     }
+}
+
+/// 局部组装 contig 证据（按 region 存放；仅 `collect_evidence` 时非空）。
+/// `unitigs` 为全部画布内局部 contig 的拼接序列与覆盖度；`placements[r]`
+/// 指向 `unitigs` 的 placement（region 局部坐标，source=Dna）。只供 ploidy
+/// 旁路消费，不写入任何 target_* 产物。
+#[derive(Debug, Clone, Default)]
+pub struct LocalAsmEvidence {
+    pub unitigs: Vec<crate::types::Unitig>,
+    pub placements: Vec<Vec<TargetPlacement>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -241,7 +260,7 @@ fn chain_unitigs(
     k: usize,
     min_contig_bp: usize,
     max_branch: usize,
-) -> Vec<Vec<u8>> {
+) -> Vec<(Vec<u8>, f64)> {
     let n = unitigs.len();
     if n == 0 || k < 2 {
         return Vec::new();
@@ -302,18 +321,20 @@ fn chain_unitigs(
     };
 
     let mut used = vec![false; n];
-    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut out: Vec<(Vec<u8>, f64)> = Vec::new();
 
     let mut starts: Vec<usize> = (0..2 * n)
         .filter(|&oid| valid[oid / 2] && !used[oid / 2] && pred_count(oid) == 0)
         .collect();
     starts.sort_unstable();
 
-    let walk = |start: usize, used: &mut [bool], out: &mut Vec<Vec<u8>>| {
+    let walk = |start: usize, used: &mut [bool], out: &mut Vec<(Vec<u8>, f64)>| {
         if used[start / 2] {
             return;
         }
         let mut seq = oriented_seq(start);
+        let mut cov_w = seq.len() as f64;
+        let mut cov_sum = cov[start] * cov_w;
         used[start / 2] = true;
         let mut cur = start;
         let mut steps = 0usize;
@@ -338,12 +359,16 @@ fn chain_unitigs(
             });
             let nxt = choices[0];
             let s = oriented_seq(nxt);
+            let added = s.len().saturating_sub(k - 1);
             seq.extend_from_slice(&s[k - 1..]);
+            cov_w += added as f64;
+            cov_sum += cov[nxt] * added as f64;
             used[nxt / 2] = true;
             cur = nxt;
         }
         if seq.len() >= min_contig_bp {
-            out.push(seq);
+            let mean = if cov_w > 0.0 { cov_sum / cov_w } else { 0.0 };
+            out.push((seq, mean));
         }
     };
 
@@ -366,14 +391,16 @@ fn project_contig(
     idx: &LocalRefIndex,
     counts: &mut [[u32; 4]],
     p: &LocalAsmParams,
-) -> u64 {
+) -> (u64, Option<(i64, bool, usize)>) {
     let l = contig.len() as i64;
     if l < idx.k as i64 {
-        return 0;
+        return (0, None);
     }
     let rlen = r.seq.len() as i64;
     let k = idx.k;
     let mut hits = 0u64;
+    let mut votes: FxHashMap<(bool, i64), usize> = FxHashMap::default();
+    let mut best: Option<((bool, i64), usize)> = None;
     kmer::for_each_kmer_pos(contig, k, |off, canon, read_rev| {
         if off % p.stride != 0 {
             return;
@@ -388,6 +415,16 @@ fn project_contig(
         } else {
             pos as i64 - (l - k as i64 - off as i64)
         };
+        if p.collect_evidence {
+            let key = (plus, offset);
+            let c = votes.entry(key).or_insert(0);
+            *c += 1;
+            let c = *c;
+            match best {
+                Some((bk, bv)) if bv > c || (bv == c && bk < key) => {}
+                _ => best = Some((key, c)),
+            }
+        }
         for j in off..off + k {
             let rp = if plus {
                 offset + j as i64
@@ -403,7 +440,8 @@ fn project_contig(
             }
         }
     });
-    hits
+    let placement = best.and_then(|((plus, offset), v)| (v >= 2).then_some((offset, !plus, v)));
+    (hits, placement)
 }
 
 fn assemble_region(
@@ -411,7 +449,7 @@ fn assemble_region(
     refs: &[RefRecord],
     reads: &[Vec<u8>],
     p: &LocalAsmParams,
-) -> (usize, u64, Vec<(usize, u8)>) {
+) -> (usize, u64, FillList, AssembledExtra) {
     let mut counter = CompactCounter::new();
     for s in reads {
         kmer::for_each_kmer(s, p.k, |x| counter.add(x));
@@ -423,20 +461,37 @@ fn assemble_region(
     let unitigs = build_unitigs_for_bucket(&view, p.k);
     let contigs = chain_unitigs(&unitigs, p.k, p.min_contig_bp, p.max_branch);
     if contigs.is_empty() {
-        return (0, 0, Vec::new());
+        return (0, 0, Vec::new(), Vec::new());
     }
     let idx = LocalRefIndex::build(refs, r, p.anchor_k);
     let mut counts: Vec<[u32; 4]> = vec![[0u32; 4]; r.seq.len()];
     let mut contig_bp = 0u64;
     let mut mapped = 0usize;
-    for c in &contigs {
+    let mut extras: Vec<(Vec<u8>, f64, TargetPlacement)> = Vec::new();
+    for (c, cov_mean) in &contigs {
         contig_bp += c.len() as u64;
-        if project_contig(c, r, &idx, &mut counts, p) > 0 {
+        let (hits, place) = project_contig(c, r, &idx, &mut counts, p);
+        if hits > 0 {
             mapped += 1;
+            if let Some((start, flip, anchors)) = place {
+                extras.push((
+                    c.clone(),
+                    *cov_mean,
+                    TargetPlacement {
+                        qstart: 0,
+                        contig: 0,
+                        start,
+                        len: c.len(),
+                        flip,
+                        anchors,
+                        source: PlacementSource::Dna,
+                    },
+                ));
+            }
         }
     }
     if mapped == 0 {
-        return (0, contig_bp, Vec::new());
+        return (0, contig_bp, Vec::new(), Vec::new());
     }
     let refseq = &refs[r.def.seqid_idx].seq;
     let rstart = r.def.start.max(0) as usize;
@@ -468,7 +523,7 @@ fn assemble_region(
         }
         fills.push((off, base_of(chosen)));
     }
-    (contigs.len(), contig_bp, fills)
+    (contigs.len(), contig_bp, fills, extras)
 }
 
 fn bin_path(dir: &Path, b: usize) -> PathBuf {
@@ -512,8 +567,23 @@ pub fn local_assemble_regions(
     tmp_dir: &Path,
     p: &LocalAsmParams,
 ) -> Result<LocalAsmStats, CommonError> {
+    let (st, _) =
+        local_assemble_regions_with_evidence(regions, refs, left, right, seq_type, tmp_dir, p)?;
+    Ok(st)
+}
+
+/// 同 [`local_assemble_regions`]，额外返回供 ploidy 消费的局部 contig 证据。
+pub fn local_assemble_regions_with_evidence(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    left: &[PathBuf],
+    right: &[PathBuf],
+    seq_type: SeqType,
+    tmp_dir: &Path,
+    p: &LocalAsmParams,
+) -> Result<(LocalAsmStats, LocalAsmEvidence), CommonError> {
     if regions.is_empty() || left.is_empty() {
-        return Ok(LocalAsmStats::default());
+        return Ok((LocalAsmStats::default(), LocalAsmEvidence::default()));
     }
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BIN_BATCH);
     local_assemble_core(regions, refs, tmp_dir, p, |cb| {
@@ -539,8 +609,20 @@ pub fn local_assemble_regions_cached(
     tmp_dir: &Path,
     p: &LocalAsmParams,
 ) -> Result<LocalAsmStats, CommonError> {
+    let (st, _) = local_assemble_regions_cached_with_evidence(regions, refs, cache, tmp_dir, p)?;
+    Ok(st)
+}
+
+/// 同 [`local_assemble_regions_cached`]，额外返回供 ploidy 消费的局部 contig 证据。
+pub fn local_assemble_regions_cached_with_evidence(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    cache: &ReadCache,
+    tmp_dir: &Path,
+    p: &LocalAsmParams,
+) -> Result<(LocalAsmStats, LocalAsmEvidence), CommonError> {
     if regions.is_empty() || cache.is_empty() {
-        return Ok(LocalAsmStats::default());
+        return Ok((LocalAsmStats::default(), LocalAsmEvidence::default()));
     }
     local_assemble_core(regions, refs, tmp_dir, p, |cb| {
         // 分箱为顺序追加，批边界无关
@@ -555,10 +637,14 @@ fn local_assemble_core(
     tmp_dir: &Path,
     p: &LocalAsmParams,
     mut feed: impl FnMut(&mut dyn FnMut(&[ReadPair])) -> Result<(), CommonError>,
-) -> Result<LocalAsmStats, CommonError> {
+) -> Result<(LocalAsmStats, LocalAsmEvidence), CommonError> {
     let mut st = LocalAsmStats::default();
+    let mut ev = LocalAsmEvidence::default();
     if regions.is_empty() {
-        return Ok(st);
+        return Ok((st, ev));
+    }
+    if p.collect_evidence {
+        ev.placements = vec![Vec::new(); regions.len()];
     }
     let _ = fs::remove_dir_all(tmp_dir);
     fs::create_dir_all(tmp_dir)?;
@@ -670,7 +756,7 @@ fn local_assemble_core(
             .into_iter()
             .filter(|(rid, reads)| {
                 let r = &regions[*rid as usize];
-                reads.len() >= p.min_reads && r.seq.contains(&b'N')
+                reads.len() >= p.min_reads && (p.collect_evidence || r.seq.contains(&b'N'))
             })
             .collect();
         items.sort_unstable_by_key(|(rid, _)| *rid);
@@ -678,7 +764,7 @@ fn local_assemble_core(
             continue;
         }
         st.regions_attempted += items.len();
-        let results: Vec<(u32, usize, u64, Vec<(usize, u8)>, bool)> = items
+        let results: Vec<RegionAsmOut> = items
             .into_par_iter()
             .map(|(rid, reads)| {
                 let rid = rid as usize;
@@ -691,19 +777,40 @@ fn local_assemble_core(
                     false
                 };
                 let r = &regions[rid];
-                let (ncontig, cbp, fills) = assemble_region(r, refs, &reads, p);
-                (rid as u32, ncontig, cbp, fills, skipped)
+                let (ncontig, cbp, fills, extras) = assemble_region(r, refs, &reads, p);
+                (rid as u32, ncontig, cbp, fills, skipped, extras)
             })
             .collect();
-        for (rid, ncontig, cbp, fills, skipped) in results {
+        for (rid, ncontig, cbp, fills, skipped, extras) in results {
             let rid = rid as usize;
-            if skipped {
+            // collect_evidence 会额外跑无 N 的区域（仅给 ploidy 多取局部 contig）；
+            // 统计只记原本有 N 的局部组装工作，保证 summary 与无 ploidy 轨一致。
+            let had_n = regions[rid].seq.contains(&b'N');
+            if skipped && had_n {
                 st.skipped_big += 1;
             }
-            if ncontig > 0 {
+            if ncontig > 0 && had_n {
                 st.regions_with_contigs += 1;
                 st.contigs += ncontig;
                 st.contig_bp += cbp;
+            }
+            if p.collect_evidence && !ev.placements.is_empty() {
+                for (seq, cov_mean, mut pl) in extras {
+                    let n_kmers = seq.len().saturating_sub(p.k - 1);
+                    let cov_u = cov_mean.round().clamp(0.0, u16::MAX as f64) as u16;
+                    pl.contig = ev.unitigs.len();
+                    ev.unitigs.push(crate::types::Unitig {
+                        seq,
+                        cov_min: cov_u,
+                        cov_mean,
+                        cov_max: cov_u,
+                        n_kmers,
+                        lonely_left: false,
+                        lonely_right: false,
+                        bucket: 0,
+                    });
+                    ev.placements[rid].push(pl);
+                }
             }
             if !fills.is_empty() {
                 st.regions_filled += 1;
@@ -717,7 +824,7 @@ fn local_assemble_core(
         }
     }
     let _ = fs::remove_dir_all(tmp_dir);
-    Ok(st)
+    Ok((st, ev))
 }
 
 #[cfg(test)]
@@ -853,6 +960,68 @@ mod tests {
 
         assert!(regions[0].seq[250..350].iter().all(|&b| b == b'N'));
         assert_eq!(st.filled_positions, 0, "stats={st:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn collect_evidence_keeps_fills_and_exposes_placements() {
+        let refseq = rand_seq(1000, 15);
+        let mut rseq = refseq.clone();
+        for b in &mut rseq[300..700] {
+            *b = b'N';
+        }
+        let reads: Vec<Vec<u8>> = (0..=refseq.len() - 150)
+            .step_by(8)
+            .map(|s| refseq[s..s + 150].to_vec())
+            .collect();
+        let dir = test_dir("evidence");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("r.fq");
+        write_fastq(&fq, &reads);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let mut r_on = vec![region(&refseq, rseq.clone())];
+        let mut r_off = vec![region(&refseq, rseq)];
+        let p_off = LocalAsmParams {
+            min_reads: 10,
+            ..Default::default()
+        };
+        let p_on = LocalAsmParams {
+            min_reads: 10,
+            collect_evidence: true,
+            ..Default::default()
+        };
+        let st_off = local_assemble_regions(
+            &mut r_off,
+            &refs,
+            std::slice::from_ref(&fq),
+            &[],
+            SeqType::Fq,
+            &dir.join("bins_off"),
+            &p_off,
+        )
+        .unwrap();
+        let (st_on, ev) = local_assemble_regions_with_evidence(
+            &mut r_on,
+            &refs,
+            &[fq],
+            &[],
+            SeqType::Fq,
+            &dir.join("bins_on"),
+            &p_on,
+        )
+        .unwrap();
+        assert_eq!(r_on[0].seq, r_off[0].seq);
+        assert_eq!(st_on.filled_positions, st_off.filled_positions);
+        assert!(!ev.unitigs.is_empty(), "evidence must be collected");
+        assert_eq!(ev.placements.len(), 1);
+        assert!(!ev.placements[0].is_empty());
+        assert!(ev.unitigs.iter().all(|u| u.cov_mean > 0.0));
+        assert!(ev.placements[0]
+            .iter()
+            .all(|pl| pl.contig < ev.unitigs.len() && pl.source == PlacementSource::Dna));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -66,6 +66,7 @@ use reseq_common::error::CommonError;
 
 use crate::allele::{pair_identity, PurgeResult};
 use crate::builder::revcomp_seq;
+use crate::localasm::LocalAsmEvidence;
 use crate::target::{DupAnnotation, PlacementSource, TargetPlacement, TargetRegion};
 use crate::types::Unitig;
 
@@ -78,6 +79,14 @@ pub struct PloidyParams {
     pub min_dosage: f64,
     /// 可比对重叠下限（bp），同 purge 的 allele_min_bp 语义。
     pub min_overlap_bp: usize,
+    /// 短 contig 证据下限（bp；0 = 关闭，保持旧口径）：长度低于
+    /// `min_overlap_bp` 但 ≥ 本值的 contig，只要**整条**落在体域内（交叠 = 全长）
+    /// 即可入证据；与任何摆放/参考比对时有效重叠下限也降到本值。用于混合池
+    /// 短片段（N50 远低于 60bp）与短基因；区域级旧视图保持 0 不变。
+    pub short_overlap_bp: usize,
+    /// 短证据门仅对体域长度 ≤ 本值的基因开启（bp；0 = 不限制）。长基因里
+    /// 数十 bp 碎片成百上千，全量参与两两比较会组合爆炸；默认只服务短基因。
+    pub short_gene_max_bp: usize,
     /// 对齐允许的坐标微调（bp），吸收小 indel。
     pub max_shift: i64,
     /// 分簇共识列投票多数阈值（同 target 主共识制式）。
@@ -95,10 +104,34 @@ impl Default for PloidyParams {
             ploidy: 4,
             min_dosage: 0.6,
             min_overlap_bp: 60,
+            short_overlap_bp: 0,
+            short_gene_max_bp: 0,
             max_shift: 10,
             min_majority: 0.6,
             min_complexity: 0.5,
             body_shrink: 0,
+        }
+    }
+}
+
+/// 只读 contig 视图：主 cDBG unitig 表 + 可选局部组装 contig 表（ploidy
+/// 额外证据，索引 = main.len() + extra 下标）。避免为多来源证据克隆整张
+/// unitig 表。
+pub struct ContigRefs<'a> {
+    pub main: &'a [Unitig],
+    pub extra: &'a [Unitig],
+}
+
+impl<'a> ContigRefs<'a> {
+    pub fn new(main: &'a [Unitig], extra: &'a [Unitig]) -> Self {
+        Self { main, extra }
+    }
+    #[inline]
+    pub fn get(&self, idx: usize) -> &Unitig {
+        if idx < self.main.len() {
+            &self.main[idx]
+        } else {
+            &self.extra[idx - self.main.len()]
         }
     }
 }
@@ -229,6 +262,32 @@ fn body_span(reg: &TargetRegion, p: &PloidyParams) -> (i64, i64) {
     body_span_win(reg.def.end - reg.def.start, p)
 }
 
+/// 单条摆放进入证据所需的体域交叠下限：长 contig 仍要求 `min_overlap_bp`；
+/// 开启短证据门（`short_overlap_bp > 0`）时，短 contig 要求整条落在体域内
+/// （交叠 = 全长）且长度 ≥ 短证据下限；过短的 contig（< 短证据下限）返回
+/// 不可能达到的值（丢弃）。
+fn ev_min_overlap(pl_len: usize, p: &PloidyParams) -> i64 {
+    if p.short_overlap_bp == 0 || pl_len >= p.min_overlap_bp {
+        return p.min_overlap_bp as i64;
+    }
+    if pl_len < p.short_overlap_bp {
+        return i64::MAX / 4;
+    }
+    pl_len as i64
+}
+
+/// 两条摆放/参考窗的可比重叠下限：长-长仍用 `min_overlap_bp`；任一方是
+/// 短 contig（< `min_overlap_bp`）时用 `short_overlap_bp`（0 = 旧口径）。
+fn pair_min_overlap(a_len: usize, b_len: usize, p: &PloidyParams) -> usize {
+    if p.short_overlap_bp == 0 {
+        p.min_overlap_bp
+    } else if a_len.min(b_len) < p.min_overlap_bp {
+        p.short_overlap_bp
+    } else {
+        p.min_overlap_bp
+    }
+}
+
 /// 摆放与体域 [lo,hi) 的交叠长度（region 局部坐标，防出体部分计深度）。
 fn bclip(pl: &TargetPlacement, lo: i64, hi: i64) -> f64 {
     ((pl.start + pl.len as i64).min(hi) - pl.start.max(lo)).max(0) as f64
@@ -246,7 +305,8 @@ fn homologous(
     hi: i64,
     p: &PloidyParams,
 ) -> bool {
-    if !matches!(pl.source, PlacementSource::Dna) || bclip(pl, lo, hi) < p.min_overlap_bp as f64 {
+    let req = ev_min_overlap(pl.len, p);
+    if !matches!(pl.source, PlacementSource::Dna) || bclip(pl, lo, hi) < req as f64 {
         return false;
     }
     let s0 = lo.max(0) as usize;
@@ -274,8 +334,9 @@ fn homologous(
         source: PlacementSource::Dna,
     };
     // 参考序列无复杂度概念之外的比对通道：借用同一 pair_identity 制式。
-    match pair_identity(u, pl, &v, &vpl, 0.0, p.min_overlap_bp, 0.0, p.max_shift) {
-        Some((ident, valid, _)) => valid >= p.min_overlap_bp && ident >= 0.995,
+    let pair_min = pair_min_overlap(pl.len, s1 - s0, p);
+    match pair_identity(u, pl, &v, &vpl, 0.0, pair_min, 0.0, p.max_shift) {
+        Some((ident, valid, _)) => valid >= pair_min && ident >= 0.995,
         None => false,
     }
 }
@@ -338,6 +399,7 @@ pub fn recall_regions(
     coverage_peak_fallback: f64,
     refwin: impl Fn(usize) -> Option<Vec<u8>>,
 ) -> (Vec<LocusRecall>, f64) {
+    let crefs = ContigRefs::new(contigs, &[]);
     // purged 按 region 预分组（一次线性扫描）。
     let mut by_region: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
     for (i, pp) in purge.purged.iter().enumerate() {
@@ -360,7 +422,7 @@ pub fn recall_regions(
             if w < p.min_overlap_bp as f64 {
                 continue;
             }
-            total += contigs[e.pl.contig].cov_mean * w;
+            total += crefs.get(e.pl.contig).cov_mean * w;
             ivs.push((e.pl.start.max(bl), (e.pl.start + e.pl.len as i64).min(bh)));
         }
         depths.push(match cov_union(ivs) {
@@ -389,7 +451,7 @@ pub fn recall_regions(
         let mut rec = recall_one(
             ri,
             &ev,
-            contigs,
+            &crefs,
             regions[ri].def.end - regions[ri].def.start,
             rw.as_deref(),
             lam_est,
@@ -401,7 +463,7 @@ pub fn recall_regions(
             let cons: Vec<Option<Vec<u8>>> = rec
                 .parts
                 .iter()
-                .map(|pt| Some(part_consensus(pt, &ev, contigs, bl, bh, p.min_majority)))
+                .map(|pt| Some(part_consensus(pt, &ev, &crefs, bl, bh, p.min_majority)))
                 .collect();
             // G7：共识落盘顺带算到真参考的逐列距离（sub1/sub2 排序键；refwin
             // 就在此处，零额外比对）。切片与共识同在区域局部坐标网格上。
@@ -451,18 +513,29 @@ struct GeneSlot {
 fn assign_region_gene_ev(
     slots: &[GeneSlot],
     placements: &[TargetPlacement],
+    extra_placements: &[TargetPlacement],
+    extra_off: usize,
     purged_idx: &[usize],
     purge: &PurgeResult,
-    min_overlap_bp: i64,
+    p: &PloidyParams,
 ) -> Vec<Vec<Ev>> {
     let mut out: Vec<Vec<Ev>> = vec![Vec::new(); slots.len()];
-    let push_one = |pl: &TargetPlacement, is_purged: bool, out: &mut Vec<Vec<Ev>>| {
+    let push_one = |pl: &TargetPlacement, is_purged: bool, off: usize, out: &mut Vec<Vec<Ev>>| {
         let ps = pl.start;
         let pe = pl.start + pl.len as i64;
+        let min_ov = ev_min_overlap(pl.len, p);
+        let is_short = pl.len < p.min_overlap_bp;
         let mut cands: Vec<(usize, i64)> = Vec::new();
         for (si, s) in slots.iter().enumerate() {
+            if is_short
+                && p.short_overlap_bp > 0
+                && p.short_gene_max_bp > 0
+                && (s.hi - s.lo) > p.short_gene_max_bp as i64
+            {
+                continue; // 短证据门只服务短基因，长基因不接收短 contig
+            }
             let ov = pe.min(s.hi) - ps.max(s.lo);
-            if ov >= min_overlap_bp {
+            if ov >= min_ov {
                 cands.push((si, ov));
             }
         }
@@ -508,6 +581,7 @@ fn assign_region_gene_ev(
         for si in chosen {
             let s = &slots[si];
             let mut p2 = pl.clone();
+            p2.contig = pl.contig + off;
             p2.start = pl.start - s.lo;
             out[si].push(Ev {
                 pl: p2,
@@ -516,10 +590,13 @@ fn assign_region_gene_ev(
         }
     };
     for pl in placements {
-        push_one(pl, false, &mut out);
+        push_one(pl, false, 0, &mut out);
+    }
+    for pl in extra_placements {
+        push_one(pl, false, extra_off, &mut out);
     }
     for &pi in purged_idx {
-        push_one(&purge.purged[pi].placement, true, &mut out);
+        push_one(&purge.purged[pi].placement, true, 0, &mut out);
     }
     for v in out.iter_mut() {
         v.sort_by_key(|e| (e.pl.start, std::cmp::Reverse(e.pl.len), e.pl.contig));
@@ -532,20 +609,29 @@ fn assign_region_gene_ev(
 /// 成员的 `hap` 时其 contig 归属优先）。规则/λ̂ 估计与 [`recall_regions`] 相同，
 /// 返回 `(基因元数据, 召回表, λ̂)`，三者同序；`LocusRecall.region` = 基因 locus
 /// 下标（供 meta writer 索引）。
+#[allow(clippy::too_many_arguments)]
 pub fn recall_gene_regions(
     regions: &[TargetRegion],
     purge: &PurgeResult,
     contigs: &[Unitig],
+    extra: Option<&LocalAsmEvidence>,
     p: &PloidyParams,
     coverage_peak_fallback: f64,
     refwin_gene: impl Fn(usize, i64, i64) -> Option<Vec<u8>>,
     dup: Option<&DupAnnotation>,
 ) -> (Vec<GeneLocusMeta>, Vec<LocusRecall>, f64) {
+    let extra_unitigs: &[Unitig] = extra.map(|e| e.unitigs.as_slice()).unwrap_or(&[]);
+    let crefs = ContigRefs::new(contigs, extra_unitigs);
+    let extra_off = contigs.len();
     let p_gene = PloidyParams {
         body_shrink: 0,
         ..*p
     };
     let p = &p_gene;
+    let p_strict = PloidyParams {
+        short_overlap_bp: 0,
+        ..*p
+    };
     // purged 按 region 预分组（一次线性扫描）。
     let mut by_region: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
     for (i, pp) in purge.purged.iter().enumerate() {
@@ -581,25 +667,20 @@ pub fn recall_gene_regions(
         if slots.is_empty() {
             continue;
         }
-        let assigned = assign_region_gene_ev(
-            slots,
-            &reg.placements,
-            &by_region[ri],
-            purge,
-            p.min_overlap_bp as i64,
-        );
+        let assigned =
+            assign_region_gene_ev(slots, &reg.placements, &[], 0, &by_region[ri], purge, p);
         for (si, s) in slots.iter().enumerate() {
             let ev = &assigned[si];
             let win = s.hi - s.lo;
-            let (bl, bh) = body_span_win(win, p);
+            let (bl, bh) = body_span_win(win, &p_strict);
             let mut total = 0.0f64;
             let mut ivs: Vec<(i64, i64)> = Vec::new();
             for e in ev {
                 let w = bclip(&e.pl, bl, bh);
-                if w < p.min_overlap_bp as f64 {
+                if w < ev_min_overlap(e.pl.len, &p_strict) as f64 {
                     continue;
                 }
-                total += contigs[e.pl.contig].cov_mean * w;
+                total += crefs.get(e.pl.contig).cov_mean * w;
                 ivs.push((e.pl.start.max(bl), (e.pl.start + e.pl.len as i64).min(bh)));
             }
             depths[s.meta] = match cov_union(ivs) {
@@ -625,25 +706,62 @@ pub fn recall_gene_regions(
         if slots.is_empty() {
             continue;
         }
-        let assigned = assign_region_gene_ev(
-            slots,
-            &reg.placements,
-            &by_region[ri],
-            purge,
-            p.min_overlap_bp as i64,
-        );
+        let assigned =
+            assign_region_gene_ev(slots, &reg.placements, &[], 0, &by_region[ri], purge, p);
+        let extra_reg = extra
+            .and_then(|e| e.placements.get(ri))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let assigned_extra = if extra_reg.is_empty() {
+            Vec::new()
+        } else {
+            assign_region_gene_ev(slots, &[], extra_reg, extra_off, &[], purge, p)
+        };
         for (si, s) in slots.iter().enumerate() {
-            let ev = &assigned[si];
             let win = s.hi - s.lo;
+            let (bl, bh) = body_span_win(win, p);
+            // 旧口径严格证据（≥ min_overlap_bp）：只要存在就完全沿用旧证据集，
+            // 保住基线已判定的基因逐字节不变；局部组装 contig 证据补严格主证据
+            // 为空的基因；短 contig 证据最后兜底（仅短基因，且需两者皆空）。
+            let strict_owned: Option<Vec<Ev>> =
+                if assigned[si].iter().any(|e| e.pl.len < p.min_overlap_bp) {
+                    Some(
+                        assigned[si]
+                            .iter()
+                            .filter(|e| bclip(&e.pl, bl, bh) >= p.min_overlap_bp as f64)
+                            .cloned()
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+            let strict: &[Ev] = strict_owned.as_deref().unwrap_or(&assigned[si]);
+            let has_strict = !strict.is_empty();
+            let extra_ev: &[Ev] = if assigned_extra.is_empty() {
+                &[]
+            } else {
+                &assigned_extra[si]
+            };
+            let short_enabled = p.short_overlap_bp > 0
+                && (p.short_gene_max_bp == 0 || win <= p.short_gene_max_bp as i64);
+            let (ev, p_use): (&[Ev], &PloidyParams) = if has_strict {
+                (strict, &p_strict)
+            } else if !extra_ev.is_empty() {
+                (extra_ev, &p_strict)
+            } else if short_enabled {
+                (&assigned[si], p)
+            } else {
+                (strict, &p_strict)
+            };
             let meta = &metas[s.meta];
             let rw = refwin_gene(meta.seqid_idx, meta.start, meta.end);
-            let mut rec = recall_one(s.meta, ev, contigs, win, rw.as_deref(), lam_est, p);
+            let mut rec = recall_one(s.meta, ev, &crefs, win, rw.as_deref(), lam_est, p_use);
             if rec.verdict == Verdict::Recalled {
-                let (bl, bh) = body_span_win(win, p);
+                let (bl, bh) = body_span_win(win, p_use);
                 let cons: Vec<Option<Vec<u8>>> = rec
                     .parts
                     .iter()
-                    .map(|pt| Some(part_consensus(pt, ev, contigs, bl, bh, p.min_majority)))
+                    .map(|pt| Some(part_consensus(pt, ev, &crefs, bl, bh, p_use.min_majority)))
                     .collect();
                 let rsl = rw.as_deref().map(|w| {
                     let a = bl.max(0) as usize;
@@ -670,7 +788,7 @@ pub fn recall_gene_regions(
 fn part_consensus(
     part: &AllelePart,
     ev: &[Ev],
-    contigs: &[Unitig],
+    contigs: &ContigRefs<'_>,
     lo: i64,
     hi: i64,
     min_majority: f64,
@@ -681,7 +799,7 @@ fn part_consensus(
         if !part.contigs.contains(&e.pl.contig) {
             continue;
         }
-        let u = &contigs[e.pl.contig];
+        let u = contigs.get(e.pl.contig);
         let s: std::borrow::Cow<'_, [u8]> = if e.pl.flip {
             std::borrow::Cow::Owned(revcomp_seq(&u.seq))
         } else {
@@ -731,7 +849,7 @@ fn diff_vs_ref(cons: &[u8], rs: &[u8]) -> (usize, usize) {
 fn recall_one(
     region: usize,
     ev: &[Ev],
-    contigs: &[Unitig],
+    contigs: &ContigRefs<'_>,
     win: i64,
     refwin: Option<&[u8]>,
     lam_cov: f64,
@@ -745,7 +863,7 @@ fn recall_one(
     // 分簇、铁律 4 全部不可用——先丢弃，防止共线碎片把真等位拖进合并级联。
     let ev: Vec<Ev> = ev
         .iter()
-        .filter(|e| bclip(&e.pl, bl, bh) >= p.min_overlap_bp as f64)
+        .filter(|e| bclip(&e.pl, bl, bh) >= ev_min_overlap(e.pl.len, p) as f64)
         .cloned()
         .collect();
     // 窗口读数 D：铁律 4 交叉验证与无分簇位点的兜底读数。分母取证据**实际
@@ -754,7 +872,7 @@ fn recall_one(
     // 求和（各等位的 kmer 深度都真实落在同一列），读数 = 列均深 ÷ 单拷贝深。
     let total_depth: f64 = ev
         .iter()
-        .map(|e| contigs[e.pl.contig].cov_mean * bclip(&e.pl, bl, bh))
+        .map(|e| contigs.get(e.pl.contig).cov_mean * bclip(&e.pl, bl, bh))
         .sum();
     let mut ivs: Vec<(i64, i64)> = ev
         .iter()
@@ -786,7 +904,7 @@ fn recall_one(
     // ---- 同源池：体域内 ≥60bp 与真参考一致 ≥0.995 → 纯合内容，不入分簇 ----
     let hom: Vec<bool> = if let Some(rw) = refwin {
         ev.iter()
-            .map(|e| homologous(&contigs[e.pl.contig], &e.pl, rw, bl, bh, p))
+            .map(|e| homologous(contigs.get(e.pl.contig), &e.pl, rw, bl, bh, p))
             .collect()
     } else {
         vec![false; ev.len()]
@@ -797,7 +915,7 @@ fn recall_one(
     for (i, e) in ev.iter().enumerate() {
         if hom[i] {
             let w = bclip(&e.pl, bl, bh);
-            hom_sum += contigs[e.pl.contig].cov_mean * w;
+            hom_sum += contigs.get(e.pl.contig).cov_mean * w;
             hom_w += w;
             hom_ids.push(e.pl.contig);
         }
@@ -840,13 +958,19 @@ fn recall_one(
             {
                 continue; // 蛋白/PE 坐标非逐碱基精确：参与剂量不参与分簇
             }
+            let pair_min = pair_min_overlap(a.len, b.len, p);
+            let max_ov = (a.start + a.len as i64).min(b.start + b.len as i64 + p.max_shift)
+                - a.start.max(b.start - p.max_shift);
+            if max_ov < pair_min as i64 {
+                continue;
+            }
             if let Some((ident, valid, _)) = pair_identity(
-                &contigs[a.contig],
+                contigs.get(a.contig),
                 a,
-                &contigs[b.contig],
+                contigs.get(b.contig),
                 b,
                 0.0,
-                p.min_overlap_bp,
+                pair_min,
                 p.min_complexity,
                 p.max_shift,
             ) {
@@ -913,7 +1037,7 @@ fn recall_one(
         let mut wsum = 0.0f64;
         for &i in members {
             let w = bclip(&ev[i].pl, bl, bh);
-            psum += contigs[ev[i].pl.contig].cov_mean * w;
+            psum += contigs.get(ev[i].pl.contig).cov_mean * w;
             wsum += w;
         }
         let het_sites: usize = het_pairs
@@ -1654,10 +1778,11 @@ mod tests {
                 purged: false,
             })
             .collect();
+        let crefs = ContigRefs::new(contigs, &[]);
         recall_one(
             0,
             &ev,
-            contigs,
+            &crefs,
             reg.def.end - reg.def.start,
             (!reg.seq.is_empty()).then_some(reg.seq.as_slice()),
             lam_cov,
@@ -1954,7 +2079,8 @@ mod tests {
                 purged: true,
             },
         ];
-        let rec = recall_one(0, &ev, &c, 300, None, 1.0, &params(4));
+        let crefs = ContigRefs::new(&c, &[]);
+        let rec = recall_one(0, &ev, &crefs, 300, None, 1.0, &params(4));
         assert_eq!(rec.verdict, Verdict::Recalled);
         assert_eq!(rec.n_purged, 1);
         assert_eq!(rec.n_direct, 1);
@@ -1967,8 +2093,9 @@ mod tests {
         let x = mutate(&base, &[50]);
         let y = mutate(&base, &[200]);
         let c = [unitig(&x, 2.5), unitig(&y, 1.5)];
+        let crefs = ContigRefs::new(&c, &[]);
         let run = |order: [Ev; 2]| {
-            let r = recall_one(0, &order, &c, 300, None, 1.0, &params(4));
+            let r = recall_one(0, &order, &crefs, 300, None, 1.0, &params(4));
             (
                 r.verdict,
                 r.n_alleles,
@@ -2263,7 +2390,15 @@ mod tests {
             }],
             ..PurgeResult::default()
         };
-        let got = assign_region_gene_ev(&slots, &[only0, tie, hap_p], &[0], &purge, 60);
+        let got = assign_region_gene_ev(
+            &slots,
+            &[only0, tie, hap_p],
+            &[],
+            0,
+            &[0],
+            &purge,
+            &params(4),
+        );
         let g0: Vec<(i64, bool)> = got[0].iter().map(|e| (e.pl.start, e.purged)).collect();
         assert_eq!(g0, vec![(0, false), (50, false)]);
         let g1: Vec<(i64, bool)> = got[1].iter().map(|e| (e.pl.start, e.purged)).collect();
@@ -2344,6 +2479,7 @@ mod tests {
             &[reg],
             &PurgeResult::default(),
             &c,
+            None,
             &params(4),
             0.0,
             refwin,
@@ -2430,5 +2566,77 @@ mod tests {
             (metas[0].seqid.as_str(), metas[0].start, metas[0].end),
             ("chr1", 0, 10)
         );
+    }
+    #[test]
+    fn short_contig_inside_body_counts_when_short_gate_on() {
+        // 短基因/碎片化场景：两条 40bp 等位 contig 完整落在 150bp 体域内。
+        // 旧口径（short_overlap_bp=0）被 60bp 门槛整体丢弃 → absence；
+        // 开启短证据门（30）后整条入证据、按 30bp 比对接通 → recalled×2。
+        let body = seq_of(11, 150);
+        let a = mutate(&body, &[55, 65]);
+        let b = mutate(&body, &[60, 70]);
+        let mut r = region(0, 150, vec![pl(0, 50, 40), pl(1, 50, 40)]);
+        r.seq = body;
+        let c = [unitig(&a[50..90], 2.0), unitig(&b[50..90], 2.0)];
+        let old = one(&c, r.clone(), 1.0, &params(4));
+        assert_eq!(old.verdict, Verdict::Absence, "{:?}", old.verdict);
+        let mut ps = params(4);
+        ps.short_overlap_bp = 30;
+        let got = one(&c, r, 1.0, &ps);
+        assert_eq!(got.verdict, Verdict::Recalled, "{:?}", got);
+        assert_eq!(got.n_alleles, 2);
+        assert!(
+            got.parts.iter().all(|pt| (pt.dosage - 2.0).abs() < 1e-6),
+            "{:?}",
+            got.parts
+        );
+    }
+    #[test]
+    fn local_asm_extra_evidence_rescues_primary_absent_gene() {
+        // 主证据为空（direct=0 的 absence）的基因，可由局部组装 contig 证据补回。
+        // 证据源走独立 extra 索引空间（main.len() + idx），不动主 placements。
+        use crate::localasm::LocalAsmEvidence;
+        let refseq = seq_of(77, 300);
+        let a = mutate(&refseq, &[60, 90, 150, 210]);
+        let b = mutate(&refseq, &[70, 100, 160, 220]);
+        let mut reg = region(0, 300, Vec::new());
+        reg.def.genes = vec![Gene {
+            seqid: "chr1".into(),
+            start: 0,
+            end: 300,
+            name: "g1".into(),
+            strand: '+',
+        }];
+        let extra = LocalAsmEvidence {
+            unitigs: vec![unitig(&a, 2.0), unitig(&b, 2.0)],
+            placements: vec![vec![pl(0, 0, 300), pl(1, 0, 300)]],
+        };
+        let refwin = |si: usize, s: i64, e: i64| -> Option<Vec<u8>> {
+            (si == 0 && s == 0 && e == 300).then(|| refseq.clone())
+        };
+        let (_, r0, _) = recall_gene_regions(
+            &[reg.clone()],
+            &PurgeResult::default(),
+            &[],
+            None,
+            &params(4),
+            2.0,
+            refwin,
+            None,
+        );
+        assert_eq!(r0[0].verdict, Verdict::Absence, "{:?}", r0[0]);
+        let (_, r1, _) = recall_gene_regions(
+            &[reg],
+            &PurgeResult::default(),
+            &[],
+            Some(&extra),
+            &params(4),
+            2.0,
+            refwin,
+            None,
+        );
+        assert_eq!(r1[0].verdict, Verdict::Recalled, "{:?}", r1[0]);
+        assert_eq!(r1[0].n_alleles, 2);
+        assert!(r1[0].parts.iter().all(|pt| (pt.dosage - 2.0).abs() < 1e-6));
     }
 }

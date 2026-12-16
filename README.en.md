@@ -169,9 +169,9 @@ pure no-op.
 
 In one real run (default automatic dup grouping and gene-level calling on):
 24,926 genes complete (88.6%), 2,255 incomplete (8.0%), 952 not recovered
-(3.4%); among the 28,133 genes, 8,667 paired (30.8%) — so `sub1.fa` and
-`sub2.fa` each hold 8,667 sequences — 1,794 homozygous, 6,814 with missing
-copies, 4,526 without evidence, 6,332 inconsistent. Under the legacy
+(3.4%); among the 28,133 genes, 8,870 paired (31.5%) — so `sub1.fa` and
+`sub2.fa` each hold 8,870 sequences — 1,933 homozygous, 7,190 with missing
+copies, 3,500 without evidence, 6,640 inconsistent. Under the legacy
 region-level view (`--ploidy-regions`), 1,160 of 6,465 regions are paired,
 covering 2,911 genes. For row-by-row guidance see
 [docs/en/assembly.md](docs/en/assembly.md), "How to read the results", and

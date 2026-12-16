@@ -158,13 +158,13 @@ results into sequences:
 
 | Batch | Genes examined | Both alleles recovered (paired) | Copies all identical (homozygous, one sequence only) | Some copies missing | No evidence at all | Contradictory readings, no verdict | sub1 / sub2 | wall / peak |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 28,133 | 8,667 (30.8%) | 1,794 | 6,814 | 4,526 | 6,332 (22.5%) | 8,667 / 8,667 | 50:56 / 140.7 GB |
-| Parent sample (diploid; P=4 calibration control) | 28,133 | 1,546 (5.5%) | 11,663 | 2,746 | 2,908 | 9,270 (33.0%) | 1,546 / 1,546 | 26:42 / 44.3 GB |
+| Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 28,133 | 8,870 (31.5%) | 1,933 | 7,190 | 3,500 | 6,640 (23.6%) | 8,870 / 8,870 | 37:41 / 141.9 GB |
+| Parent sample (diploid; P=4 calibration control) | 28,133 | 1,630 (5.8%) | 11,963 | 3,051 | 1,915 | 9,574 (34.0%) | 1,630 / 1,630 | 27:03 / 44.3 GB |
 
 - **Counting your allele pairs**: read the `verdict` column of `ploidy.tsv`.
   "Paired" (`recalled`) genes have one sequence each in `sub1.fa` / `sub2.fa` —
-  mixed pool: 8,667 records in sub1.fa and 8,667 in sub2.fa (one per pair per
-  side), parent batch: 1,546 each; "homozygous" (`collapsed`) genes have
+  mixed pool: 8,870 records in sub1.fa and 8,870 in sub2.fa (one per pair per
+  side), parent batch: 1,630 each; "homozygous" (`collapsed`) genes have
   identical copies and yield one consensus, never a sub sequence; "missing
   copies", "no evidence" and "inconsistent" genes yield no sequences either.
 - **Why the parent batch has fewer paired and more homozygous loci**: the
@@ -173,9 +173,9 @@ results into sequences:
   homozygous collapse. The mixed pool combines both parents, so copy numbers
   approach four and the paired share rises.
 - **Trustworthy orientation**: among non-tie pairs, sub1's distance to the
-  reference is strictly smaller than sub2's in 100% of cases (8,647/8,647 mixed
-  pool, 1,515/1,515 parent batch); ties (`sub_tie`) are 20 in the mixed pool
-  and 31 in the parent batch (oriented by index and flagged). Both top2 tables
+  reference is strictly smaller than sub2's in 100% of cases (8,841/8,841 mixed
+  pool, 1,588/1,588 parent batch); ties (`sub_tie`) are 29 in the mixed pool
+  and 42 in the parent batch (oriented by index and flagged). Both top2 tables
   reconcile with the main table row by row, and main artifacts are
   byte-identical to runs without `--ploidy`.
 
@@ -195,8 +195,31 @@ results into sequences:
   number of genes.
 - **Banner**: an extra line `ploidy: 判定单位=单个基因——{N} 个基因（每个基因一个 locus）`
   (pan: `ploidy[sp]: ...`).
+- **Short-gene short-contig evidence gate**: a short gene (body ≤500 bp) with
+  no strict evidence (≥60 bp body overlap) may use contigs ≥30 bp that fall
+  entirely inside the gene body, with the comparison floor lowered to 30 bp;
+  genes with strict evidence keep the old evidence set unchanged, and long
+  genes never receive short contigs. λ̂ calibration still uses strict evidence
+  only, so verdicts of all other genes stay byte-identical.
+- **Local-assembly contig evidence (`--local-assemble`)**: local assembly
+  contigs plus coverage form an independent evidence source (also collected
+  when `--fill-gaps` already filled all N); in this first version they only
+  supplement genes whose strict primary evidence is empty (taking precedence
+  over short-contig evidence to avoid double-counting global unitigs). They
+  follow the DNA rules for clustering/homologous pool/four rules and are never
+  written to `target_*` or main placements. Local-assembly stats still count
+  only originally N-containing regions, so non-ploidy artifacts are unchanged.
 - **Zero pollution**: only ploidy artifacts and appended JSON keys change;
   `target_*` unchanged.
+- **v3 mixed-pool measurement (vs the previous gene-level default)**: recalled
+  8,667 → 8,870 (+203), collapsed 1,794 → 1,933, lowdepth 6,814 → 7,190,
+  absence 4,526 → 3,500 (−1,026), ambig 6,332 → 6,640; among the 2,423
+  baseline `direct:0` genes, 1,244 gained evidence and 1,026 changed verdict
+  (203 recalled / 139 collapsed / 376 lowdepth / 308 ambig), the other 218
+  remain absence; genes with existing evidence keep their verdicts, λ̂ stays
+  8.14, and `target_*` is byte-identical. The parent batch follows the same
+  pattern: recalled 1,546 → 1,630 (+84), absence 2,908 → 1,915 (−993), λ̂
+  stays 5.44, existing-evidence genes are unchanged, and `target_*` matches.
 
 ### Legacy region-level view: `--ploidy-regions` (opt-in)
 
@@ -213,10 +236,10 @@ default dup grouping):
 | Two-parent mixed pool | 6,465 | 1,160 (17.9%, covering 2,911 genes) | 182 (2.8%) | 869 | 614 | 3,640 (covering 22,367 genes) | 1:27:04 / 142.2 GB |
 | Parent sample | 6,465 | 225 (3.5%, covering 461 genes) | 1,040 (16.1%) | 642 | 402 | 4,156 | 19:59 / 45.8 GB |
 
-- **Mode comparison**: gene-level recalled genes rise from 2,911 to 8,667 in
-  the mixed pool (≈3.0×) and from 461 to 1,546 in the parent batch (≈3.4×);
-  mixed-pool ambig drops from 22,367 genes (region-level) to 6,332 genes
-  (22.5%). Mixing multiple genes in one region was the main loss.
+- **Mode comparison**: gene-level recalled genes rise from 2,911 to 8,870 in
+  the mixed pool (≈3.0×) and from 461 to 1,630 in the parent batch (≈3.5×);
+  mixed-pool ambig drops from 22,367 genes (region-level) to 6,640 genes
+  (23.6%). Mixing multiple genes in one region was the main loss.
 - **Region-level orientation**: mixed pool 1,159/1,159 non-tie pairs strictly
   oriented, 1 tie; parent batch 225/225 all strictly oriented.
 
@@ -239,6 +262,6 @@ measured effect of default dup grouping is modest (legacy region-level A/B:
 mixed pool recalled 1,193→1,160, ambig 3,712→3,640; parent batch recalled
 230→225, ambig 4,257→4,156) — evidence fragmentation plus multi-gene region
 mixing remained the main cause; the latter is now addressed by default
-gene-level calling (mixed-pool recalled genes 2,911 → 8,667, ambig genes
-22,367 → 6,332). Assembly fragmentation still leaves 22.5% of genes `ambig`
+gene-level calling (mixed-pool recalled genes 2,911 → 8,870, ambig genes
+22,367 → 6,640). Assembly fragmentation still leaves 23.6% of genes `ambig`
 and remains the main bottleneck.

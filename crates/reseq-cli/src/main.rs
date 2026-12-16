@@ -820,7 +820,14 @@ fn run_target_phase(
     grouping: Grouping<'_>,
     canvas_tag: Option<&str>,
     gene_drop: Option<&std::collections::BTreeSet<String>>,
-) -> Result<(target::TargetResult, TargetParams), Box<dyn Error>> {
+) -> Result<
+    (
+        target::TargetResult,
+        TargetParams,
+        Option<reseq_graph::localasm::LocalAsmEvidence>,
+    ),
+    Box<dyn Error>,
+> {
     let t_setup = Instant::now();
     let mut genes = target::parse_gff(gff_path)?;
     // G4 画布裁剪：被裁基因直接不出现在本画布任何常规产物（manifest 单独出
@@ -1102,6 +1109,7 @@ fn run_target_phase(
             );
         }
     }
+    let mut local_ev: Option<reseq_graph::localasm::LocalAsmEvidence> = None;
     if cfg.local_assemble {
         if read_left.is_empty() {
             eprintln!("[reseq2gene] --local-assemble 需要 reads 输入（--left/--single），已跳过");
@@ -1113,11 +1121,12 @@ fn run_target_phase(
                 min_contig_bp: cfg.local_min_contig,
                 max_branch: cfg.local_max_branch,
                 anchor_k: cfg.target_seed_k,
+                collect_evidence: cfg.ploidy > 0 && !cfg.ploidy_regions,
                 ..Default::default()
             };
             let tmp = std::path::PathBuf::from(format!("{}.local_asm", cfg.output.display()));
-            let ls = if let Some(cache) = &cached_reads {
-                reseq_graph::localasm::local_assemble_regions_cached(
+            let (ls, lev) = if let Some(cache) = &cached_reads {
+                reseq_graph::localasm::local_assemble_regions_cached_with_evidence(
                     &mut res.regions,
                     refs,
                     cache,
@@ -1125,7 +1134,7 @@ fn run_target_phase(
                     &lp,
                 )?
             } else {
-                reseq_graph::localasm::local_assemble_regions(
+                reseq_graph::localasm::local_assemble_regions_with_evidence(
                     &mut res.regions,
                     refs,
                     read_left,
@@ -1135,6 +1144,9 @@ fn run_target_phase(
                     &lp,
                 )?
             };
+            if lp.collect_evidence {
+                local_ev = Some(lev);
+            }
             res.stats.local_asm = true;
             res.stats.local_asm_reads = ls.reads_binned;
             res.stats.local_asm_contigs = ls.contigs;
@@ -1191,7 +1203,7 @@ fn run_target_phase(
         res.stats.pe_placements,
         skipped
     );
-    Ok((res, tp))
+    Ok((res, tp, local_ev))
 }
 
 /// 单画布倍性召回 worker（单参考与 pan 共用）：按声明 P 对 regions 召回。
@@ -1247,6 +1259,7 @@ fn ploidy_recall_genes_canvas(
     res: &target::TargetResult,
     refs: &[target::RefRecord],
     unitigs: &[Unitig],
+    extra: Option<&reseq_graph::localasm::LocalAsmEvidence>,
     coverage_peak: f64,
 ) -> (
     reseq_graph::ploidy::PloidyParams,
@@ -1260,6 +1273,11 @@ fn ploidy_recall_genes_canvas(
         ploidy: cfg.ploidy,
         min_dosage: cfg.ploidy_min_dosage,
         body_shrink: 0,
+        // 基因级默认启用短 contig 证据门（整条落在短基因体内即可入证据，
+        // 体域 ≤500bp 才开启以避免长基因碎片两两比较爆炸）；区域级旧视图
+        // 保持默认 0（逐字节旧口径）。
+        short_overlap_bp: 30,
+        short_gene_max_bp: 500,
         ..PloidyParams::default()
     };
     let refwin_gene = |seqid_idx: usize, s: i64, e: i64| -> Option<Vec<u8>> {
@@ -1273,6 +1291,7 @@ fn ploidy_recall_genes_canvas(
         &res.regions,
         &res.purge,
         unitigs,
+        extra,
         &pp,
         coverage_peak,
         refwin_gene,
@@ -1349,6 +1368,7 @@ fn run_ploidy_single(
     res: &target::TargetResult,
     refs: &[target::RefRecord],
     unitigs: &[Unitig],
+    extra: Option<&reseq_graph::localasm::LocalAsmEvidence>,
     coverage_peak: f64,
 ) -> Result<(), Box<dyn Error>> {
     use reseq_graph::ploidy::{self, Verdict};
@@ -1359,7 +1379,7 @@ fn run_ploidy_single(
     // 默认基因级；--ploidy-regions 回旧区域级视图（--ploidy-genes 仅兼容 no-op）。
     let (pp, names, recalls, lam_est, loci) = if !cfg.ploidy_regions {
         let (pp, names, genes, recalls, lam) =
-            ploidy_recall_genes_canvas(cfg, res, refs, unitigs, coverage_peak);
+            ploidy_recall_genes_canvas(cfg, res, refs, unitigs, extra, coverage_peak);
         (pp, names, recalls, lam, Loci::Genes(genes))
     } else {
         let (pp, names, recalls, lam) =
@@ -1650,6 +1670,8 @@ fn run_pan_assembly(
     let mut targets_opt: Vec<Option<target::TargetResult>> =
         (0..cfg.species.len()).map(|_| None).collect();
     let mut tps_opt: Vec<Option<TargetParams>> = (0..cfg.species.len()).map(|_| None).collect();
+    let mut local_evs: Vec<Option<reseq_graph::localasm::LocalAsmEvidence>> =
+        (0..cfg.species.len()).map(|_| None).collect();
     let order: Vec<usize> = if cfg.pan_prune {
         let mut o = vec![anchor_i];
         o.extend((0..names.len()).filter(|&i| i != anchor_i));
@@ -1685,7 +1707,7 @@ fn run_pan_assembly(
             .as_ref()
             .filter(|p| !p.per_species[si].is_empty())
             .map(|p| &p.per_species[si]);
-        let (mut res, tp) = run_target_phase(
+        let (mut res, tp, local_ev) = run_target_phase(
             cfg,
             unitigs,
             scaf_links,
@@ -1758,6 +1780,7 @@ fn run_pan_assembly(
         }
         targets_opt[si] = Some(res);
         tps_opt[si] = Some(tp);
+        local_evs[si] = local_ev;
     }
     let mut targets: Vec<target::TargetResult> = targets_opt
         .into_iter()
@@ -1849,8 +1872,14 @@ fn run_pan_assembly(
         let mut store: Vec<GeneStore> = Vec::new();
         for (si, sp) in cfg.species.iter().enumerate() {
             let refs = target::read_reference(&sp.genome)?;
-            let (pp, names, genes, recalls, lam) =
-                ploidy_recall_genes_canvas(cfg, &targets[si], &refs, unitigs, coverage_peak);
+            let (pp, names, genes, recalls, lam) = ploidy_recall_genes_canvas(
+                cfg,
+                &targets[si],
+                &refs,
+                unitigs,
+                local_evs[si].as_ref(),
+                coverage_peak,
+            );
             let stem = std::path::PathBuf::from(format!("{}.{}", cfg.output.display(), sp.name));
             let art_sp = artifact_paths(&stem)?;
             let tsv = std::path::PathBuf::from(format!("{}.ploidy.tsv", stem.display()));
@@ -2108,7 +2137,7 @@ fn run_pan_assembly(
             } else {
                 Grouping::Inline(&groups)
             };
-            let (mut res, tp) = run_target_phase(
+            let (mut res, tp, _local_ev) = run_target_phase(
                 cfg,
                 &f_unitigs,
                 &f_links,
@@ -2237,7 +2266,7 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
             None if cfg.no_dup_groups => Grouping::Off,
             None => Grouping::Auto,
         };
-        let (res, tp) = run_target_phase(
+        let (res, tp, local_ev) = run_target_phase(
             &cfg,
             &unitigs,
             &scaf_links,
@@ -2253,7 +2282,15 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         )?;
         write_target_artifacts(&cfg, &art, &res, &tp, &refs, &unitigs)?;
         if cfg.ploidy > 0 {
-            run_ploidy_single(&cfg, &art, &res, &refs, &unitigs, coverage_peak)?;
+            run_ploidy_single(
+                &cfg,
+                &art,
+                &res,
+                &refs,
+                &unitigs,
+                local_ev.as_ref(),
+                coverage_peak,
+            )?;
         }
     }
 
