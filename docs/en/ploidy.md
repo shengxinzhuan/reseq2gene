@@ -150,21 +150,23 @@ copies.
 
 ## Real-batch measurements (gene-level default)
 
-Ref-A reference, `--ploidy 4` (representative view and automatic dup grouping
-on by default), other flags as the full-feature batch runs; gene-level default
-calls one locus per gene across 28,133 genes. Every gene first gets a verdict
-in the main `ploidy.tsv`; the representative view turns only trustworthy
-results into sequences:
+Ref-A reference, `--ploidy 4` (representative view, automatic dup grouping and
+reference homolog-pool accounting on by default), other flags as the
+full-feature batch runs; gene-level default calls one locus per gene across
+28,133 genes. Every gene first gets a verdict in the main `ploidy.tsv`; the
+representative view turns only trustworthy results into sequences (table from
+a 16-thread run under same-machine parallel load; peak-memory optimization is
+in [bench.md](bench.md)):
 
 | Batch | Genes examined | Both alleles recovered (paired) | Copies all identical (homozygous, one sequence only) | Some copies missing | No evidence at all | Contradictory readings, no verdict | sub1 / sub2 | wall / peak |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 28,133 | 8,870 (31.5%) | 1,933 | 7,190 | 3,500 | 6,640 (23.6%) | 8,870 / 8,870 | 37:41 / 141.9 GB |
-| Parent sample (diploid; P=4 calibration control) | 28,133 | 1,630 (5.8%) | 11,963 | 3,051 | 1,915 | 9,574 (34.0%) | 1,630 / 1,630 | 27:03 / 44.3 GB |
+| Two-parent mixed pool (equal mix of both parents' reads; four haplotypes in theory) | 28,133 | 10,670 (37.9%) | 1,933 | 5,390 | 3,500 | 6,640 (23.6%) | 10,670 / 10,670 | 1:08:59 / 75.1 GB |
+| Parent sample (diploid; P=4 calibration control) | 28,133 | 1,969 (7.0%) | 11,963 | 2,710 | 1,915 | 9,576 (34.0%) | 1,969 / 1,969 | 37:27 / 34.6 GB |
 
 - **Counting your allele pairs**: read the `verdict` column of `ploidy.tsv`.
   "Paired" (`recalled`) genes have one sequence each in `sub1.fa` / `sub2.fa` —
-  mixed pool: 8,870 records in sub1.fa and 8,870 in sub2.fa (one per pair per
-  side), parent batch: 1,630 each; "homozygous" (`collapsed`) genes have
+  mixed pool: 10,670 records in sub1.fa and 10,670 in sub2.fa (one per pair per
+  side), parent batch: 1,969 each; "homozygous" (`collapsed`) genes have
   identical copies and yield one consensus, never a sub sequence; "missing
   copies", "no evidence" and "inconsistent" genes yield no sequences either.
 - **Why the parent batch has fewer paired and more homozygous loci**: the
@@ -173,9 +175,9 @@ results into sequences:
   homozygous collapse. The mixed pool combines both parents, so copy numbers
   approach four and the paired share rises.
 - **Trustworthy orientation**: among non-tie pairs, sub1's distance to the
-  reference is strictly smaller than sub2's in 100% of cases (8,841/8,841 mixed
-  pool, 1,588/1,588 parent batch); ties (`sub_tie`) are 29 in the mixed pool
-  and 42 in the parent batch (oriented by index and flagged). Both top2 tables
+  reference is strictly smaller than sub2's in 100% of cases (10,637/10,637
+  mixed pool, 1,917/1,917 parent batch); ties (`sub_tie`) are 33 in the mixed
+  pool and 52 in the parent batch (oriented by index and flagged). Both top2 tables
   reconcile with the main table row by row, and main artifacts are
   byte-identical to runs without `--ploidy`.
 
@@ -221,14 +223,17 @@ results into sequences:
   pattern: recalled 1,546 → 1,630 (+84), absence 2,908 → 1,915 (−993), λ̂
   stays 5.44, existing-evidence genes are unchanged, and `target_*` matches.
 
-### Reference homolog-pool accounting: `--ploidy-ref-allele` (opt-in)
+### Reference homolog-pool accounting (on by default; `--no-ploidy-ref-allele` turns it off)
 
-By default, placements matching the reference at ≥0.995 identity enter the
-homologous pool (`homol` column) but are not emitted as an independent allele —
-pool depth may be the conserved intersection of existing clusters rather than
-a separate reference-like allele. `--ploidy-ref-allele` (with `--ploidy`;
-works for both gene-level and `--ploidy-regions`, off by default = old
-behaviour) only examines loci that would otherwise be called `lowdepth`:
+Under the base four rules, placements matching the reference at ≥0.995
+identity enter the homologous pool (`homol` column) but are not automatically
+emitted as an independent allele — pool depth may be the conserved intersection
+of existing clusters rather than a separate reference-like allele. Reference
+homolog-pool accounting is now on by default (`--ploidy-ref-allele` is the
+default and kept as a compat no-op; `--no-ploidy-ref-allele` returns to the old
+rule-4-only lowdepth behaviour; applies to both gene-level and
+`--ploidy-regions`) and only examines loci that would otherwise be called
+`lowdepth`:
 
 - Consensus of kept non-reference clusters is compared column-wise with the
   true reference to find **discriminating columns** (both bases callable and
@@ -247,15 +252,15 @@ behaviour) only examines loci that would otherwise be called `lowdepth`:
   same no-double-count convention as the `pool_only` case). The flag only accepts
   candidates that actually become `recalled` and pass rules 3/4; it never
   turns `lowdepth` into `ambig` and leaves all other verdict paths unchanged.
-- **Mixed-pool measurement (vs default gene-level v3)**: with
-  `--ploidy-ref-allele` on, recalled 8,870 → **10,670 (+1,800, +20.3%)** and
-  lowdepth 7,190 → **5,390 (−1,800)**; all other verdict counts are unchanged
-  (collapsed 1,933 / absence 3,500 / ambig 6,640). All 1,800 changed genes are
-  `lowdepth → recalled` (no other verdict path changed); `n_alleles` 2/3/4 =
-  1,537 / 262 / 1, median dosage 3.8, `homol` consumed and left empty; λ̂ stays
-  8.14, `target_*` is byte-identical, and orientation is 10,637/10,637 strict
-  (33 ties); wall/peak 43:52 / 145.4 GB (off: 37:41 / 141.9 GB; the extra time
-  is discriminating-column consensus accounting).
+- **Real-batch A/B (default on vs `--no-ploidy-ref-allele` old four rules)**:
+  mixed pool recalled 8,870 → **10,670 (+1,800, +20.3%)**, lowdepth 7,190 →
+  **5,390 (−1,800)**; all other verdict counts are unchanged (collapsed 1,933
+  / absence 3,500 / ambig 6,640). All 1,800 changed genes are `lowdepth →
+  recalled` (no other verdict path changed); `n_alleles` 2/3/4 = 1,537 / 262 /
+  1, median dosage 3.8, `homol` consumed and left empty; λ̂ stays 8.14 and
+  `target_*` is byte-identical. Parent batch: recalled 1,630 → **1,969 (+339)**,
+  lowdepth 3,051 → **2,710 (−341)**, collapsed 11,963 / absence 1,915,
+  ambig 9,576, λ̂ stays 5.44, and orientation is 1,917/1,917 strict (52 ties).
 
 ### Legacy region-level view: `--ploidy-regions` (opt-in)
 
@@ -272,8 +277,8 @@ default dup grouping):
 | Two-parent mixed pool | 6,465 | 1,160 (17.9%, covering 2,911 genes) | 182 (2.8%) | 869 | 614 | 3,640 (covering 22,367 genes) | 1:27:04 / 142.2 GB |
 | Parent sample | 6,465 | 225 (3.5%, covering 461 genes) | 1,040 (16.1%) | 642 | 402 | 4,156 | 19:59 / 45.8 GB |
 
-- **Mode comparison**: gene-level recalled genes rise from 2,911 to 8,870 in
-  the mixed pool (≈3.0×) and from 461 to 1,630 in the parent batch (≈3.5×);
+- **Mode comparison**: gene-level recalled genes rise from 2,911 to 10,670 in
+  the mixed pool (≈3.7×) and from 461 to 1,969 in the parent batch (≈4.3×);
   mixed-pool ambig drops from 22,367 genes (region-level) to 6,640 genes
   (23.6%). Mixing multiple genes in one region was the main loss.
 - **Region-level orientation**: mixed pool 1,159/1,159 non-tie pairs strictly
@@ -298,6 +303,6 @@ measured effect of default dup grouping is modest (legacy region-level A/B:
 mixed pool recalled 1,193→1,160, ambig 3,712→3,640; parent batch recalled
 230→225, ambig 4,257→4,156) — evidence fragmentation plus multi-gene region
 mixing remained the main cause; the latter is now addressed by default
-gene-level calling (mixed-pool recalled genes 2,911 → 8,870, ambig genes
+gene-level calling (mixed-pool recalled genes 2,911 → 10,670, ambig genes
 22,367 → 6,640). Assembly fragmentation still leaves 23.6% of genes `ambig`
 and remains the main bottleneck.

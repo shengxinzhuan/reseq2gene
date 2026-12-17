@@ -135,13 +135,14 @@ reseq2gene predict out --ref-gff near_species.gff3
 [docs/ploidy.md](docs/ploidy.md)「旧区域级视图」）；`--ploidy-genes` 已默认、
 兼容保留为纯 no-op。
 
-拿一次真实运行举例（默认自动 dup 分组开启、默认基因级）：基因里完整的 24,926 个
-（88.6%）、不全的 2,255 个（8.0%）、没拿到的 952 个（3.4%）；28,133 个基因里
-成对的 8,870 个（31.5%）——于是 `sub1.fa` 和 `sub2.fa` 各有 8,870 条序列——纯合的
-1,933 个、缺份的 7,190 个、没证据的 3,500 个、对不上的 6,640 个。旧区域级
-（`--ploidy-regions`）口径下，6,465 个区域里成对 1,160 个、覆盖 2,911 个基因。
-怎么逐档核对见 [docs/assembly.md](docs/assembly.md)「结果怎么读」与
-[docs/ploidy.md](docs/ploidy.md)。
+拿一次真实运行举例（默认自动 dup 分组开启、默认基因级 + 默认参考同源池考据）：
+基因里完整的 24,926 个（88.6%）、不全的 2,255 个（8.0%）、没拿到的 952 个
+（3.4%）；28,133 个基因里成对的 10,670 个（37.9%）——于是 `sub1.fa` 和
+`sub2.fa` 各有 10,670 条序列——纯合的 1,933 个、缺份的 5,390 个、没证据的
+3,500 个、对不上的 6,640 个。旧区域级（`--ploidy-regions`）口径下，6,465 个
+区域里成对 1,160 个、覆盖 2,911 个基因；需要关掉参考同源池考据时加
+`--no-ploidy-ref-allele`。怎么逐档核对见 [docs/assembly.md](docs/assembly.md)
+「结果怎么读」与 [docs/ploidy.md](docs/ploidy.md)。
 
 关于 `predict`：该步骤可选，也不是默认推荐的首选。有 GPU 时可直接把
 `target_pseudo.fa` 交给 ANNEVO / Helixer / Tiberius；只需要快、不要求精确结构
@@ -161,7 +162,7 @@ reseq2gene predict out --ref-gff near_species.gff3
 | 重复基因分组（dupscan） | 注释内串联/邻近重复基因分组，避免重复拷贝在定位时相互干扰 | 默认自动开启（internal）；`--dup-backend jcvi` 换后端，`--no-dup-groups` 关闭 | [docs/dup.md](docs/dup.md) |
 | 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布；非多倍体输出 pan 代表序列 `pan_pseudo.fa` | 可选 | [docs/pan.md](docs/pan.md) |
 | F1 亚基因组分相 | `--phase` 在候选亲本画布间为每条 contig 做互斥归属，按谱系输出各套序列；与 `--ploidy` 互斥 | 可选 | [docs/phase.md](docs/phase.md) |
-| 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量；默认基因级（每个基因一个 locus，`--ploidy-regions` 回旧区域级），默认输出每对差异最大的一对（sub1/sub2），`--ploidy-all` 写全量等位序列 | 可选 | [docs/ploidy.md](docs/ploidy.md) |
+| 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量；默认基因级（每个基因一个 locus，`--ploidy-regions` 回旧区域级）+ 默认参考同源池考据（`--no-ploidy-ref-allele` 关闭），默认输出每对差异最大的一对（sub1/sub2），`--ploidy-all` 写全量等位序列 | 可选 | [docs/ploidy.md](docs/ploidy.md) |
 | 拼接收纳引擎 | miniprot 剪接比对通道；属内高分歧、多外显子基因的主要收纳来源 | 默认开启，`--no-spliced` 关闭 | [docs/spliced.md](docs/spliced.md) |
 | predict | 在样本数据上自训练 Augustus 模型并预测基因结构，附 gffcompare 评估 | 可选第二步，非默认推荐 | [docs/predict.md](docs/predict.md) |
 | 实测与性能 | dup、泛基因组、属内收纳 A/B 实测；运行时间与内存 | — | [docs/bench.md](docs/bench.md) |

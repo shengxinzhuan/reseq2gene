@@ -167,10 +167,11 @@ pub struct Config {
     /// 旧区域级视图（opt-in，配 `--ploidy`）：按合并后的参考区域判定（相邻
     /// 基因共享一个 locus），outputs 的 region 列/记录名为 `locusN`、坐标=区域窗。
     pub ploidy_regions: bool,
-    /// 参考同源池考据（opt-in，配 `--ploidy`）：在将判 lowdepth 的位点，若同源
-    /// 摆放覆盖区分列并支持参考碱基，则把参考样共识作为独立等位入簇参与四律；
-    /// 只在能升级为 recalled 且通过铁律 3/4 时接受（默认关 = 旧行为）。
+    /// 兼容保留：参考同源池考据已是 `--ploidy` 默认；写出为纯 no-op（旧脚本兼容）。
     pub ploidy_ref_allele: bool,
+    /// 关闭默认开启的参考同源池考据（opt-out，配 `--ploidy`）：回到只出旧四律
+    /// 的 lowdepth 行为。
+    pub no_ploidy_ref_allele: bool,
     /// 兼容保留：多倍体代表视图已默认开启；写出为纯 no-op（旧脚本兼容）。
     pub ploidy_top2: bool,
     /// 拼接受体蛋白招募通道——**默认开启**：零摆放 contig 交 miniprot 子进程
@@ -277,6 +278,7 @@ impl Default for Config {
             ploidy_genes: false,
             ploidy_regions: false,
             ploidy_ref_allele: false,
+            no_ploidy_ref_allele: false,
             ploidy_top2: false,
             spliced: false,
             no_spliced: false,
@@ -762,9 +764,12 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      共享一个 locus），输出 region 列/记录名为 locusN、坐标=区域窗
   --ploidy-genes    兼容保留：基因级判定（每个基因一个 locus，按基因体切证据、
                      dup_hap 归属优先）已默认开启，写出为纯 no-op
-  --ploidy-ref-allele  参考同源池考据（opt-in）：将判 lowdepth 的位点若同源摆放
-                     覆盖区分列并支持参考碱基，则把参考样共识作为独立等位入簇，
-                     仅在升级为 recalled 且通过四律时接受；默认关 = 旧行为
+  --ploidy-ref-allele  兼容保留：参考同源池考据（lowdepth 位点上同源摆放覆盖区分列
+                     并支持参考碱基时，把参考样共识作为独立等位入簇，仅在升级为
+                     recalled 且通过四律时接受）已默认开启，写出为纯 no-op
+  --no-ploidy-ref-allele
+                     关闭默认开启的参考同源池考据（opt-out，配 --ploidy）：回到
+                     只出旧四律的 lowdepth 行为
   --ploidy-min-dosage F
                      独立拷贝最低剂量（默认 0.6，范围 [0.1,0.9]）
   --ploidy-top2    兼容保留：代表视图已默认开启，写出为纯 no-op（旧脚本兼容）
@@ -1339,6 +1344,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             "--ploidy-genes" => cfg.ploidy_genes = true,
             "--ploidy-regions" => cfg.ploidy_regions = true,
             "--ploidy-ref-allele" => cfg.ploidy_ref_allele = true,
+            "--no-ploidy-ref-allele" => cfg.no_ploidy_ref_allele = true,
             "--ploidy-top2" => cfg.ploidy_top2 = true,
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
@@ -2125,6 +2131,12 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     if cfg.ploidy_ref_allele && cfg.ploidy == 0 {
         return Err(ParseError(
             "--ploidy-ref-allele 须配 --ploidy：参考同源池考据服务多倍体位点召回，二倍体默认管线没有多等位池"
+                .into(),
+        ));
+    }
+    if cfg.ploidy_ref_allele && cfg.no_ploidy_ref_allele {
+        return Err(ParseError(
+            "--ploidy-ref-allele 与 --no-ploidy-ref-allele 矛盾：参考同源池考据已默认开启，关闭只用 --no-ploidy-ref-allele"
                 .into(),
         ));
     }
@@ -2988,8 +3000,8 @@ mod tests {
             .concat()
         )
         .is_err());
-        // 参考同源池考据 opt-in：默认关、须配 --ploidy、配了置位
-        assert!(!c.ploidy_ref_allele);
+        // 参考同源池考据已默认；显式兼容旗标仍须配 --ploidy、配了置位；opt-out 可关闭
+        assert!(!c.ploidy_ref_allele && !c.no_ploidy_ref_allele);
         let c = parse(
             &[
                 &base[..],
@@ -2999,7 +3011,30 @@ mod tests {
         )
         .unwrap();
         assert!(c.ploidy_ref_allele);
+        let c = parse(
+            &[
+                &base[..],
+                &["--ploidy", "4", "--no-ploidy-ref-allele", "reads.fq"][..],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(c.no_ploidy_ref_allele && !c.ploidy_ref_allele);
         assert!(parse(&[&base[..], &["--ploidy-ref-allele", "reads.fq"][..]].concat()).is_err());
+        assert!(parse(
+            &[
+                &base[..],
+                &[
+                    "--ploidy",
+                    "4",
+                    "--ploidy-ref-allele",
+                    "--no-ploidy-ref-allele",
+                    "reads.fq"
+                ][..]
+            ]
+            .concat()
+        )
+        .is_err());
         // 兼容旗标 --ploidy-top2：仍须配 --ploidy；配了只是 no-op（解析置位）
         let c = parse(
             &[

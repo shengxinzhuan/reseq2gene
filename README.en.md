@@ -167,15 +167,16 @@ available via `--ploidy-regions` (opt-in; see [docs/en/ploidy.md](docs/en/ploidy
 "Legacy region-level view"). `--ploidy-genes` is now the default and kept as a
 pure no-op.
 
-In one real run (default automatic dup grouping and gene-level calling on):
-24,926 genes complete (88.6%), 2,255 incomplete (8.0%), 952 not recovered
-(3.4%); among the 28,133 genes, 8,870 paired (31.5%) — so `sub1.fa` and
-`sub2.fa` each hold 8,870 sequences — 1,933 homozygous, 7,190 with missing
-copies, 3,500 without evidence, 6,640 inconsistent. Under the legacy
-region-level view (`--ploidy-regions`), 1,160 of 6,465 regions are paired,
-covering 2,911 genes. For row-by-row guidance see
-[docs/en/assembly.md](docs/en/assembly.md), "How to read the results", and
-[docs/en/ploidy.md](docs/en/ploidy.md).
+In one real run (default automatic dup grouping, gene-level calling and
+reference homolog-pool accounting on): 24,926 genes complete (88.6%), 2,255
+incomplete (8.0%), 952 not recovered (3.4%); among the 28,133 genes, 10,670
+paired (37.9%) — so `sub1.fa` and `sub2.fa` each hold 10,670 sequences — 1,933
+homozygous, 5,390 with missing copies, 3,500 without evidence, 6,640
+inconsistent. Under the legacy region-level view (`--ploidy-regions`), 1,160
+of 6,465 regions are paired, covering 2,911 genes; add
+`--no-ploidy-ref-allele` to turn homolog-pool accounting off. For row-by-row
+guidance see [docs/en/assembly.md](docs/en/assembly.md), "How to read the
+results", and [docs/en/ploidy.md](docs/en/ploidy.md).
 
 About `predict`: it is optional and not the default recommendation. With a
 GPU, hand `target_pseudo.fa` directly to ANNEVO / Helixer / Tiberius; if
@@ -196,7 +197,7 @@ paired one-to-one with the English mirror.
 | Duplicate grouping (dupscan) | group tandem/proximal duplicate genes within the annotation so copies do not interfere during placement | on by default (internal); `--dup-backend jcvi` switches backend, `--no-dup-groups` turns it off | [docs/en/dup.md](docs/en/dup.md) |
 | Pangenome mode | use multiple reference canvases jointly (panorth / panloci / `--species`), with optional canvas pruning; non-polyploid runs output merged pan representatives `pan_pseudo.fa` | optional | [docs/en/pan.md](docs/en/pan.md) |
 | F1 sub-genome phasing | `--phase` assigns each contig exclusively to one candidate parental canvas and outputs per-lineage sequence sets; mutually exclusive with `--ploidy` | optional | [docs/en/phase.md](docs/en/phase.md) |
-| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; gene-level by default (one locus per gene, `--ploidy-regions` restores the legacy region-level view), outputs the most divergent pair per locus (sub1/sub2), with `--ploidy-all` for full allele sequences | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
+| Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; gene-level by default (one locus per gene, `--ploidy-regions` restores the legacy region-level view) plus reference homolog-pool accounting (disable with `--no-ploidy-ref-allele`), outputs the most divergent pair per locus (sub1/sub2), with `--ploidy-all` for full allele sequences | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
 | Spliced acceptance | miniprot spliced-alignment channel; the main rescue route under within-genus divergence and for multi-exon genes | on by default (`--no-spliced` turns it off) | [docs/en/spliced.md](docs/en/spliced.md) |
 | predict | sample-specific Augustus self-training and prediction, with gffcompare evaluation | optional step 2, not the default advice | [docs/en/predict.md](docs/en/predict.md) |
 | Benchmarks & performance | dup, pangenome and within-genus acceptance A/B measurements; wall time and memory | — | [docs/en/bench.md](docs/en/bench.md) |
