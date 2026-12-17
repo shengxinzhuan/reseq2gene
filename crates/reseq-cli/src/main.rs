@@ -1070,6 +1070,7 @@ fn run_target_phase(
         } else {
             (cfg.single.as_slice(), &[])
         };
+    let mut read_cols_ev: Option<reseq_graph::gapfill::ReadColumnCounts> = None;
     if cfg.fill_gaps {
         if read_left.is_empty() {
             eprintln!("[reseq2gene] --fill-gaps 需要 reads 输入（--left/--single），已跳过");
@@ -1084,18 +1085,48 @@ fn run_target_phase(
                 min_frac: cfg.fill_min_frac,
                 ..Default::default()
             };
-            let gs = if let Some(cache) = &cached_reads {
-                reseq_graph::gapfill::fill_region_gaps_cached(&mut res.regions, refs, cache, &gp)?
+            let (gs, cols) = if cfg.ploidy_read_ref {
+                let (gs, cols) = if let Some(cache) = &cached_reads {
+                    reseq_graph::gapfill::fill_region_gaps_cached_with_columns(
+                        &mut res.regions,
+                        refs,
+                        cache,
+                        &gp,
+                    )?
+                } else {
+                    reseq_graph::gapfill::fill_region_gaps_with_columns(
+                        &mut res.regions,
+                        refs,
+                        read_left,
+                        read_right,
+                        cfg.seq_type,
+                        &gp,
+                    )?
+                };
+                (gs, Some(cols))
             } else {
-                reseq_graph::gapfill::fill_region_gaps(
-                    &mut res.regions,
-                    refs,
-                    read_left,
-                    read_right,
-                    cfg.seq_type,
-                    &gp,
-                )?
+                let gs = if let Some(cache) = &cached_reads {
+                    reseq_graph::gapfill::fill_region_gaps_cached(
+                        &mut res.regions,
+                        refs,
+                        cache,
+                        &gp,
+                    )?
+                } else {
+                    reseq_graph::gapfill::fill_region_gaps(
+                        &mut res.regions,
+                        refs,
+                        read_left,
+                        read_right,
+                        cfg.seq_type,
+                        &gp,
+                    )?
+                };
+                (gs, None)
             };
+            if let Some(c) = cols {
+                read_cols_ev = Some(c);
+            }
             res.stats.gap_fill = true;
             res.stats.gap_fill_reads = gs.reads;
             res.stats.gap_fill_anchored = gs.anchored_reads;
@@ -1168,6 +1199,10 @@ fn run_target_phase(
                 ls.regions_filled
             );
         }
+    }
+    if let Some(cols) = read_cols_ev {
+        let ev = local_ev.get_or_insert_with(Default::default);
+        ev.read_cols = Some(cols);
     }
     if res.dup.is_some() {
         let bs = target::gang_backfill(&mut res);
@@ -1280,6 +1315,7 @@ fn ploidy_recall_genes_canvas(
         short_overlap_bp: 30,
         short_gene_max_bp: 500,
         ref_allele: !cfg.no_ploidy_ref_allele,
+        read_ref: cfg.ploidy_read_ref,
         ..PloidyParams::default()
     };
     let refwin_gene = |seqid_idx: usize, s: i64, e: i64| -> Option<Vec<u8>> {

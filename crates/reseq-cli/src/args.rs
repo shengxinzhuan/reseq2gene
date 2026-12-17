@@ -172,6 +172,10 @@ pub struct Config {
     /// 关闭默认开启的参考同源池考据（opt-out，配 `--ploidy`）：回到只出旧四律
     /// 的 lowdepth 行为。
     pub no_ploidy_ref_allele: bool,
+    /// read-backed 参考等位 fallback（opt-in，配 `--ploidy --fill-gaps`）：当同源
+    /// contig 覆盖区分列不足时，用补洞阶段锚定 reads 的逐列碱基计数，按参考/非参考
+    /// 共识 base 支持比估计参考等位剂量；仍仅接受升级 recalled 且过铁律 3/4。
+    pub ploidy_read_ref: bool,
     /// 兼容保留：多倍体代表视图已默认开启；写出为纯 no-op（旧脚本兼容）。
     pub ploidy_top2: bool,
     /// 拼接受体蛋白招募通道——**默认开启**：零摆放 contig 交 miniprot 子进程
@@ -279,6 +283,7 @@ impl Default for Config {
             ploidy_regions: false,
             ploidy_ref_allele: false,
             no_ploidy_ref_allele: false,
+            ploidy_read_ref: false,
             ploidy_top2: false,
             spliced: false,
             no_spliced: false,
@@ -770,6 +775,10 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --no-ploidy-ref-allele
                      关闭默认开启的参考同源池考据（opt-out，配 --ploidy）：回到
                      只出旧四律的 lowdepth 行为
+  --ploidy-read-ref read-backed 参考等位 fallback（opt-in，配 --ploidy --fill-gaps，
+                     仅基因级）：lowdepth 候选在同源 contig 区分列覆盖不足时，用
+                     锚定 reads 逐列参考/非参考共识碱基支持比估参考等位剂量；仍只
+                     接受能升级 recalled 且通过铁律 3/4 的候选
   --ploidy-min-dosage F
                      独立拷贝最低剂量（默认 0.6，范围 [0.1,0.9]）
   --ploidy-top2    兼容保留：代表视图已默认开启，写出为纯 no-op（旧脚本兼容）
@@ -1345,6 +1354,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             "--ploidy-regions" => cfg.ploidy_regions = true,
             "--ploidy-ref-allele" => cfg.ploidy_ref_allele = true,
             "--no-ploidy-ref-allele" => cfg.no_ploidy_ref_allele = true,
+            "--ploidy-read-ref" => cfg.ploidy_read_ref = true,
             "--ploidy-top2" => cfg.ploidy_top2 = true,
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
@@ -2138,6 +2148,28 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
         return Err(ParseError(
             "--ploidy-ref-allele 与 --no-ploidy-ref-allele 矛盾：参考同源池考据已默认开启，关闭只用 --no-ploidy-ref-allele"
                 .into(),
+        ));
+    }
+    if cfg.ploidy_read_ref && cfg.ploidy == 0 {
+        return Err(ParseError(
+            "--ploidy-read-ref 须配 --ploidy：read-backed 参考等位 fallback 来自多倍体位点召回，二倍体默认管线没有多等位池"
+                .into(),
+        ));
+    }
+    if cfg.ploidy_read_ref && !cfg.fill_gaps {
+        return Err(ParseError(
+            "--ploidy-read-ref 须配 --fill-gaps：复用补洞阶段的锚定 reads 逐列 pileup，未开补洞没有 read 列计数"
+                .into(),
+        ));
+    }
+    if cfg.ploidy_read_ref && cfg.ploidy_regions {
+        return Err(ParseError(
+            "--ploidy-read-ref 仅支持默认基因级视图；与 --ploidy-regions 互斥".into(),
+        ));
+    }
+    if cfg.ploidy_read_ref && cfg.no_ploidy_ref_allele {
+        return Err(ParseError(
+            "--ploidy-read-ref 与 --no-ploidy-ref-allele 矛盾：read-backed 是参考同源池考据的 fallback，关闭考据时无意义".into(),
         ));
     }
     if cfg.ploidy_genes && cfg.ploidy_regions {
@@ -3002,6 +3034,7 @@ mod tests {
         .is_err());
         // 参考同源池考据已默认；显式兼容旗标仍须配 --ploidy、配了置位；opt-out 可关闭
         assert!(!c.ploidy_ref_allele && !c.no_ploidy_ref_allele);
+        assert!(!c.ploidy_read_ref);
         let c = parse(
             &[
                 &base[..],
@@ -3021,6 +3054,60 @@ mod tests {
         .unwrap();
         assert!(c.no_ploidy_ref_allele && !c.ploidy_ref_allele);
         assert!(parse(&[&base[..], &["--ploidy-ref-allele", "reads.fq"][..]].concat()).is_err());
+        // read-backed fallback：须配 --ploidy + --fill-gaps，仅基因级
+        let c = parse(
+            &[
+                &base[..],
+                &[
+                    "--ploidy",
+                    "4",
+                    "--fill-gaps",
+                    "--ploidy-read-ref",
+                    "reads.fq",
+                ][..],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(c.ploidy_read_ref);
+        assert!(parse(
+            &[
+                &base[..],
+                &["--ploidy", "4", "--ploidy-read-ref", "reads.fq"][..],
+            ]
+            .concat()
+        )
+        .is_err());
+        assert!(parse(
+            &[
+                &base[..],
+                &[
+                    "--ploidy",
+                    "4",
+                    "--fill-gaps",
+                    "--ploidy-regions",
+                    "--ploidy-read-ref",
+                    "reads.fq",
+                ][..]
+            ]
+            .concat()
+        )
+        .is_err());
+        assert!(parse(
+            &[
+                &base[..],
+                &[
+                    "--ploidy",
+                    "4",
+                    "--fill-gaps",
+                    "--no-ploidy-ref-allele",
+                    "--ploidy-read-ref",
+                    "reads.fq",
+                ][..]
+            ]
+            .concat()
+        )
+        .is_err());
         assert!(parse(
             &[
                 &base[..],

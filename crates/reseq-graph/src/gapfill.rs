@@ -12,7 +12,7 @@
 //! - 计数用原子数组，批次内并行；计数和与线程调度无关，结果确定。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
@@ -60,6 +60,19 @@ pub struct GapFillStats {
     pub anchored_reads: u64,
     pub filled_positions: u64,
     pub regions_touched: usize,
+}
+
+/// 锚定 reads 在 region 坐标上的逐列碱基计数（4 × u8/位置：A,C,G,T，饱和
+/// 255）。仅由 `--ploidy-read-ref` 触发收集，供 ploidy 参考等位 read 支持。
+#[derive(Debug, Clone, Default)]
+pub struct ReadColumnCounts {
+    pub cols: Vec<Box<[u8]>>,
+}
+
+impl ReadColumnCounts {
+    pub fn region_cols(&self, ri: usize) -> Option<&[u8]> {
+        self.cols.get(ri).map(|b| &b[..])
+    }
 }
 
 #[inline]
@@ -195,10 +208,12 @@ impl RegionLocIndex {
 }
 
 /// 把一条 read 的碱基累加到 region 的 N 位置上。返回是否成功锚定。
+#[allow(clippy::too_many_arguments)]
 fn count_read(
     index: &RegionLocIndex,
     regions: &[TargetRegion],
     counts: &[Box<[AtomicU32]>],
+    col_counts: Option<&[Box<[AtomicU16]>]>,
     seq: &[u8],
     p: &GapFillParams,
     hits: &mut Vec<(u32, bool, i64)>,
@@ -206,10 +221,14 @@ fn count_read(
     let Some((rid, start, plus)) = index.anchor(seq, p, hits) else {
         return false;
     };
-    let Some(arr) = counts.get(rid) else {
-        return false;
-    };
-    if arr.is_empty() {
+    let arr: &[AtomicU32] = counts.get(rid).map(|a| &a[..]).unwrap_or(&[]);
+    let ccols: &[AtomicU16] = col_counts
+        .and_then(|c| c.get(rid))
+        .map(|a| &a[..])
+        .unwrap_or(&[]);
+    let has_arr = !arr.is_empty();
+    let has_cols = !ccols.is_empty();
+    if !has_arr && !has_cols {
         return false;
     }
     let r = &regions[rid];
@@ -230,12 +249,15 @@ fn count_read(
             continue;
         }
         let off = off as usize;
-        if r.seq[off] != b'N' {
+        if has_cols {
+            ccols[4 * off + bi].fetch_add(1, Ordering::Relaxed);
+        }
+        if !has_arr || r.seq[off] != b'N' {
             continue;
         }
         arr[4 * off + bi].fetch_add(1, Ordering::Relaxed);
     }
-    true
+    has_arr
 }
 
 fn process_batch(
@@ -243,6 +265,7 @@ fn process_batch(
     index: &RegionLocIndex,
     regions: &[TargetRegion],
     counts: &[Box<[AtomicU32]>],
+    col_counts: Option<&[Box<[AtomicU16]>]>,
     p: &GapFillParams,
 ) -> (u64, u64) {
     let chunk = (batch.len() / rayon::current_num_threads().max(1)).max(256);
@@ -258,7 +281,7 @@ fn process_batch(
                         continue;
                     }
                     reads += 1;
-                    if count_read(index, regions, counts, seq, p, &mut hits) {
+                    if count_read(index, regions, counts, col_counts, seq, p, &mut hits) {
                         anchored += 1;
                     }
                 }
@@ -280,8 +303,33 @@ pub fn fill_region_gaps(
     seq_type: SeqType,
     p: &GapFillParams,
 ) -> Result<GapFillStats, CommonError> {
+    Ok(fill_region_gaps_impl(regions, refs, left, right, seq_type, p, false)?.0)
+}
+
+/// 同 [`fill_region_gaps`]，同时收集锚定 read 的逐列碱基计数（供 ploidy）。
+pub fn fill_region_gaps_with_columns(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    left: &[PathBuf],
+    right: &[PathBuf],
+    seq_type: SeqType,
+    p: &GapFillParams,
+) -> Result<(GapFillStats, ReadColumnCounts), CommonError> {
+    let (st, cols) = fill_region_gaps_impl(regions, refs, left, right, seq_type, p, true)?;
+    Ok((st, cols.unwrap_or_default()))
+}
+
+fn fill_region_gaps_impl(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    left: &[PathBuf],
+    right: &[PathBuf],
+    seq_type: SeqType,
+    p: &GapFillParams,
+    collect_cols: bool,
+) -> Result<(GapFillStats, Option<ReadColumnCounts>), CommonError> {
     if regions.is_empty() || left.is_empty() {
-        return Ok(GapFillStats::default());
+        return Ok((GapFillStats::default(), None));
     }
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BATCH_PAIRS);
     fill_region_gaps_with(
@@ -301,6 +349,7 @@ pub fn fill_region_gaps(
             Ok(())
         },
         p,
+        collect_cols,
     )
 }
 
@@ -311,8 +360,29 @@ pub fn fill_region_gaps_cached(
     cache: &ReadCache,
     p: &GapFillParams,
 ) -> Result<GapFillStats, CommonError> {
+    Ok(fill_region_gaps_cached_impl(regions, refs, cache, p, false)?.0)
+}
+
+/// 同 [`fill_region_gaps_cached`]，同时收集锚定 read 的逐列碱基计数（供 ploidy）。
+pub fn fill_region_gaps_cached_with_columns(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    cache: &ReadCache,
+    p: &GapFillParams,
+) -> Result<(GapFillStats, ReadColumnCounts), CommonError> {
+    let (st, cols) = fill_region_gaps_cached_impl(regions, refs, cache, p, true)?;
+    Ok((st, cols.unwrap_or_default()))
+}
+
+fn fill_region_gaps_cached_impl(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    cache: &ReadCache,
+    p: &GapFillParams,
+    collect_cols: bool,
+) -> Result<(GapFillStats, Option<ReadColumnCounts>), CommonError> {
     if regions.is_empty() || cache.is_empty() {
-        return Ok(GapFillStats::default());
+        return Ok((GapFillStats::default(), None));
     }
     fill_region_gaps_with(
         regions,
@@ -323,6 +393,7 @@ pub fn fill_region_gaps_cached(
             Ok(())
         },
         p,
+        collect_cols,
     )
 }
 
@@ -331,10 +402,11 @@ fn fill_region_gaps_with(
     refs: &[RefRecord],
     mut feed: impl FnMut(&mut dyn FnMut(&[ReadPair])) -> Result<(), CommonError>,
     p: &GapFillParams,
-) -> Result<GapFillStats, CommonError> {
+    collect_cols: bool,
+) -> Result<(GapFillStats, Option<ReadColumnCounts>), CommonError> {
     let mut stats = GapFillStats::default();
     if regions.is_empty() {
-        return Ok(stats);
+        return Ok((stats, None));
     }
     let k = p.k.max(1);
     let index = RegionLocIndex::build(refs, regions, k);
@@ -353,12 +425,28 @@ fn fill_region_gaps_with(
             }
         })
         .collect();
+    let col_counts: Option<Vec<Box<[AtomicU16]>>> = if collect_cols {
+        Some(
+            regions
+                .par_iter()
+                .map(|r| {
+                    (0..4 * r.seq.len())
+                        .map(|_| AtomicU16::new(0))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
 
     feed(&mut |batch| {
         if batch.is_empty() {
             return;
         }
-        let (reads, anchored) = process_batch(batch, &index, regions, &counts, p);
+        let (reads, anchored) =
+            process_batch(batch, &index, regions, &counts, col_counts.as_deref(), p);
         stats.reads += reads;
         stats.anchored_reads += anchored;
     })?;
@@ -425,7 +513,18 @@ fn fill_region_gaps_with(
         }
         r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
     }
-    Ok(stats)
+    let out_cols = col_counts.map(|v| ReadColumnCounts {
+        cols: v
+            .into_par_iter()
+            .map(|arr| {
+                arr.iter()
+                    .map(|a| a.load(Ordering::Relaxed).min(255) as u8)
+                    .collect::<Vec<u8>>()
+                    .into_boxed_slice()
+            })
+            .collect(),
+    });
+    Ok((stats, out_cols))
 }
 
 #[cfg(test)]

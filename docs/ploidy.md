@@ -204,6 +204,35 @@ no-op；`--no-ploidy-ref-allele` 可回到只出旧四律的 lowdepth 行为；�
   3,051 → **2,710（−341）**、collapsed 11,963 / absence 1,915、ambig 9,576、
   λ̂ 保持 5.44，定向自洽 1,917/1,917（52 ties）。
 
+### read-backed 参考等位 fallback（`--ploidy-read-ref`，opt-in）
+
+默认参考同源池考据依赖同源 **contig 摆放**覆盖区分列；当 contig 太碎、同源
+片段只盖住保守块或没有跨过区分列时，单簇 `lowdepth` 候选仍拿不到参考样等位
+证据。`--ploidy-read-ref`（须配 `--ploidy --fill-gaps`，仅基因级，与
+`--ploidy-regions`、`--no-ploidy-ref-allele` 互斥）在补洞阶段复用同一批锚定
+reads 做逐列 4 碱基 pileup，为这类候选提供一条 read-backed fallback：
+
+- 只处理本来会判 `lowdepth` 的单簇候选（已保留分簇恰 1 个、基础剂量落在
+  `[0.25·P, 0.6·P)`），且 contig 路径的参考同源池考据未能补入参考等位时。
+- 把该簇共识与真参考在区分列上逐列比对，取锚定 reads 在对应区域坐标的
+  pileup 计数；只采用“干净”的列：总深 ≥4、参考碱基 ≥2、非参考共识碱基
+  ≥2、两碱基各占总深 ≥10%、二者合计 ≥80%；至少要有 2 个这样的列且非参考
+  碱基读数 >0。参考样等位剂量按 `已保留剂量 × Σ(参考读数) / Σ(非参考读数)`
+  估算，参考样共识由同源 contig 共识（缺省 N）在选中列覆盖参考碱基、并用
+  非参考共识补齐与参考一致的 N 列（若存在）。
+- 入簇仍复用参考同源池考据的同一接受检查：剂量 ≥ `--ploidy-min-dosage`、
+  入簇后总剂量落在 `[0.6·P, P+0.5]`、连同同源池封顶后的铁律 4 自洽通过；
+  只接受能把 `lowdepth` 升级为 `recalled` 的候选，不会改判 `ambig` 或其它
+  路径，消费后 `homol` 同样置空。
+- **真批 A/B（默认 vs 加 `--ploidy-read-ref`）**：混合池 recalled 10,670 →
+  **11,053（+383，37.9%→39.3%）**、lowdepth 5,390 → **5,007（−383）**；
+  亲本批 recalled 1,969 → **2,112（+143）**、lowdepth 2,710 → **2,567
+  （−143）**；两批其它判定计数全部不变（collapsed/absence/ambig 零改动），
+  新增基因全部是 `lowdepth → recalled` 且 `n_alleles=2`、`homol` 消费为空，
+  剂量中位 3.72（混合池）/3.54（亲本），λ̂ 保持 8.14 / 5.44，`target_*` 与
+  非 ploidy JSON 逐字节相同。16 线程并行负载下峰值内存不变（混合池约
+  74.9 GB、亲本约 34.9 GB）；未加旗标时走旧路径，产物逐字节不变。
+
 ### 旧区域级视图：`--ploidy-regions`（opt-in）
 
 加 `--ploidy-regions` 回到旧行为：以装配阶段合并后的参考区域（相邻基因连同

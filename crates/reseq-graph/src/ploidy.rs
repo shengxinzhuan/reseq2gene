@@ -90,6 +90,9 @@ pub struct PloidyParams {
     /// 参考同源池考据（opt-in）：lowdepth 候选若同源摆放覆盖了区分列并支持
     /// 参考碱基，则把参考样共识作为独立等位入簇参与四律（默认 false 旧行为）。
     pub ref_allele: bool,
+    /// read-backed 参考等位 fallback（opt-in）：同源 contig 区分列覆盖不足时，
+    /// 用锚定 reads 逐列参考碱基/非参考共识碱基支持比估参考等位剂量。
+    pub read_ref: bool,
     /// 对齐允许的坐标微调（bp），吸收小 indel。
     pub max_shift: i64,
     /// 分簇共识列投票多数阈值（同 target 主共识制式）。
@@ -110,6 +113,7 @@ impl Default for PloidyParams {
             short_overlap_bp: 0,
             short_gene_max_bp: 0,
             ref_allele: false,
+            read_ref: false,
             max_shift: 10,
             min_majority: 0.6,
             min_complexity: 0.5,
@@ -460,15 +464,11 @@ pub fn recall_regions(
             rw.as_deref(),
             lam_est,
             p,
+            None,
         );
         // 召回成功后补分簇共识（Recalled 才有序列，口径见 write 侧）。
         if rec.verdict == Verdict::Recalled {
             let (bl, bh) = body_span(&regions[ri], p);
-            let cons: Vec<Option<Vec<u8>>> = rec
-                .parts
-                .iter()
-                .map(|pt| Some(part_consensus(pt, &ev, &crefs, bl, bh, p.min_majority)))
-                .collect();
             // G7：共识落盘顺带算到真参考的逐列距离（sub1/sub2 排序键；refwin
             // 就在此处，零额外比对）。切片与共识同在区域局部坐标网格上。
             let rsl = rw.as_deref().map(|w| {
@@ -476,13 +476,15 @@ pub fn recall_regions(
                 let b = (bh as usize).min(w.len()).max(a);
                 &w[a..b]
             });
-            for (pt, c) in rec.parts.iter_mut().zip(cons) {
-                if let (Some(cs), Some(rs)) = (&c, rsl) {
+            for pt in rec.parts.iter_mut() {
+                if pt.consensus.is_none() {
+                    pt.consensus = Some(part_consensus(pt, &ev, &crefs, bl, bh, p.min_majority));
+                }
+                if let (Some(cs), Some(rs)) = (&pt.consensus, rsl) {
                     let (d, n) = diff_vs_ref(cs, rs);
                     pt.diff_ref = d;
                     pt.ref_cmp = n;
                 }
-                pt.consensus = c;
             }
         }
         out.push(rec);
@@ -721,6 +723,10 @@ pub fn recall_gene_regions(
         } else {
             assign_region_gene_ev(slots, &[], extra_reg, extra_off, &[], purge, p)
         };
+        let read_region = extra
+            .and_then(|e| e.read_cols.as_ref())
+            .and_then(|rc| rc.region_cols(ri))
+            .filter(|d| !d.is_empty());
         for (si, s) in slots.iter().enumerate() {
             let win = s.hi - s.lo;
             let (bl, bh) = body_span_win(win, p);
@@ -759,26 +765,25 @@ pub fn recall_gene_regions(
             };
             let meta = &metas[s.meta];
             let rw = refwin_gene(meta.seqid_idx, meta.start, meta.end);
-            let mut rec = recall_one(s.meta, ev, &crefs, win, rw.as_deref(), lam_est, p_use);
+            let rv = read_region.map(|data| ReadColsView { data, off: s.lo });
+            let mut rec = recall_one(s.meta, ev, &crefs, win, rw.as_deref(), lam_est, p_use, rv);
             if rec.verdict == Verdict::Recalled {
                 let (bl, bh) = body_span_win(win, p_use);
-                let cons: Vec<Option<Vec<u8>>> = rec
-                    .parts
-                    .iter()
-                    .map(|pt| Some(part_consensus(pt, ev, &crefs, bl, bh, p_use.min_majority)))
-                    .collect();
                 let rsl = rw.as_deref().map(|w| {
                     let a = bl.max(0) as usize;
                     let b = (bh as usize).min(w.len()).max(a);
                     &w[a..b]
                 });
-                for (pt, c) in rec.parts.iter_mut().zip(cons) {
-                    if let (Some(cs), Some(rs)) = (&c, rsl) {
+                for pt in rec.parts.iter_mut() {
+                    if pt.consensus.is_none() {
+                        pt.consensus =
+                            Some(part_consensus(pt, ev, &crefs, bl, bh, p_use.min_majority));
+                    }
+                    if let (Some(cs), Some(rs)) = (&pt.consensus, rsl) {
                         let (d, n) = diff_vs_ref(cs, rs);
                         pt.diff_ref = d;
                         pt.ref_cmp = n;
                     }
-                    pt.consensus = c;
                 }
             }
             recalls.push(rec);
@@ -940,7 +945,176 @@ fn capped_round_sum(kept: &[AllelePart], homol_d: f64, d_win: f64, pool_present:
     sum
 }
 
+/// region 坐标的 read 逐列计数视图（补洞阶段锚定 reads 的 4×u8/列）。
+/// `off` = 窗口坐标 0 对应的 region 局部坐标（基因起点）。
+#[derive(Clone, Copy)]
+struct ReadColsView<'a> {
+    data: &'a [u8],
+    off: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_add_ref_part(
+    kept: &mut Vec<AllelePart>,
+    d_locus_base: f64,
+    d_ref: f64,
+    n_sites: usize,
+    contigs: Vec<usize>,
+    consensus: Option<Vec<u8>>,
+    lam_cov: f64,
+    p: &PloidyParams,
+    homol_d: f64,
+    d_win: f64,
+    pool_present: bool,
+) -> bool {
+    if !d_ref.is_finite() || d_ref < p.min_dosage {
+        return false;
+    }
+    let new_d = d_locus_base + d_ref;
+    if new_d < 0.6 * p.ploidy as f64 || new_d > p.ploidy as f64 + 0.5 {
+        return false;
+    }
+    let mut trial = kept.clone();
+    trial.push(AllelePart {
+        contigs,
+        depth: d_ref * lam_cov,
+        dosage: d_ref,
+        het_sites: n_sites,
+        fragmented: false,
+        consensus,
+        diff_ref: 0,
+        ref_cmp: 0,
+    });
+    let trial_sum = capped_round_sum(&trial, homol_d, d_win, pool_present);
+    if (trial_sum - d_win.round()).abs() >= 2.0 {
+        return false;
+    }
+    trial.sort_by(|a, b| {
+        b.dosage
+            .partial_cmp(&a.dosage)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.contigs[0].cmp(&b.contigs[0]))
+    });
+    *kept = trial;
+    true
+}
+
+/// read-backed 参考等位 fallback：仅单分簇候选。用锚定 reads 在区分列上的
+/// 参考碱基（R）与非参考共识碱基（A）支持比估参考等位剂量：
+/// `d_ref = d_alt × ΣR/ΣA`，只选双碱基都有明确支持、且两者合计占该列 ≥80%
+/// 的干净区分列（过滤固定种间差异列/ indel 噪声）。参考样序列 = 同源 contig
+/// 共识在已证实区分列叠回参考碱基（未覆盖列为 N，不臆造）。
+#[allow(clippy::too_many_arguments)]
+fn read_ref_allele_evidence(
+    ev: &[Ev],
+    hom_ids: &[usize],
+    kept: &AllelePart,
+    contigs: &ContigRefs<'_>,
+    refwin: &[u8],
+    bl: i64,
+    bh: i64,
+    rc: &ReadColsView<'_>,
+    p: &PloidyParams,
+) -> Option<(f64, usize, Vec<u8>)> {
+    if bl < 0 || bh <= bl {
+        return None;
+    }
+    let body_len = (bh - bl) as usize;
+    let b0 = bl as usize;
+    let b1 = bh as usize;
+    if b1 > refwin.len() || b1 - b0 != body_len {
+        return None;
+    }
+    let rbody = &refwin[b0..b1];
+    let alt_cons = part_consensus(kept, ev, contigs, bl, bh, p.min_majority);
+    if alt_cons.len() != body_len || rc.data.is_empty() {
+        return None;
+    }
+    let mut sel = vec![false; body_len];
+    let mut sum_r = 0u64;
+    let mut sum_a = 0u64;
+    let mut n_sel = 0usize;
+    for idx in 0..body_len {
+        let Some(ai) = bidx(alt_cons[idx]) else {
+            continue;
+        };
+        let Some(ri) = bidx(rbody[idx]) else {
+            continue;
+        };
+        if alt_cons[idx] == rbody[idx] {
+            continue;
+        }
+        let pos = rc.off + bl + idx as i64;
+        if pos < 0 {
+            continue;
+        }
+        let Some(p4) = (pos as usize).checked_mul(4) else {
+            continue;
+        };
+        if p4 + 4 > rc.data.len() {
+            continue;
+        }
+        let c = [
+            rc.data[p4] as u64,
+            rc.data[p4 + 1] as u64,
+            rc.data[p4 + 2] as u64,
+            rc.data[p4 + 3] as u64,
+        ];
+        let t = c[0] + c[1] + c[2] + c[3];
+        let r = c[ri];
+        let a = c[ai];
+        if t < 4 || r < 2 || a < 2 {
+            continue;
+        }
+        if r * 10 < t || a * 10 < t {
+            continue;
+        }
+        if (r + a) * 10 < t * 8 {
+            continue;
+        }
+        sum_r += r;
+        sum_a += a;
+        n_sel += 1;
+        sel[idx] = true;
+    }
+    if n_sel < 2 || sum_a == 0 {
+        return None;
+    }
+    let d_ref = kept.dosage * (sum_r as f64) / (sum_a as f64);
+    // 参考样共识：同源 contig 共识；已证实的区分列叠回参考碱基。
+    let mut ref_seq = if hom_ids.is_empty() {
+        vec![b'N'; body_len]
+    } else {
+        let hom_part = AllelePart {
+            contigs: hom_ids.to_vec(),
+            depth: 0.0,
+            dosage: 0.0,
+            het_sites: 0,
+            fragmented: false,
+            consensus: None,
+            diff_ref: 0,
+            ref_cmp: 0,
+        };
+        part_consensus(&hom_part, ev, contigs, bl, bh, p.min_majority)
+    };
+    if ref_seq.len() != body_len {
+        ref_seq = vec![b'N'; body_len];
+    }
+    for idx in 0..body_len {
+        if sel[idx] {
+            ref_seq[idx] = rbody[idx];
+        } else if ref_seq[idx] == b'N'
+            && bidx(alt_cons[idx]).is_some()
+            && alt_cons[idx] == rbody[idx]
+        {
+            ref_seq[idx] = alt_cons[idx];
+        }
+    }
+    Some((d_ref, n_sel, ref_seq))
+}
+
 /// 单点召回：同源池 → 分簇 → 不可判合并 → 剂量 → 四律判定。
+#[allow(clippy::too_many_arguments)]
 fn recall_one(
     region: usize,
     ev: &[Ev],
@@ -949,6 +1123,7 @@ fn recall_one(
     refwin: Option<&[u8]>,
     lam_cov: f64,
     p: &PloidyParams,
+    read_cols: Option<ReadColsView<'_>>,
 ) -> LocusRecall {
     let lam_cov = lam_cov.max(1e-9); // 单拷贝深度（k-mer 覆盖量纲，同 dup_dosage 的 λ）
     let n_direct = ev.iter().filter(|e| !e.purged).count();
@@ -1213,37 +1388,52 @@ fn recall_one(
         && d_locus_base < 0.6 * p.ploidy as f64
     {
         if let Some(refw) = refwin {
+            let mut added = false;
             if let Some((d_ref, n_disc)) =
                 ref_allele_evidence(&ev, &hom, &kept, contigs, refw, bl, bh, p, lam_cov)
             {
-                let new_d = d_locus_base + d_ref;
-                if d_ref >= p.min_dosage
-                    && new_d >= 0.6 * p.ploidy as f64
-                    && new_d <= p.ploidy as f64 + 0.5
-                {
-                    let mut trial = kept.clone();
-                    trial.push(AllelePart {
-                        contigs: hom_ids.clone(),
-                        depth: d_ref * lam_cov,
-                        dosage: d_ref,
-                        het_sites: n_disc,
-                        fragmented: false,
-                        consensus: None,
-                        diff_ref: 0,
-                        ref_cmp: 0,
-                    });
-                    let trial_sum = capped_round_sum(&trial, homol_d, d_win, pool_present);
-                    if (trial_sum - d_win.round()).abs() < 2.0 {
-                        trial.sort_by(|a, b| {
-                            b.dosage
-                                .partial_cmp(&a.dosage)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                                .then(a.contigs[0].cmp(&b.contigs[0]))
-                        });
-                        kept = trial;
-                        ref_consumed = true;
+                added = try_add_ref_part(
+                    &mut kept,
+                    d_locus_base,
+                    d_ref,
+                    n_disc,
+                    hom_ids.clone(),
+                    None,
+                    lam_cov,
+                    p,
+                    homol_d,
+                    d_win,
+                    pool_present,
+                );
+            }
+            if !added && p.read_ref && kept.len() == 1 {
+                if let Some(rc) = read_cols {
+                    if let Some((d_ref, n_sel, cons)) = read_ref_allele_evidence(
+                        &ev, &hom_ids, &kept[0], contigs, refw, bl, bh, &rc, p,
+                    ) {
+                        let contigs_use = if hom_ids.is_empty() {
+                            kept[0].contigs.clone()
+                        } else {
+                            hom_ids.clone()
+                        };
+                        added = try_add_ref_part(
+                            &mut kept,
+                            d_locus_base,
+                            d_ref,
+                            n_sel,
+                            contigs_use,
+                            Some(cons),
+                            lam_cov,
+                            p,
+                            homol_d,
+                            d_win,
+                            pool_present,
+                        );
                     }
                 }
+            }
+            if added {
+                ref_consumed = true;
             }
         }
     }
@@ -1911,11 +2101,16 @@ mod tests {
     }
 
     /// 单点召回测试桥：注入固定 λ_cov（单拷贝列均深，k-mer 覆盖量纲）。
-    fn one(
+    fn one(contigs: &[Unitig], reg: TargetRegion, lam_cov: f64, p: &PloidyParams) -> LocusRecall {
+        one_rc(contigs, reg, lam_cov, p, None)
+    }
+
+    fn one_rc(
         contigs: &[Unitig],
         mut reg: TargetRegion,
         lam_cov: f64,
         p: &PloidyParams,
+        rc: Option<ReadColsView<'_>>,
     ) -> LocusRecall {
         reg.placements
             .sort_by_key(|x| (x.start, std::cmp::Reverse(x.len), x.contig));
@@ -1936,6 +2131,7 @@ mod tests {
             (!reg.seq.is_empty()).then_some(reg.seq.as_slice()),
             lam_cov,
             p,
+            rc,
         )
     }
 
@@ -2229,7 +2425,7 @@ mod tests {
             },
         ];
         let crefs = ContigRefs::new(&c, &[]);
-        let rec = recall_one(0, &ev, &crefs, 300, None, 1.0, &params(4));
+        let rec = recall_one(0, &ev, &crefs, 300, None, 1.0, &params(4), None);
         assert_eq!(rec.verdict, Verdict::Recalled);
         assert_eq!(rec.n_purged, 1);
         assert_eq!(rec.n_direct, 1);
@@ -2244,7 +2440,7 @@ mod tests {
         let c = [unitig(&x, 2.5), unitig(&y, 1.5)];
         let crefs = ContigRefs::new(&c, &[]);
         let run = |order: [Ev; 2]| {
-            let r = recall_one(0, &order, &crefs, 300, None, 1.0, &params(4));
+            let r = recall_one(0, &order, &crefs, 300, None, 1.0, &params(4), None);
             (
                 r.verdict,
                 r.n_alleles,
@@ -2759,6 +2955,7 @@ mod tests {
         let extra = LocalAsmEvidence {
             unitigs: vec![unitig(&a, 2.0), unitig(&b, 2.0)],
             placements: vec![vec![pl(0, 0, 300), pl(1, 0, 300)]],
+            read_cols: None,
         };
         let refwin = |si: usize, s: i64, e: i64| -> Option<Vec<u8>> {
             (si == 0 && s == 0 && e == 300).then(|| refseq.clone())
@@ -2838,5 +3035,70 @@ mod tests {
         assert_eq!(got.verdict, Verdict::LowDepth, "{:?}", got);
         assert_eq!(got.n_alleles, 2);
         assert!((got.homol_d - 2.0).abs() < 1e-6);
+    }
+    #[test]
+    fn read_backed_ref_allele_rescues_single_cluster_lowdepth() {
+        // 同源 contig 只盖保守侧翼（不覆盖中间区分列），contig 考据失败；
+        // 锚定 reads 在 3 个区分列上 ref/alt 支持 35/25，可估出参考等位剂量
+        // 1.2×35/25=1.68，总剂量 2.88≥2.4 且铁律 4 通过 → recalled×2。
+        let refseq = seq_of(11, 300);
+        let alt = mutate(&refseq, &[100, 150, 200]);
+        let reg = region_with_seq(
+            0,
+            300,
+            vec![pl(0, 0, 300), pl(1, 0, 80), pl(2, 220, 80)],
+            refseq.clone(),
+        );
+        let c = [
+            unitig(&alt, 1.2),
+            unitig(&refseq[..80], 2.0),
+            unitig(&refseq[220..], 2.0),
+        ];
+        let mut data = vec![0u8; 300 * 4];
+        for idx in [100usize, 150, 200] {
+            let ri = bidx(refseq[idx]).unwrap();
+            let ai = bidx(alt[idx]).unwrap();
+            data[idx * 4 + ri] = 35;
+            data[idx * 4 + ai] = 25;
+        }
+        let rc = ReadColsView {
+            data: &data,
+            off: 0,
+        };
+        let mut p = params(4);
+        p.ref_allele = true;
+        let no_read = one_rc(&c, reg.clone(), 1.0, &p, None);
+        assert_eq!(no_read.verdict, Verdict::LowDepth, "{:?}", no_read);
+        p.read_ref = true;
+        let got = one_rc(&c, reg.clone(), 1.0, &p, Some(rc));
+        assert_eq!(got.verdict, Verdict::Recalled, "{:?}", got);
+        assert_eq!(got.n_alleles, 2);
+        assert!(
+            (got.dosage_total - 2.88).abs() < 1e-6,
+            "{:.3}",
+            got.dosage_total
+        );
+        assert_eq!(got.homol_d, 0.0);
+        let ref_part = got
+            .parts
+            .iter()
+            .find(|pt| pt.consensus.is_some())
+            .expect("read-backed ref allele carries prebuilt consensus");
+        let cons = ref_part.consensus.as_ref().unwrap();
+        for idx in [100usize, 150, 200] {
+            assert_eq!(cons[idx], refseq[idx]);
+        }
+        // 若 reads 只有 alt 碱基（无参考支持），不得触发。
+        let mut data_alt = vec![0u8; 300 * 4];
+        for idx in [100usize, 150, 200] {
+            let ai = bidx(alt[idx]).unwrap();
+            data_alt[idx * 4 + ai] = 60;
+        }
+        let rc_alt = ReadColsView {
+            data: &data_alt,
+            off: 0,
+        };
+        let got_alt = one_rc(&c, reg, 1.0, &p, Some(rc_alt));
+        assert_eq!(got_alt.verdict, Verdict::LowDepth, "{:?}", got_alt);
     }
 }

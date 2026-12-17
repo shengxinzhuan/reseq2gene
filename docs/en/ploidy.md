@@ -262,6 +262,47 @@ rule-4-only lowdepth behaviour; applies to both gene-level and
   lowdepth 3,051 → **2,710 (−341)**, collapsed 11,963 / absence 1,915,
   ambig 9,576, λ̂ stays 5.44, and orientation is 1,917/1,917 strict (52 ties).
 
+### Read-backed reference-allele fallback (`--ploidy-read-ref`, opt-in)
+
+Default reference homolog-pool accounting relies on homologous **contig
+placements** covering discriminating columns; when contigs are too fragmented,
+or homologous fragments cover only conserved blocks, a single-cluster
+`lowdepth` candidate still gets no reference-like allele evidence.
+`--ploidy-read-ref` (requires `--ploidy --fill-gaps`, gene-level only, mutually
+exclusive with `--ploidy-regions` and `--no-ploidy-ref-allele`) reuses the same
+anchored reads during gap filling for a per-column 4-base pileup and provides a
+read-backed fallback for such candidates:
+
+- Only candidates that would otherwise be called `lowdepth` are considered
+  (exactly one kept cluster with base dosage in `[0.25·P, 0.6·P)`) when the
+  contig-based homolog-pool path did not add a reference allele.
+- The cluster consensus and true reference are compared at discriminating
+  columns and anchored-read pileup counts are read at the corresponding region
+  coordinates. Only "clean" columns are used: total depth ≥4, reference base
+  ≥2, non-reference consensus base ≥2, each base ≥10% of total depth, and their
+  sum ≥80% of total depth; at least 2 such columns and nonzero non-reference
+  reads are required. Reference-like dosage is estimated as
+  `kept dosage × Σ(reference reads) / Σ(non-reference reads)`; the reference-like
+  consensus is built from the homologous contig consensus (N where absent),
+  overlay reference bases at selected columns, and fills N columns where the
+  non-reference consensus matches the reference (when available).
+- Acceptance reuses the same checks as reference homolog-pool accounting:
+  dosage ≥ `--ploidy-min-dosage`, total dosage in `[0.6·P, P+0.5]` after adding
+  the allele, and capped rule-4 consistency including the homologous pool. It
+  only accepts candidates upgraded from `lowdepth` to `recalled`, never changes
+  other verdict paths or `lowdepth` to `ambig`, and consumes `homol` to empty in
+  the same way.
+- **Real-batch A/B (default vs adding `--ploidy-read-ref`)**: mixed pool
+  recalled 10,670 → **11,053 (+383, 37.9%→39.3%)**, lowdepth 5,390 →
+  **5,007 (−383)**; parent batch recalled 1,969 → **2,112 (+143)**, lowdepth
+  2,710 → **2,567 (−143)**. All other verdict counts are unchanged in both
+  batches (zero changes to collapsed/absence/ambig); every newly rescued gene is
+  `lowdepth → recalled` with `n_alleles=2` and consumed/empty `homol`, median
+  dosage 3.72 (mixed pool) / 3.54 (parent), λ̂ stays 8.14 / 5.44, and `target_*`
+  and non-ploidy JSON are byte-identical. Under a 16-thread parallel load peak
+  memory is unchanged (mixed pool ~74.9 GB, parent ~34.9 GB); without the flag
+  the old path runs and artifacts remain byte-identical.
+
 ### Legacy region-level view: `--ploidy-regions` (opt-in)
 
 With `--ploidy-regions`, calling returns to the legacy unit: merged reference

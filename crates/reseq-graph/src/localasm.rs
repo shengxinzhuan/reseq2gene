@@ -92,6 +92,8 @@ impl Default for LocalAsmParams {
 pub struct LocalAsmEvidence {
     pub unitigs: Vec<crate::types::Unitig>,
     pub placements: Vec<Vec<TargetPlacement>>,
+    /// 补洞阶段锚定 reads 的逐列碱基计数（仅 `--ploidy-read-ref` 收集）。
+    pub read_cols: Option<crate::gapfill::ReadColumnCounts>,
 }
 
 #[derive(Debug, Clone, Default)]
