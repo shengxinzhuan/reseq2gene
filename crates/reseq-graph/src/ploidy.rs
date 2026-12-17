@@ -59,6 +59,7 @@
 //! λ 为多倍体自校准值已注明）。深度不足判 `lowdepth`（<0.6·P）/`absence`
 //! （<0.25·P），缺失不虚构。
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -220,6 +221,8 @@ pub struct LocusRecall {
 struct Ev {
     pl: TargetPlacement,
     purged: bool,
+    /// 原始 region.placements 下标（read 连锁边对账用；purged/extra = MAX）。
+    pidx: u32,
 }
 
 #[inline]
@@ -376,9 +379,11 @@ fn gather_ev(
     let mut ev: Vec<Ev> = regions[ri]
         .placements
         .iter()
-        .map(|pl| Ev {
+        .enumerate()
+        .map(|(pi, pl)| Ev {
             pl: pl.clone(),
             purged: false,
+            pidx: pi as u32,
         })
         .collect();
     for &pi in purged_by_region[ri] {
@@ -386,6 +391,7 @@ fn gather_ev(
         ev.push(Ev {
             pl: pp.placement.clone(),
             purged: true,
+            pidx: u32::MAX,
         });
     }
     // 行序 = (起点, 长度降序, contig)：分簇与合并迭代与输入顺序无关。
@@ -465,6 +471,7 @@ pub fn recall_regions(
             lam_est,
             p,
             None,
+            &[],
         );
         // 召回成功后补分簇共识（Recalled 才有序列，口径见 write 侧）。
         if rec.verdict == Verdict::Recalled {
@@ -526,83 +533,85 @@ fn assign_region_gene_ev(
     p: &PloidyParams,
 ) -> Vec<Vec<Ev>> {
     let mut out: Vec<Vec<Ev>> = vec![Vec::new(); slots.len()];
-    let push_one = |pl: &TargetPlacement, is_purged: bool, off: usize, out: &mut Vec<Vec<Ev>>| {
-        let ps = pl.start;
-        let pe = pl.start + pl.len as i64;
-        let min_ov = ev_min_overlap(pl.len, p);
-        let is_short = pl.len < p.min_overlap_bp;
-        let mut cands: Vec<(usize, i64)> = Vec::new();
-        for (si, s) in slots.iter().enumerate() {
-            if is_short
-                && p.short_overlap_bp > 0
-                && p.short_gene_max_bp > 0
-                && (s.hi - s.lo) > p.short_gene_max_bp as i64
-            {
-                continue; // 短证据门只服务短基因，长基因不接收短 contig
-            }
-            let ov = pe.min(s.hi) - ps.max(s.lo);
-            if ov >= min_ov {
-                cands.push((si, ov));
-            }
-        }
-        if cands.is_empty() {
-            return;
-        }
-        let chosen: Vec<usize> = if cands.len() == 1 {
-            vec![cands[0].0]
-        } else {
-            let hap_hits: Vec<(usize, i64)> = cands
-                .iter()
-                .copied()
-                .filter(|(si, _)| slots[*si].hap == Some(pl.contig))
-                .collect();
-            if !hap_hits.is_empty() {
-                // dup 归属优先：命中的成员独占（多命中取 overlap 最大、序号最小）。
-                let best = hap_hits
-                    .iter()
-                    .max_by_key(|(si, ov)| (*ov, std::cmp::Reverse(*si)))
-                    .map(|c| c.0)
-                    .unwrap_or(cands[0].0);
-                vec![best]
-            } else {
-                let max_ov = cands.iter().map(|c| c.1).max().unwrap_or(0);
-                let second = cands
-                    .iter()
-                    .map(|c| c.1)
-                    .filter(|&o| o < max_ov)
-                    .max()
-                    .unwrap_or(0);
-                let ties: Vec<usize> = cands
-                    .iter()
-                    .filter(|c| c.1 == max_ov)
-                    .map(|c| c.0)
-                    .collect();
-                if ties.len() == 1 && max_ov >= 2 * second {
-                    vec![ties[0]]
-                } else {
-                    ties
+    let push_one =
+        |pl: &TargetPlacement, is_purged: bool, off: usize, pidx: u32, out: &mut Vec<Vec<Ev>>| {
+            let ps = pl.start;
+            let pe = pl.start + pl.len as i64;
+            let min_ov = ev_min_overlap(pl.len, p);
+            let is_short = pl.len < p.min_overlap_bp;
+            let mut cands: Vec<(usize, i64)> = Vec::new();
+            for (si, s) in slots.iter().enumerate() {
+                if is_short
+                    && p.short_overlap_bp > 0
+                    && p.short_gene_max_bp > 0
+                    && (s.hi - s.lo) > p.short_gene_max_bp as i64
+                {
+                    continue; // 短证据门只服务短基因，长基因不接收短 contig
+                }
+                let ov = pe.min(s.hi) - ps.max(s.lo);
+                if ov >= min_ov {
+                    cands.push((si, ov));
                 }
             }
+            if cands.is_empty() {
+                return;
+            }
+            let chosen: Vec<usize> = if cands.len() == 1 {
+                vec![cands[0].0]
+            } else {
+                let hap_hits: Vec<(usize, i64)> = cands
+                    .iter()
+                    .copied()
+                    .filter(|(si, _)| slots[*si].hap == Some(pl.contig))
+                    .collect();
+                if !hap_hits.is_empty() {
+                    // dup 归属优先：命中的成员独占（多命中取 overlap 最大、序号最小）。
+                    let best = hap_hits
+                        .iter()
+                        .max_by_key(|(si, ov)| (*ov, std::cmp::Reverse(*si)))
+                        .map(|c| c.0)
+                        .unwrap_or(cands[0].0);
+                    vec![best]
+                } else {
+                    let max_ov = cands.iter().map(|c| c.1).max().unwrap_or(0);
+                    let second = cands
+                        .iter()
+                        .map(|c| c.1)
+                        .filter(|&o| o < max_ov)
+                        .max()
+                        .unwrap_or(0);
+                    let ties: Vec<usize> = cands
+                        .iter()
+                        .filter(|c| c.1 == max_ov)
+                        .map(|c| c.0)
+                        .collect();
+                    if ties.len() == 1 && max_ov >= 2 * second {
+                        vec![ties[0]]
+                    } else {
+                        ties
+                    }
+                }
+            };
+            for si in chosen {
+                let s = &slots[si];
+                let mut p2 = pl.clone();
+                p2.contig = pl.contig + off;
+                p2.start = pl.start - s.lo;
+                out[si].push(Ev {
+                    pl: p2,
+                    purged: is_purged,
+                    pidx,
+                });
+            }
         };
-        for si in chosen {
-            let s = &slots[si];
-            let mut p2 = pl.clone();
-            p2.contig = pl.contig + off;
-            p2.start = pl.start - s.lo;
-            out[si].push(Ev {
-                pl: p2,
-                purged: is_purged,
-            });
-        }
-    };
-    for pl in placements {
-        push_one(pl, false, 0, &mut out);
+    for (pi, pl) in placements.iter().enumerate() {
+        push_one(pl, false, 0, pi as u32, &mut out);
     }
     for pl in extra_placements {
-        push_one(pl, false, extra_off, &mut out);
+        push_one(pl, false, extra_off, u32::MAX, &mut out);
     }
     for &pi in purged_idx {
-        push_one(&purge.purged[pi].placement, true, 0, &mut out);
+        push_one(&purge.purged[pi].placement, true, 0, u32::MAX, &mut out);
     }
     for v in out.iter_mut() {
         v.sort_by_key(|e| (e.pl.start, std::cmp::Reverse(e.pl.len), e.pl.contig));
@@ -727,6 +736,10 @@ pub fn recall_gene_regions(
             .and_then(|e| e.read_cols.as_ref())
             .and_then(|rc| rc.region_cols(ri))
             .filter(|d| !d.is_empty());
+        let phase_region = extra
+            .and_then(|e| e.phase_links.get(ri))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         for (si, s) in slots.iter().enumerate() {
             let win = s.hi - s.lo;
             let (bl, bh) = body_span_win(win, p);
@@ -766,7 +779,35 @@ pub fn recall_gene_regions(
             let meta = &metas[s.meta];
             let rw = refwin_gene(meta.seqid_idx, meta.start, meta.end);
             let rv = read_region.map(|data| ReadColsView { data, off: s.lo });
-            let mut rec = recall_one(s.meta, ev, &crefs, win, rw.as_deref(), lam_est, p_use, rv);
+            let mut read_links: Vec<(u32, u32)> = Vec::new();
+            if !phase_region.is_empty() && ev.len() >= 2 {
+                let mut pidx_map: HashMap<u32, u32> = HashMap::with_capacity(ev.len());
+                for (ei, e) in ev.iter().enumerate() {
+                    if e.pidx != u32::MAX {
+                        pidx_map.insert(e.pidx, ei as u32);
+                    }
+                }
+                for &(a, b) in phase_region {
+                    if let (Some(&ia), Some(&ib)) = (pidx_map.get(&a), pidx_map.get(&b)) {
+                        if ia != ib {
+                            read_links.push(if ia < ib { (ia, ib) } else { (ib, ia) });
+                        }
+                    }
+                }
+                read_links.sort_unstable();
+                read_links.dedup();
+            }
+            let mut rec = recall_one(
+                s.meta,
+                ev,
+                &crefs,
+                win,
+                rw.as_deref(),
+                lam_est,
+                p_use,
+                rv,
+                &read_links,
+            );
             if rec.verdict == Verdict::Recalled {
                 let (bl, bh) = body_span_win(win, p_use);
                 let rsl = rw.as_deref().map(|w| {
@@ -1124,6 +1165,7 @@ fn recall_one(
     lam_cov: f64,
     p: &PloidyParams,
     read_cols: Option<ReadColsView<'_>>,
+    read_links: &[(u32, u32)],
 ) -> LocusRecall {
     let lam_cov = lam_cov.max(1e-9); // 单拷贝深度（k-mer 覆盖量纲，同 dup_dosage 的 λ）
     let n_direct = ev.iter().filter(|e| !e.purged).count();
@@ -1276,6 +1318,77 @@ fn recall_one(
         m.sort_unstable();
     }
     comps.sort_by_key(|(m, _)| m[0]);
+    // read-backed 分相：先用零错配组件与冲突边做约束并查集；只有与双方已有
+    // 组件均不冲突的 read 连锁才允许合并（共享保守块不会把不同等位拉平）。
+    if !read_links.is_empty() && comps.len() > 1 {
+        let c0 = comps.len();
+        let mut comp_of = vec![usize::MAX; n];
+        for (ci, (m, _)) in comps.iter().enumerate() {
+            for &i in m {
+                comp_of[i] = ci;
+            }
+        }
+        let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); c0];
+        for &(i, j, _) in &het_pairs {
+            let ci = comp_of[i];
+            let cj = comp_of[j];
+            if ci != cj && ci != usize::MAX && cj != usize::MAX {
+                adj[ci].insert(cj);
+                adj[cj].insert(ci);
+            }
+        }
+        let mut cparent: Vec<usize> = (0..c0).collect();
+        for &(a, b) in read_links {
+            let (a, b) = (a as usize, b as usize);
+            if a >= n || b >= n || hom[a] || hom[b] {
+                continue;
+            }
+            let ca = comp_of[a];
+            let cb = comp_of[b];
+            if ca == usize::MAX || cb == usize::MAX || ca == cb {
+                continue;
+            }
+            let ra = uf_find(&mut cparent, ca);
+            let rb = uf_find(&mut cparent, cb);
+            if ra == rb {
+                continue;
+            }
+            if adj[ra].contains(&rb) {
+                continue;
+            }
+            let (rk, rg) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            cparent[rg] = rk;
+            let neigh: Vec<usize> = adj[rg].drain().collect();
+            for x in neigh {
+                if x == rk {
+                    continue;
+                }
+                let xr = uf_find(&mut cparent, x);
+                adj[x].remove(&rg);
+                if xr != rk {
+                    adj[xr].insert(rk);
+                    adj[rk].insert(xr);
+                }
+            }
+            adj[rk].remove(&rk);
+        }
+        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (ci, (members, _)) in comps.iter().enumerate() {
+            let root = uf_find(&mut cparent, ci);
+            match groups.iter_mut().find(|(r, _)| *r == root) {
+                Some((_, m)) => m.extend_from_slice(members),
+                None => groups.push((root, members.clone())),
+            }
+        }
+        comps = groups
+            .into_iter()
+            .map(|(_, mut m)| {
+                m.sort_unstable();
+                (m, false)
+            })
+            .collect();
+        comps.sort_by_key(|(m, _)| m[0]);
+    }
     // 不可判合并：两组件间零条成功比对 = 无法证明不同 → 合并记碎片链。
     // 零错配关系已进并查集，可判关系不消失，合并只减不增，轮次有限。
     loop {
@@ -2120,6 +2233,7 @@ mod tests {
             .map(|x| Ev {
                 pl: x.clone(),
                 purged: false,
+                pidx: 0,
             })
             .collect();
         let crefs = ContigRefs::new(contigs, &[]);
@@ -2132,6 +2246,7 @@ mod tests {
             lam_cov,
             p,
             rc,
+            &[],
         )
     }
 
@@ -2418,14 +2533,16 @@ mod tests {
             Ev {
                 pl: pl(0, 0, 300),
                 purged: false,
+                pidx: 0,
             },
             Ev {
                 pl: pl(1, 0, 300),
                 purged: true,
+                pidx: u32::MAX,
             },
         ];
         let crefs = ContigRefs::new(&c, &[]);
-        let rec = recall_one(0, &ev, &crefs, 300, None, 1.0, &params(4), None);
+        let rec = recall_one(0, &ev, &crefs, 300, None, 1.0, &params(4), None, &[]);
         assert_eq!(rec.verdict, Verdict::Recalled);
         assert_eq!(rec.n_purged, 1);
         assert_eq!(rec.n_direct, 1);
@@ -2440,7 +2557,7 @@ mod tests {
         let c = [unitig(&x, 2.5), unitig(&y, 1.5)];
         let crefs = ContigRefs::new(&c, &[]);
         let run = |order: [Ev; 2]| {
-            let r = recall_one(0, &order, &crefs, 300, None, 1.0, &params(4), None);
+            let r = recall_one(0, &order, &crefs, 300, None, 1.0, &params(4), None, &[]);
             (
                 r.verdict,
                 r.n_alleles,
@@ -2452,20 +2569,24 @@ mod tests {
             Ev {
                 pl: pl(0, 0, 300),
                 purged: false,
+                pidx: 0,
             },
             Ev {
                 pl: pl(1, 0, 300),
                 purged: false,
+                pidx: 1,
             },
         ]);
         let b = run([
             Ev {
                 pl: pl(1, 0, 300),
                 purged: false,
+                pidx: 1,
             },
             Ev {
                 pl: pl(0, 0, 300),
                 purged: false,
+                pidx: 0,
             },
         ]);
         assert_eq!(a, b);
@@ -2956,6 +3077,7 @@ mod tests {
             unitigs: vec![unitig(&a, 2.0), unitig(&b, 2.0)],
             placements: vec![vec![pl(0, 0, 300), pl(1, 0, 300)]],
             read_cols: None,
+            phase_links: Vec::new(),
         };
         let refwin = |si: usize, s: i64, e: i64| -> Option<Vec<u8>> {
             (si == 0 && s == 0 && e == 300).then(|| refseq.clone())
@@ -3100,5 +3222,72 @@ mod tests {
         };
         let got_alt = one_rc(&c, reg, 1.0, &p, Some(rc_alt));
         assert_eq!(got_alt.verdict, Verdict::LowDepth, "{:?}", got_alt);
+    }
+    #[test]
+    fn read_phase_links_bridge_unlinked_fragments_without_conflict_merge() {
+        // 两个不重叠块各有一对冲突等位；无连锁时 merge 循环任意合并并标
+        // fragmented，有 read 连锁时按同等位跨块成组且 fragmented=false。
+        let x1 = seq_of(51, 100);
+        let y1 = mutate(&x1, &[20, 70]);
+        let x2 = seq_of(53, 100);
+        let y2 = mutate(&x2, &[30, 80]);
+        let c = [
+            unitig(&x1, 2.0),
+            unitig(&y1, 2.0),
+            unitig(&x2, 2.0),
+            unitig(&y2, 2.0),
+        ];
+        let pls = [
+            pl(0, 0, 100),
+            pl(1, 0, 100),
+            pl(2, 200, 100),
+            pl(3, 200, 100),
+        ];
+        let ev: Vec<Ev> = pls
+            .iter()
+            .enumerate()
+            .map(|(i, x)| Ev {
+                pl: x.clone(),
+                purged: false,
+                pidx: i as u32,
+            })
+            .collect();
+        let crefs = ContigRefs::new(&c, &[]);
+        let no_links = recall_one(0, &ev, &crefs, 300, None, 1.0, &params(4), None, &[]);
+        assert_eq!(no_links.verdict, Verdict::Recalled);
+        assert!(no_links.parts.iter().any(|p| p.fragmented));
+        let links = [(0u32, 2u32), (1, 3)];
+        let linked = recall_one(0, &ev, &crefs, 300, None, 1.0, &params(4), None, &links);
+        assert_eq!(linked.verdict, Verdict::Recalled);
+        assert_eq!(linked.n_alleles, 2);
+        assert!(linked.parts.iter().all(|p| !p.fragmented));
+        let groups: Vec<Vec<usize>> = linked.parts.iter().map(|p| p.contigs.clone()).collect();
+        assert!(
+            groups.contains(&vec![0, 2]) && groups.contains(&vec![1, 3]),
+            "{groups:?}"
+        );
+    }
+
+    #[test]
+    fn read_phase_links_refuse_conflicting_components() {
+        // 直接冲突的两条等位不得被 read 连锁边合并。
+        let base = seq_of(55, 300);
+        let alt = mutate(&base, &[60, 200]);
+        let c = [unitig(&base, 3.0), unitig(&alt, 1.0)];
+        let pls = [pl(0, 0, 300), pl(1, 0, 300)];
+        let ev: Vec<Ev> = pls
+            .iter()
+            .enumerate()
+            .map(|(i, x)| Ev {
+                pl: x.clone(),
+                purged: false,
+                pidx: i as u32,
+            })
+            .collect();
+        let crefs = ContigRefs::new(&c, &[]);
+        let r = recall_one(0, &ev, &crefs, 300, None, 1.0, &params(4), None, &[(0, 1)]);
+        assert_eq!(r.verdict, Verdict::Recalled);
+        assert_eq!(r.n_alleles, 2);
+        assert!(r.parts.iter().all(|p| !p.fragmented));
     }
 }

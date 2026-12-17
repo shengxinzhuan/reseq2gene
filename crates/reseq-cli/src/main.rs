@@ -1153,6 +1153,7 @@ fn run_target_phase(
                 max_branch: cfg.local_max_branch,
                 anchor_k: cfg.target_seed_k,
                 collect_evidence: cfg.ploidy > 0 && !cfg.ploidy_regions,
+                collect_phase: cfg.ploidy > 0 && cfg.ploidy_read_phase,
                 ..Default::default()
             };
             let tmp = std::path::PathBuf::from(format!("{}.local_asm", cfg.output.display()));
@@ -1163,6 +1164,7 @@ fn run_target_phase(
                     cache,
                     &tmp,
                     &lp,
+                    unitigs,
                 )?
             } else {
                 reseq_graph::localasm::local_assemble_regions_with_evidence(
@@ -1173,6 +1175,7 @@ fn run_target_phase(
                     cfg.seq_type,
                     &tmp,
                     &lp,
+                    unitigs,
                 )?
             };
             if lp.collect_evidence {

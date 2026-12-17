@@ -102,6 +102,11 @@ reseq2gene assembly reads.fq.gz --ref ref.fa --gff ref.gff --ploidy 4 --ploidy-a
   ——Recalled 输出 pair 行（等位集合中跨列 Hamming 差异最大的一对；参考等位
   不参与配对选择），Collapsed/Single 如实只出一条；LowDepth/Absence/Ambig
   **不进表**——视图不携带不可信结论。原始 A 序号保留，随时可回主表对账；
+- **`fragmented` 列口径**：`0` = 该（对）代表 consensus 的分簇全部由零错配
+  重叠或 read 连锁实证连接（高置信）；`1` = 至少一条来自“不可判合并”的
+  碎片链并合，consensus 可能是多单倍型/亲本块的嵌合联合，不能当作完整单倍型；
+  只要高置信成对可在 `ploidy_top2.tsv` 过滤 `fragmented=0`（本批默认/phase
+  分别 355 / 443 对）。
 - `out.sub1.fa` / `out.sub2.fa`：成对位点的两条序列，**sub1 = 到参考更近的
   一侧、sub2 = 更远一侧**；每个成对位点各写一条进 sub1、一条进 sub2，两个文件
   条数相同。定向距离是共识网格上的逐列 Hamming，只在两列皆非
@@ -232,6 +237,48 @@ reads 做逐列 4 碱基 pileup，为这类候选提供一条 read-backed fallba
   剂量中位 3.72（混合池）/3.54（亲本），λ̂ 保持 8.14 / 5.44，`target_*` 与
   非 ploidy JSON 逐字节相同。16 线程并行负载下峰值内存不变（混合池约
   74.9 GB、亲本约 34.9 GB）；未加旗标时走旧路径，产物逐字节不变。
+
+### read-backed 组件分相（`--ploidy-read-phase`，opt-in）
+
+`ploidy` 的“不可判合并”在组装碎片化（混池 N50 35 bp）时会把互不重叠的
+零错配组件任意并成同一条等位并标 `fragmented`，其 consensus 可能混入多个
+单倍型/亲本块。`--ploidy-read-phase`（须配 `--ploidy --local-assemble`，仅
+基因级；与 `--ploidy-regions` 互斥）复用 localasm 已按 region 分箱的 reads
+增加 read-backed 连锁证据：
+
+- 只对长基因严格口径的 DNA placement（≥60 bp）在序列上每 16 bp 建 canonical
+  21-mer 种子；一条 read 与 placement 序列有 ≥40 bp 连续精确匹配（正反向）
+  即算支持该 placement（允许 read 只覆盖 contig 端部）。同一 read 支持下，
+  参考坐标重叠 <60bp（ploidy 可比阈值，正是未连锁碎片）的相邻坐标簇之间
+  生成连锁边；输出 region placement 索引对，排序去重、线程无关确定性。
+  localasm 日志追加 `相位连锁: regions_with_links=… links=…`。
+- ploidy 侧保留原有零错配组件与冲突边（overlap mismatch 的 placement 对）；
+  read 连锁边只有在合并双方当前组件间**没有任何冲突边**时才允许并合，冲突
+  组件绝不因 read 连锁被拉平。被 read 连锁并出的组件 `fragmented=false`；
+  没有连锁的剩余组件仍按旧“不可判合并”规则合并并记 `fragmented=true`。
+- **同模式真批 A/B（`--contigs --links` 复用全量 contigs、全量 reads 参与
+  gapfill/localasm，16 线程并行；对照=同模式无 flag）**：混池 recalled 10,678
+  → **10,719（+41）**、ambig 6,640 → **6,588（−52）**、collapsed 1,928 →
+  1,937、lowdepth 5,381 → 5,387、absence 3,506 → 3,502；top2 pair 中
+  `fragmented=0` 从 355 → **443**；λ̂ 保持 8.14，`target_*` 与非 ploidy
+  JSON 逐字节不变。亲本批 recalled 1,971 → **1,940（−31）**、ambig 9,572 →
+  **9,603（+31）**，collapsed/lowdepth/absence 基本不变，`fragmented=0`
+  pair 274 → **335**，λ̂ 保持 5.44。localasm 墙钟混池对照/phase 727.9s/723.7s，
+  峰值内存基本不变（复用分箱 reads，无额外解压）。
+- **亲本 raw-read 分相评估**（两亲本全量 reads；子序列相对另一条等位特异的
+  canonical 25-mer 只在对应亲本 reads 出现才算排他支持，阈值 ≥2 reads；
+  干净跨亲本=sub1/sub2 分别排他支持 A/B 且两条都不嵌合）：混池对照
+  1,474/10,669 = **13.8%** → phase **1,594/10,708 = 14.9%**（+120 对，
+  +1.1 个百分点，相对 +8.1%）；块级干净跨亲本 9.8% → **10.6%**（1,050 →
+  1,133 对），至少一条嵌合 pair 75.5% → **74.7%**（8,052 → 7,996）。
+- **局限（诊断实测）**：先阶段共生成 957,305 条 read 连锁边（5,637 regions），
+  但 55.7 万条进入 gene ev，其中 44.6 万条因端点属于参考同源池（`hom`，不参与
+  分簇）被跳过，实际只发生 **104,098 次组件并合**（685,705 → 581,607 个组件），
+  远少于把每个基因约 24 个碎片组件收束成两个等位所需；后续旧 merge 仍把
+  581,607 合并为 51,801 个组件（其中 37,803 带 `fragmented`）。150 bp 单 read
+  只能桥接相邻碎片；要实质提升分相纯度需要 PE/长跨距连锁或只输出
+  `fragmented=0` 高置信子集。该 flag 是 opt-in 原型，默认路径不变。
+
 
 ### 旧区域级视图：`--ploidy-regions`（opt-in）
 

@@ -34,13 +34,22 @@ use crate::builder::{build_unitigs_for_bucket, revcomp_seq, SolidView};
 use crate::target::{
     pack_loc, unpack_loc, PlacementSource, RefRecord, TargetPlacement, TargetRegion,
 };
+use crate::types::Unitig;
 use crate::ukindex::UniqueIndex;
 
 const NBINS: usize = 64;
 
 type FillList = Vec<(usize, u8)>;
 type AssembledExtra = Vec<(Vec<u8>, f64, TargetPlacement)>;
-type RegionAsmOut = (u32, usize, u64, FillList, bool, AssembledExtra);
+type RegionAsmOut = (
+    u32,
+    usize,
+    u64,
+    FillList,
+    bool,
+    AssembledExtra,
+    Vec<(u32, u32)>,
+);
 
 #[derive(Debug, Clone)]
 pub struct LocalAsmParams {
@@ -64,6 +73,8 @@ pub struct LocalAsmParams {
     pub min_frac: f64,
     /// 额外收集局部组装 contig 作为 ploidy 证据（默认 false = 逐字节旧行为）。
     pub collect_evidence: bool,
+    /// 从分箱 reads 收集 placement 间 read 连锁边（opt-in ploidy-read-phase）。
+    pub collect_phase: bool,
 }
 
 impl Default for LocalAsmParams {
@@ -80,6 +91,7 @@ impl Default for LocalAsmParams {
             min_depth: 1,
             min_frac: 0.5,
             collect_evidence: false,
+            collect_phase: false,
         }
     }
 }
@@ -94,6 +106,9 @@ pub struct LocalAsmEvidence {
     pub placements: Vec<Vec<TargetPlacement>>,
     /// 补洞阶段锚定 reads 的逐列碱基计数（仅 `--ploidy-read-ref` 收集）。
     pub read_cols: Option<crate::gapfill::ReadColumnCounts>,
+    /// 每 region 的 placement 索引对：同一 read 完整包含两条 placement 序列
+    /// 的共现连锁证据（仅 `--ploidy-read-phase` / collect_phase 收集）。
+    pub phase_links: Vec<Vec<(u32, u32)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -446,6 +461,160 @@ fn project_contig(
     (hits, placement)
 }
 
+/// 从 region 分箱 reads 收集 placement 间 read 连锁边。
+/// 对长 placement（≥60bp，长基因严格证据口径）在 placement 序列上按固定步长
+/// 建 canonical k-mer 种子；一条 read 与 placement 有 ≥40bp 连续精确匹配即
+/// 视为支持该 placement（允许 read 只覆盖 contig 的端部，支持跨块连锁）。
+/// 同一 read 支持的不同坐标簇按参考坐标连相邻边；输出 placement 索引对
+/// （region.placements 下标），排序去重、线程无关确定性。仅作 ploidy 分簇的
+/// 附加连锁候选；冲突组件由 ploidy 侧冲突图拦截，绝不在此直接并合。
+fn collect_read_phase_links(
+    r: &TargetRegion,
+    primary: &[Unitig],
+    reads: &[Vec<u8>],
+) -> Vec<(u32, u32)> {
+    const PK: usize = 21;
+    const SEED_STEP: usize = 16;
+    const MIN_PARTIAL: usize = 40;
+    const MIN_PLACEMENT: usize = 60;
+    const MAX_SEED_HITS: usize = 64;
+    if primary.is_empty() || reads.is_empty() || r.placements.len() < 2 {
+        return Vec::new();
+    }
+    let mut seqs: Vec<Option<Vec<u8>>> = Vec::with_capacity(r.placements.len());
+    let mut seeds: FxHashMap<u64, Vec<(u32, u32, bool)>> = FxHashMap::default();
+    for (pi, pl) in r.placements.iter().enumerate() {
+        let mut seq_opt: Option<Vec<u8>> = None;
+        if matches!(pl.source, PlacementSource::Dna) && pl.len >= MIN_PLACEMENT {
+            if let Some(u) = primary.get(pl.contig) {
+                let qs = pl.qstart;
+                let qe = qs.saturating_add(pl.len).min(u.seq.len());
+                if qe > qs && qe - qs >= MIN_PLACEMENT {
+                    let seg = if pl.flip {
+                        let rc = revcomp_seq(&u.seq);
+                        rc[qs..qe].to_vec()
+                    } else {
+                        u.seq[qs..qe].to_vec()
+                    };
+                    let mut pos = 0usize;
+                    while pos + PK <= seg.len() {
+                        if let Some(code) = kmer::encode(&seg[pos..pos + PK]) {
+                            let canon = kmer::canonical(code, PK);
+                            let seed_rev = kmer::revcomp(code, PK) < code;
+                            seeds
+                                .entry(canon)
+                                .or_default()
+                                .push((pi as u32, pos as u32, seed_rev));
+                        }
+                        pos += SEED_STEP;
+                    }
+                    seq_opt = Some(seg);
+                }
+            }
+        }
+        seqs.push(seq_opt);
+    }
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    let mut links: Vec<(u32, u32)> = Vec::new();
+    let mut matched: Vec<u32> = Vec::new();
+    for read in reads {
+        if read.len() < PK {
+            continue;
+        }
+        matched.clear();
+        let mut hit_count = 0usize;
+        kmer::for_each_kmer_pos(read, PK, |off, canon, read_rev| {
+            if hit_count > 512 {
+                return;
+            }
+            let Some(list) = seeds.get(&canon) else {
+                return;
+            };
+            if list.len() > MAX_SEED_HITS {
+                return;
+            }
+            for &(pi, pos, seed_rev) in list {
+                hit_count += 1;
+                if matched.contains(&pi) {
+                    continue;
+                }
+                let Some(seg) = seqs[pi as usize].as_deref() else {
+                    continue;
+                };
+                let pos = pos as usize;
+                let plus = read_rev == seed_rev;
+                let mut mlen = PK;
+                if plus {
+                    let mut l = 0usize;
+                    while off > l && pos > l && read[off - 1 - l] == seg[pos - 1 - l] {
+                        l += 1;
+                    }
+                    let mut rr = 0usize;
+                    while off + PK + rr < read.len()
+                        && pos + PK + rr < seg.len()
+                        && read[off + PK + rr] == seg[pos + PK + rr]
+                    {
+                        rr += 1;
+                    }
+                    mlen += l + rr;
+                } else {
+                    let mut l = 0usize;
+                    while off > l
+                        && pos + PK + l < seg.len()
+                        && read[off - 1 - l] == comp(seg[pos + PK + l])
+                    {
+                        l += 1;
+                    }
+                    let mut rr = 0usize;
+                    while off + PK + rr < read.len()
+                        && rr < pos
+                        && read[off + PK + rr] == comp(seg[pos - 1 - rr])
+                    {
+                        rr += 1;
+                    }
+                    mlen += l + rr;
+                }
+                if mlen >= MIN_PARTIAL {
+                    matched.push(pi);
+                }
+            }
+        });
+        if matched.len() < 2 {
+            continue;
+        }
+        matched.sort_unstable_by_key(|&pi| {
+            let pl = &r.placements[pi as usize];
+            (pl.start, pl.start + pl.len as i64, pi)
+        });
+        // 仅把与当前簇重叠 >=60bp（ploidy 可比阈值）的匹配归为一簇；重叠不足
+        // 60bp 的相邻碎片在 ploidy 中无法比对、正是需要 read 连锁桥接的组件。
+        let mut reps: Vec<u32> = Vec::new();
+        let mut cur_end = i64::MIN;
+        for &pi in &matched {
+            let pl = &r.placements[pi as usize];
+            let st = pl.start;
+            let en = pl.start + pl.len as i64;
+            if reps.is_empty() || st > cur_end - MIN_PLACEMENT as i64 {
+                reps.push(pi);
+                cur_end = en;
+            } else if en > cur_end {
+                cur_end = en;
+            }
+        }
+        for w in reps.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a != b {
+                links.push(if a < b { (a, b) } else { (b, a) });
+            }
+        }
+    }
+    links.sort_unstable();
+    links.dedup();
+    links
+}
+
 fn assemble_region(
     r: &TargetRegion,
     refs: &[RefRecord],
@@ -569,12 +738,21 @@ pub fn local_assemble_regions(
     tmp_dir: &Path,
     p: &LocalAsmParams,
 ) -> Result<LocalAsmStats, CommonError> {
-    let (st, _) =
-        local_assemble_regions_with_evidence(regions, refs, left, right, seq_type, tmp_dir, p)?;
+    let (st, _) = local_assemble_regions_with_evidence(
+        regions,
+        refs,
+        left,
+        right,
+        seq_type,
+        tmp_dir,
+        p,
+        &[],
+    )?;
     Ok(st)
 }
 
 /// 同 [`local_assemble_regions`]，额外返回供 ploidy 消费的局部 contig 证据。
+#[allow(clippy::too_many_arguments)]
 pub fn local_assemble_regions_with_evidence(
     regions: &mut [TargetRegion],
     refs: &[RefRecord],
@@ -583,12 +761,13 @@ pub fn local_assemble_regions_with_evidence(
     seq_type: SeqType,
     tmp_dir: &Path,
     p: &LocalAsmParams,
+    primary: &[Unitig],
 ) -> Result<(LocalAsmStats, LocalAsmEvidence), CommonError> {
     if regions.is_empty() || left.is_empty() {
         return Ok((LocalAsmStats::default(), LocalAsmEvidence::default()));
     }
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BIN_BATCH);
-    local_assemble_core(regions, refs, tmp_dir, p, |cb| {
+    local_assemble_core(regions, refs, tmp_dir, p, primary, |cb| {
         for_each_read(left, right, seq_type, |a, b| {
             batch.push((a.to_vec(), b.to_vec()));
             if batch.len() >= BIN_BATCH {
@@ -611,22 +790,25 @@ pub fn local_assemble_regions_cached(
     tmp_dir: &Path,
     p: &LocalAsmParams,
 ) -> Result<LocalAsmStats, CommonError> {
-    let (st, _) = local_assemble_regions_cached_with_evidence(regions, refs, cache, tmp_dir, p)?;
+    let (st, _) =
+        local_assemble_regions_cached_with_evidence(regions, refs, cache, tmp_dir, p, &[])?;
     Ok(st)
 }
 
 /// 同 [`local_assemble_regions_cached`]，额外返回供 ploidy 消费的局部 contig 证据。
+#[allow(clippy::too_many_arguments)]
 pub fn local_assemble_regions_cached_with_evidence(
     regions: &mut [TargetRegion],
     refs: &[RefRecord],
     cache: &ReadCache,
     tmp_dir: &Path,
     p: &LocalAsmParams,
+    primary: &[Unitig],
 ) -> Result<(LocalAsmStats, LocalAsmEvidence), CommonError> {
     if regions.is_empty() || cache.is_empty() {
         return Ok((LocalAsmStats::default(), LocalAsmEvidence::default()));
     }
-    local_assemble_core(regions, refs, tmp_dir, p, |cb| {
+    local_assemble_core(regions, refs, tmp_dir, p, primary, |cb| {
         // 分箱为顺序追加，批边界无关
         cache.for_each_batch(BIN_BATCH, |b| cb(b));
         Ok(())
@@ -638,6 +820,7 @@ fn local_assemble_core(
     refs: &[RefRecord],
     tmp_dir: &Path,
     p: &LocalAsmParams,
+    primary: &[Unitig],
     mut feed: impl FnMut(&mut dyn FnMut(&[ReadPair])) -> Result<(), CommonError>,
 ) -> Result<(LocalAsmStats, LocalAsmEvidence), CommonError> {
     let mut st = LocalAsmStats::default();
@@ -647,6 +830,9 @@ fn local_assemble_core(
     }
     if p.collect_evidence {
         ev.placements = vec![Vec::new(); regions.len()];
+    }
+    if p.collect_phase {
+        ev.phase_links = vec![Vec::new(); regions.len()];
     }
     let _ = fs::remove_dir_all(tmp_dir);
     fs::create_dir_all(tmp_dir)?;
@@ -732,6 +918,8 @@ fn local_assemble_core(
     drop(writers);
 
     // ---- 2) 逐 bin 组装 ----
+    let mut phase_regions = 0usize;
+    let mut phase_links = 0usize;
     for b in 0..NBINS {
         let path = bin_path(tmp_dir, b);
         let data = fs::read(&path)?;
@@ -780,10 +968,15 @@ fn local_assemble_core(
                 };
                 let r = &regions[rid];
                 let (ncontig, cbp, fills, extras) = assemble_region(r, refs, &reads, p);
-                (rid as u32, ncontig, cbp, fills, skipped, extras)
+                let plinks = if p.collect_phase {
+                    collect_read_phase_links(r, primary, &reads)
+                } else {
+                    Vec::new()
+                };
+                (rid as u32, ncontig, cbp, fills, skipped, extras, plinks)
             })
             .collect();
-        for (rid, ncontig, cbp, fills, skipped, extras) in results {
+        for (rid, ncontig, cbp, fills, skipped, extras, plinks) in results {
             let rid = rid as usize;
             // collect_evidence 会额外跑无 N 的区域（仅给 ploidy 多取局部 contig）；
             // 统计只记原本有 N 的局部组装工作，保证 summary 与无 ploidy 轨一致。
@@ -814,6 +1007,13 @@ fn local_assemble_core(
                     ev.placements[rid].push(pl);
                 }
             }
+            if p.collect_phase && !ev.phase_links.is_empty() {
+                if !plinks.is_empty() {
+                    phase_regions += 1;
+                    phase_links += plinks.len();
+                }
+                ev.phase_links[rid] = plinks;
+            }
             if !fills.is_empty() {
                 st.regions_filled += 1;
                 st.filled_positions += fills.len() as u64;
@@ -824,6 +1024,12 @@ fn local_assemble_core(
                 r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
             }
         }
+    }
+    if p.collect_phase {
+        eprintln!(
+            "[reseq2gene] 相位连锁: regions_with_links={} links={}",
+            phase_regions, phase_links
+        );
     }
     let _ = fs::remove_dir_all(tmp_dir);
     Ok((st, ev))
@@ -1013,6 +1219,7 @@ mod tests {
             SeqType::Fq,
             &dir.join("bins_on"),
             &p_on,
+            &[],
         )
         .unwrap();
         assert_eq!(r_on[0].seq, r_off[0].seq);
@@ -1025,5 +1232,55 @@ mod tests {
             .iter()
             .all(|pl| pl.contig < ev.unitigs.len() && pl.source == PlacementSource::Dna));
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn collects_read_phase_links_from_contained_placements() {
+        let seq1 = rand_seq(60, 101);
+        let seq2 = rand_seq(60, 103);
+        let refseq = rand_seq(220, 105);
+        let mut r = region(&refseq, vec![b'N'; 220]);
+        let mk = |contig: usize, start: i64, len: usize| TargetPlacement {
+            qstart: 0,
+            contig,
+            start,
+            len,
+            flip: false,
+            anchors: 2,
+            source: PlacementSource::Dna,
+        };
+        r.placements = vec![mk(0, 0, 60), mk(1, 140, 60)];
+        let mk_u = |seq: Vec<u8>| crate::types::Unitig {
+            n_kmers: seq.len().saturating_sub(24),
+            seq,
+            cov_min: 2,
+            cov_mean: 2.0,
+            cov_max: 2,
+            lonely_left: false,
+            lonely_right: false,
+            bucket: 0,
+        };
+        let primary = vec![mk_u(seq1.clone()), mk_u(seq2.clone())];
+        let mut read = Vec::new();
+        read.extend_from_slice(&seq1);
+        read.extend_from_slice(&[b'G'; 40]);
+        read.extend_from_slice(&seq2);
+        let links = collect_read_phase_links(&r, &primary, &[read]);
+        assert_eq!(links, vec![(0, 1)]);
+        // 只包含一条 placement 的 read 不产生连锁。
+        let one = seq1.clone();
+        assert!(collect_read_phase_links(&r, &primary, &[one]).is_empty());
+        // 部分重叠（read 只覆盖两条 placement 的端部各 >=40bp）也连边。
+        let mut part = Vec::new();
+        part.extend_from_slice(&seq1[20..]);
+        part.extend_from_slice(&seq2);
+        let links2 = collect_read_phase_links(&r, &primary, &[part]);
+        assert_eq!(links2, vec![(0, 1)]);
+        // 反向互补 read 同样识别（跨越两条 placement 端部）。
+        let mut part_rc = Vec::new();
+        part_rc.extend_from_slice(&seq2[..50]);
+        part_rc.extend_from_slice(&seq1[10..]);
+        let rc = revcomp_seq(&part_rc);
+        let links3 = collect_read_phase_links(&r, &primary, &[rc]);
+        assert_eq!(links3, vec![(0, 1)]);
     }
 }

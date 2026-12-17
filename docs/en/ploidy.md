@@ -125,6 +125,13 @@ Three artifacts:
   selection), Collapsed/Single output one row as-is; LowDepth/Absence/Ambig
   are **excluded** — the view carries no untrustworthy conclusions. Original
   A indices are kept so every row reconciles against the main table;
+- **`fragmented` column semantics**: `0` = every part of the (pair's)
+  representative consensus is connected by zero-mismatch overlaps or read
+  linkage (high confidence); `1` = at least one part comes from an "unlinked
+  merge" fragment chain, so the consensus may be a mosaic of multiple
+  haplotypes/parent blocks and must not be treated as a complete haplotype.
+  For high-confidence pairs only, filter `fragmented=0` in `ploidy_top2.tsv`
+  (355 / 443 pairs in default / phase runs of this batch).
 - `out.sub1.fa` / `out.sub2.fa`: the two sequences of a paired locus, **sub1
   = the side nearer to the reference, sub2 = the farther one**; every paired
   locus writes one sequence to each file, so both fastas have the same record
@@ -302,6 +309,62 @@ read-backed fallback for such candidates:
   and non-ploidy JSON are byte-identical. Under a 16-thread parallel load peak
   memory is unchanged (mixed pool ~74.9 GB, parent ~34.9 GB); without the flag
   the old path runs and artifacts remain byte-identical.
+
+### Read-backed component phasing (`--ploidy-read-phase`, opt-in)
+
+The unlinked-component merge in `ploidy` combines non-overlapping zero-mismatch
+components arbitrarily when the assembly is fragmented (mixed-pool N50 35 bp)
+and marks them `fragmented`; their consensus can therefore mix blocks from
+multiple haplotypes/parents. `--ploidy-read-phase` (requires `--ploidy
+--local-assemble`, gene-level only, incompatible with `--ploidy-regions`)
+reuses the region-binned localasm reads to add read-backed linkage evidence:
+
+- For long-gene strict-rule DNA placements (≥60 bp), canonical 21-mer seeds are
+  indexed every 16 bp along the placement sequence. A read supporting a
+  placement by ≥40 bp of contiguous exact match (either strand, including reads
+  covering only a contig end) counts as support. Under the same read, linkage
+  edges are emitted between adjacent coordinate clusters whose reference
+  overlap is <60 bp (the ploidy comparability threshold — exactly the unlinked
+  fragments). Edges are region placement index pairs, sorted and deduplicated
+  deterministically; localasm logs `相位连锁: regions_with_links=… links=…`.
+- Ploidy keeps the original zero-mismatch components and conflict graph
+  (placement pairs overlapping with mismatches). A read-link edge is applied
+  only when no conflict edge exists between the current components being merged,
+  so conflicting components are never collapsed by read linkage. Components
+  joined by read links get `fragmented=false`; remaining unlinked components
+  still go through the old arbitrary "unlinked merge" and keep
+  `fragmented=true`.
+- **Same-mode real-batch A/B (`--contigs --links` reusing full contigs, full
+  reads participating in gapfill/localasm, 16 threads; control = same mode
+  without the flag)**: mixed pool recalled 10,678 → **10,719 (+41)**, ambig
+  6,640 → **6,588 (−52)**, collapsed 1,928 → 1,937, lowdepth 5,381 → 5,387,
+  absence 3,506 → 3,502; top2 pair rows with `fragmented=0` rise 355 → **443**;
+  λ̂ stays 8.14 and `target_*` / non-ploidy JSON are byte-identical. Parent batch
+  recalled 1,971 → **1,940 (−31)**, ambig 9,572 → **9,603 (+31)**,
+  collapsed/lowdepth/absence essentially unchanged, `fragmented=0` pairs
+  274 → **335**, λ̂ stays 5.44. Localasm wall time mixed control/phase
+  727.9 s / 723.7 s with unchanged peak memory (reuses binned reads, no extra
+  decompression).
+- **Parent raw-read phasing evaluation** (full reads of both parents; allele-
+  specific canonical 25-mers relative to the other sub allele counted as
+  exclusive support only when seen in the matching parent's reads, ≥2 reads;
+  clean cross-parent = sub1/sub2 exclusively supported by A/B respectively and
+  neither allele mosaic): mixed pool control 1,474/10,669 = **13.8%** → phase
+  **1,594/10,708 = 14.9%** (+120 pairs, +1.1 percentage points, +8.1% relative);
+  block-level clean cross-parent 9.8% → **10.6%** (1,050 → 1,133 pairs), pairs
+  with at least one mosaic allele 75.5% → **74.7%** (8,052 → 7,996).
+- **Limitation (measured by diagnostics)**: 957,305 read-link edges were
+  produced first (5,637 regions), but 557k entered gene ev, of which 446k were
+  skipped because an endpoint belongs to the reference homologous pool (`hom`,
+  not clustered), leaving only **104,098 applied component unions** (685,705 →
+  581,607 components) — far fewer than the roughly 633k needed to collapse
+  ~24 fragments per gene into two alleles; the subsequent old merge still
+  reduces 581,607 to 51,801 components (37,803 of them `fragmented`). A 150 bp
+  single read can only bridge adjacent fragments; materially improving phasing
+  purity needs PE/long-range linkage or emitting only the `fragmented=0`
+  high-confidence subset. This flag is an opt-in prototype; the default path
+  is unchanged.
+
 
 ### Legacy region-level view: `--ploidy-regions` (opt-in)
 

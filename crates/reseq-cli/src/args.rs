@@ -176,6 +176,10 @@ pub struct Config {
     /// contig 覆盖区分列不足时，用补洞阶段锚定 reads 的逐列碱基计数，按参考/非参考
     /// 共识 base 支持比估计参考等位剂量；仍仅接受升级 recalled 且过铁律 3/4。
     pub ploidy_read_ref: bool,
+    /// read-backed 组件分相（opt-in，配 `--ploidy --local-assemble`，仅基因级）：
+    /// 复用局部组装分箱 reads 的 placement 完整序列包含关系，作为 ploidy 分簇的
+    /// 连锁边（冲突组件绝不合并），减少碎片链合并造成的嵌合共识。
+    pub ploidy_read_phase: bool,
     /// 兼容保留：多倍体代表视图已默认开启；写出为纯 no-op（旧脚本兼容）。
     pub ploidy_top2: bool,
     /// 拼接受体蛋白招募通道——**默认开启**：零摆放 contig 交 miniprot 子进程
@@ -284,6 +288,7 @@ impl Default for Config {
             ploidy_ref_allele: false,
             no_ploidy_ref_allele: false,
             ploidy_read_ref: false,
+            ploidy_read_phase: false,
             ploidy_top2: false,
             spliced: false,
             no_spliced: false,
@@ -779,6 +784,10 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      仅基因级）：lowdepth 候选在同源 contig 区分列覆盖不足时，用
                      锚定 reads 逐列参考/非参考共识碱基支持比估参考等位剂量；仍只
                      接受能升级 recalled 且通过铁律 3/4 的候选
+  --ploidy-read-phase
+                     read-backed 组件分相（opt-in，配 --ploidy --local-assemble，仅
+                     基因级）：用局部组装分箱 reads 中完整包含 placement 序列的共现
+                     连锁桥接碎片组件；合并前按冲突图拦截，绝不合并冲突等位
   --ploidy-min-dosage F
                      独立拷贝最低剂量（默认 0.6，范围 [0.1,0.9]）
   --ploidy-top2    兼容保留：代表视图已默认开启，写出为纯 no-op（旧脚本兼容）
@@ -1355,6 +1364,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             "--ploidy-ref-allele" => cfg.ploidy_ref_allele = true,
             "--no-ploidy-ref-allele" => cfg.no_ploidy_ref_allele = true,
             "--ploidy-read-ref" => cfg.ploidy_read_ref = true,
+            "--ploidy-read-phase" => cfg.ploidy_read_phase = true,
             "--ploidy-top2" => cfg.ploidy_top2 = true,
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
@@ -2170,6 +2180,22 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     if cfg.ploidy_read_ref && cfg.no_ploidy_ref_allele {
         return Err(ParseError(
             "--ploidy-read-ref 与 --no-ploidy-ref-allele 矛盾：read-backed 是参考同源池考据的 fallback，关闭考据时无意义".into(),
+        ));
+    }
+    if cfg.ploidy_read_phase && cfg.ploidy == 0 {
+        return Err(ParseError(
+            "--ploidy-read-phase 须配 --ploidy：read-backed 组件分相只服务多倍体位点召回".into(),
+        ));
+    }
+    if cfg.ploidy_read_phase && !cfg.local_assemble {
+        return Err(ParseError(
+            "--ploidy-read-phase 须配 --local-assemble：复用其按 region 分箱的 reads 作连锁证据"
+                .into(),
+        ));
+    }
+    if cfg.ploidy_read_phase && cfg.ploidy_regions {
+        return Err(ParseError(
+            "--ploidy-read-phase 仅支持默认基因级视图；与 --ploidy-regions 互斥".into(),
         ));
     }
     if cfg.ploidy_genes && cfg.ploidy_regions {
@@ -3034,7 +3060,7 @@ mod tests {
         .is_err());
         // 参考同源池考据已默认；显式兼容旗标仍须配 --ploidy、配了置位；opt-out 可关闭
         assert!(!c.ploidy_ref_allele && !c.no_ploidy_ref_allele);
-        assert!(!c.ploidy_read_ref);
+        assert!(!c.ploidy_read_ref && !c.ploidy_read_phase);
         let c = parse(
             &[
                 &base[..],
@@ -3133,6 +3159,50 @@ mod tests {
         .unwrap();
         assert!(c.ploidy_top2);
         assert!(parse(&[&base[..], &["--ploidy-top2", "reads.fq"][..]].concat()).is_err());
+    }
+
+    #[test]
+    fn ploidy_read_phase_flag_requires_local_assembly() {
+        let base = ["assembly", "--ref", "r.fa", "--gff", "g.gff"];
+        let c = parse(
+            &[
+                &base[..],
+                &[
+                    "--ploidy",
+                    "4",
+                    "--local-assemble",
+                    "--ploidy-read-phase",
+                    "reads.fq",
+                ][..],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(c.ploidy_read_phase);
+        assert!(parse(
+            &[
+                &base[..],
+                &["--ploidy", "4", "--ploidy-read-phase", "reads.fq"][..]
+            ]
+            .concat()
+        )
+        .is_err());
+        assert!(parse(&[&base[..], &["--ploidy-read-phase", "reads.fq"][..]].concat()).is_err());
+        assert!(parse(
+            &[
+                &base[..],
+                &[
+                    "--ploidy",
+                    "4",
+                    "--local-assemble",
+                    "--ploidy-regions",
+                    "--ploidy-read-phase",
+                    "reads.fq",
+                ][..]
+            ]
+            .concat()
+        )
+        .is_err());
     }
 
     #[test]
