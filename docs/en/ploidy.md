@@ -376,8 +376,9 @@ for allopolyploid / multi-reference subgenome scenarios:
 
 - **Contig-owner deduplication**: each contig's placement anchors are summed
   across canvases (including purged snapshots); the canvas with the largest sum
-  is its unique owner (ties go to the earliest `--species` declaration so
-  identical/redundant canvases are not double-counted; no placement = unowned).
+  is its unique owner (a strict tie is shared conserved content and stays
+  unowned; globally identical redundant canvases keep only the first one in the
+  competition to avoid double-counting; no placement = unowned).
   Each canvas keeps only evidence owned by it (primary placements + purged), so
   shared conserved fragments do not count dosage on multiple canvases; the
   banner reports per-canvas owner counts.

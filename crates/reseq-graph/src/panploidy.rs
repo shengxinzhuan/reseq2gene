@@ -315,22 +315,42 @@ pub fn canvas_owners(
     per_sp: &[FxHashMap<usize, ContigScore>],
     n_unitigs: usize,
 ) -> (Vec<u32>, Vec<u64>) {
+    // 全局完全相同的画布（每 contig score 表逐项相同）= 冗余重复画布：只保留
+    // 第一张参与 owner 竞争，避免所有 contig 打平后无归属。
+    let mut dup_of: Vec<usize> = (0..per_sp.len()).collect();
+    for si in 0..per_sp.len() {
+        for prev in 0..si {
+            if per_sp[si] == per_sp[prev] {
+                dup_of[si] = dup_of[prev];
+                break;
+            }
+        }
+    }
     let mut counts = vec![0u64; per_sp.len()];
     let owners: Vec<u32> = (0..n_unitigs)
         .map(|ci| {
             let mut best = 0u64;
             let mut best_i = u32::MAX;
+            let mut tie = false;
             for (si, m) in per_sp.iter().enumerate() {
+                if dup_of[si] != si {
+                    continue;
+                }
                 let a = m.get(&ci).map_or(0, |s| s.0);
                 if a > best {
                     best = a;
                     best_i = si as u32;
+                    tie = false;
+                } else if a == best && a > 0 {
+                    tie = true;
                 }
             }
-            if best_i != u32::MAX {
+            if best_i != u32::MAX && !tie {
                 counts[best_i as usize] += 1;
+                best_i
+            } else {
+                u32::MAX
             }
-            best_i
         })
         .collect();
     (owners, counts)
@@ -415,14 +435,21 @@ mod tests {
     }
 
     #[test]
-    fn owners_ties_go_to_first_canvas_and_unplaced_are_max() {
+    fn owners_ties_are_shared_and_unplaced_are_max() {
         let mut a = FxHashMap::default();
         let mut b = FxHashMap::default();
         a.insert(0usize, (10u64, 100u64, 1u32));
         b.insert(0usize, (10, 100, 1));
         a.insert(1usize, (5, 50, 1));
         let (owners, counts) = canvas_owners(&[a, b], 3);
-        assert_eq!(owners, vec![0, 0, u32::MAX]);
-        assert_eq!(counts, vec![2, 0]);
+        assert_eq!(owners, vec![u32::MAX, 0, u32::MAX]);
+        assert_eq!(counts, vec![1, 0]);
+        // 完全相同画布 map：冗余合并到首画布
+        let mut c = FxHashMap::default();
+        c.insert(2usize, (7, 70, 1));
+        let d = c.clone();
+        let (owners, counts) = canvas_owners(&[c, d], 3);
+        assert_eq!(owners[2], 0);
+        assert_eq!(counts, vec![1, 0]);
     }
 }

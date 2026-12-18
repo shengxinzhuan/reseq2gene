@@ -288,8 +288,8 @@ reads 做逐列 4 碱基 pileup，为这类候选提供一条 read-backed fallba
 基因组场景：
 
 - **contig owner 去重**：对每条 contig 统计它在各画布的 placements anchors
-  合计（含 purged 快照），取 anchors 最大的画布为唯一 owner（并列取 `--species`
-  声明序在前者，保证相同/冗余画布不重复计数；无摆放=未归属）。每个画布只保留
+  合计（含 purged 快照），取 anchors 严格最大的画布为唯一 owner（并列=共享保守内容，不归属任何单画布；
+  全局完全相同的冗余画布只保留首画布参与竞争以避免重复计数；无摆放=未归属）。每个画布只保留
   owner 为该画布的证据（主 placements + purged），画布间共享的保守碎片不会在
   多张画布上重复计剂量；banner 输出各画布 owner 计数。
 - **跨画布 λ̂**：先按 owner 过滤逐画布算每个基因的原始列均深；每个 eligible
