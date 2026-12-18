@@ -62,6 +62,7 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   available member get `-` fields and no fasta record). Downstream diploid
   workflows can use this single file directly; with `--ploidy` the
   representative views (sub1/sub2) take over.
+- **Pan joint polyploidy (`--ploidy-pan`, opt-in)**: with `--ploidy`, contigs get a unique owner canvas by cross-canvas anchors, dosages are combined per pan-locus and alleles are emitted with canvas/gene labels (`out.pan_ploidy.tsv` / `out.pan_ploidy_alleles.fa`) for allopolyploid / multi-reference subgenomes; see [ploidy.md](ploidy.md).
 - The synthetic end-to-end test passes all assertions (including pan_pseudo representatives): a species missing a
   copy borrows one via `dup_share=xspecies` with coverage >1,000 bp, while the
   well-covered side stays **byte-identical** to its single-reference baseline

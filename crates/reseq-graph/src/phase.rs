@@ -44,6 +44,20 @@ pub fn score_placements(res: &TargetResult) -> FxHashMap<usize, ContigScore> {
     m
 }
 
+/// 同 [`score_placements`]，同时计入被 purge 移入快照的 placement——pan 联合
+/// 倍性按 owner 过滤时 purged 快照也要参与跨画布 anchors 归属。
+pub fn score_all_placements(res: &TargetResult) -> FxHashMap<usize, ContigScore> {
+    let mut m = score_placements(res);
+    for pp in &res.purge.purged {
+        let p = &pp.placement;
+        let e = m.entry(p.contig).or_insert((0, 0, 0));
+        e.0 += p.anchors as u64;
+        e.1 += p.len as u64;
+        e.2 += 1;
+    }
+    m
+}
+
 /// 分相二义的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmbigReason {

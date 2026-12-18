@@ -47,6 +47,7 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   length/covered_bp/covered_frac/share 与成员数（无可用成员的 locus 字段记
   `-`、不写 fasta 记录）。下行可直接拿去跑二倍体下游；`--ploidy` 时由代表
   视图（sub1/sub2）承担。
+- **pan 联合多倍体（`--ploidy-pan`，opt-in）**：配合 `--ploidy` 时按跨画布 anchors 给 contig 定唯一 owner 画布去重，按 pan-locus 汇总剂量并输出带画布/基因标签的联合等位（`out.pan_ploidy.tsv` / `out.pan_ploidy_alleles.fa`），适用于异源多倍体/多参考亚基因组；详见 [ploidy.md](ploidy.md)。
 - 合成端到端测试全部断言通过（含 pan_pseudo 代表序列）：缺失拷贝的物种通过同 locus 的他物种
   成员借得 `dup_share=xspecies`、覆盖 >1,000 bp，而证据充足的一侧与单参考
   基线**逐字节一致**（无影响）。

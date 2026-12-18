@@ -11,6 +11,7 @@ pub mod localasm;
 pub mod novel_allele;
 pub mod output;
 pub mod panloci;
+pub mod panploidy;
 pub mod panorth;
 pub mod phase;
 pub mod ploidy;

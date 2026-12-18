@@ -1897,11 +1897,105 @@ fn run_pan_assembly(
             pan_tsv.display()
         );
     }
-    // ---- G：多倍体位点召回（--ploidy，与 --phase 互斥）：画布只当坐标锚，
-    // 四律逐画布独立成立；逐画布 ploidy.tsv，等位序列全画布一个文件（记录名
-    // 带画布前缀）。参考仍逐画布重载（任一时刻只驻留一个基因组；召回共识序列
-    // 驻留到 fasta 落盘——量级 = 目标区，不是基因组）。----
-    if cfg.ploidy > 0 && !cfg.ploidy_regions {
+    // ---- G-pan：pan 跨画布联合多倍体召回（--ploidy-pan，opt-in）----
+    // contig 按跨画布 anchors 唯一 owner 到画布（并列取输入序在前者）去重；
+    // 各画布只保留 owner 证据、按跨画布汇总 λ̂ 抽取等位簇；同一 pan-locus 下
+    // 各画布簇合并后统一执行剂量/四律并标注画布+基因来源。
+    if cfg.ploidy > 0 && cfg.ploidy_pan {
+        use reseq_graph::panploidy;
+        use reseq_graph::ploidy::{self, PloidyParams, Verdict};
+        let per_sp = targets
+            .iter()
+            .map(reseq_graph::phase::score_all_placements)
+            .collect::<Vec<_>>();
+        let (owners, owner_counts) = panploidy::canvas_owners(&per_sp, unitigs.len());
+        let p_pan = PloidyParams {
+            ploidy: cfg.ploidy,
+            min_dosage: cfg.ploidy_min_dosage,
+            body_shrink: 0,
+            short_overlap_bp: 30,
+            short_gene_max_bp: 500,
+            ref_allele: false,
+            read_ref: false,
+            ..PloidyParams::default()
+        };
+        // pass-1：逐画布 owner 过滤后的基因原始列均深 → 跨画布汇总 λ̂。
+        let mut depth_maps: Vec<HashMap<String, f64>> = Vec::with_capacity(targets.len());
+        for (si, tg) in targets.iter().enumerate() {
+            let (genes, depths) =
+                ploidy::gene_depths_pan(&tg.regions, &tg.purge, unitigs, &p_pan, si, &owners);
+            let mut m: HashMap<String, f64> = HashMap::with_capacity(genes.len());
+            for (g, d) in genes.iter().zip(depths.iter()) {
+                *m.entry(g.gene.clone()).or_insert(0.0) += *d;
+            }
+            depth_maps.push(m);
+        }
+        let (pan_lam, nz_loci) =
+            panploidy::estimate_pan_lambda(&loci, &names, &depth_maps, cfg.ploidy, coverage_peak);
+        drop(depth_maps);
+        // pass-2：逐画布按 pan λ 抽取等位簇（含同源池参考样簇），再跨画布合并裁决。
+        let mut recalls_by_canvas: Vec<HashMap<String, ploidy::LocusRecall>> =
+            Vec::with_capacity(targets.len());
+        for (si, sp) in cfg.species.iter().enumerate() {
+            let refs = target::read_reference(&sp.genome)?;
+            let refwin_gene = |seqid_idx: usize, s: i64, e: i64| -> Option<Vec<u8>> {
+                let rec = refs.get(seqid_idx)?;
+                if s < 0 || e <= s || e as usize > rec.seq.len() {
+                    return None;
+                }
+                Some(rec.seq[s as usize..e as usize].to_ascii_uppercase())
+            };
+            let (genes, recalls) = ploidy::recall_gene_parts_pan(
+                &targets[si].regions,
+                &targets[si].purge,
+                unitigs,
+                &p_pan,
+                pan_lam,
+                refwin_gene,
+                targets[si].dup.as_ref(),
+                si,
+                &owners,
+            );
+            let mut m: HashMap<String, ploidy::LocusRecall> = HashMap::with_capacity(genes.len());
+            for (g, r) in genes.iter().zip(recalls) {
+                m.insert(g.gene.clone(), r);
+            }
+            recalls_by_canvas.push(m);
+        }
+        let (calls, pstats) = panploidy::build_pan_calls(&loci, &names, &recalls_by_canvas, &p_pan);
+        let tsv = std::path::PathBuf::from(format!("{}.pan_ploidy.tsv", cfg.output.display()));
+        let fa =
+            std::path::PathBuf::from(format!("{}.pan_ploidy_alleles.fa", cfg.output.display()));
+        panploidy::write_pan_ploidy_tsv(&tsv, &calls, cfg.ploidy, cfg.ploidy_min_dosage, &pstats)?;
+        let nfa = panploidy::write_pan_ploidy_alleles_fa(&fa, &calls)?;
+        let cnt = |v: Verdict| calls.iter().filter(|c| c.verdict == v).count();
+        eprintln!(
+            "[reseq2gene] ploidy-pan: P={} λ̂={:.2}（跨画布汇总非零位点 {}）｜eligible pan-locus {}（多成员跳过 {}）｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}",
+            cfg.ploidy,
+            pan_lam,
+            nz_loci,
+            pstats.eligible,
+            pstats.multi_member,
+            cnt(Verdict::Recalled),
+            cnt(Verdict::Collapsed),
+            cnt(Verdict::Single),
+            cnt(Verdict::LowDepth),
+            cnt(Verdict::Absence),
+            cnt(Verdict::Ambig),
+        );
+        let oc = owner_counts
+            .iter()
+            .zip(names.iter())
+            .map(|(n, s)| format!("{s}={n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[reseq2gene] ploidy-pan: contig owner 去重 [{oc}]；recalled 等位序列 {} 条 → {} / {}",
+            nfa,
+            tsv.display(),
+            fa.display()
+        );
+    } else if cfg.ploidy > 0 && !cfg.ploidy_regions {
         use reseq_graph::ploidy::{self, Verdict};
         type GeneStore = (
             String,

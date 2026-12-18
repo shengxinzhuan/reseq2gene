@@ -366,6 +366,62 @@ reuses the region-binned localasm reads to add read-backed linkage evidence:
   is unchanged.
 
 
+### Pan cross-canvas joint polyploid recall (`--ploidy-pan`, opt-in)
+
+Pan `--ploidy` currently treats each canvas as an independent coordinate anchor
+and runs the four rules separately with no cross-canvas combination.
+`--ploidy-pan` (requires `--ploidy`, multi-canvas `--species` and `--pan-loci`,
+gene-level only) instead performs one joint recall at **pan-locus** granularity,
+for allopolyploid / multi-reference subgenome scenarios:
+
+- **Contig-owner deduplication**: each contig's placement anchors are summed
+  across canvases (including purged snapshots); the canvas with the largest sum
+  is its unique owner (ties go to the earliest `--species` declaration so
+  identical/redundant canvases are not double-counted; no placement = unowned).
+  Each canvas keeps only evidence owned by it (primary placements + purged), so
+  shared conserved fragments do not count dosage on multiple canvases; the
+  banner reports per-canvas owner counts.
+- **Cross-canvas λ̂**: owner-filtered per-gene raw column mean depths are
+  computed per canvas; for each eligible pan-locus the member-gene depths across
+  canvases are summed (each physical copy belongs to one owner canvas, so the
+  sum ≈ total copies × single-copy depth), and q75 over non-zero pan-loci ÷ P is
+  used as the common single-copy scale (same formula as single canvas; falls
+  back to coverage_peak/2 with <2 non-zero loci).
+- **Per-canvas allele extraction**: using the shared λ̂, owner-filtered evidence
+  yields all non-reference clusters; a reference-like allele is added only when
+  there are no non-reference clusters (homozygous reference-like) or when
+  discriminating-column accounting of homologous placements supports reference
+  bases (same criterion as default ref-allele), avoiding double-counting
+  conserved intersections. All allele clusters from all canvases of a pan-locus
+  are merged and judged once with the dosage gate, rule-3 upper bound (total
+  dosage ≤ P+0.5 and cluster count ≤P) and integer self-consistency, producing
+  recalled/collapsed/single/lowdepth/absence/ambig; each allele carries a
+  `canvas:gene:Ai:dosage` label and the column-voting consensus from its source
+  canvas member gene (same consensus convention as existing ploidy).
+- **Outputs**: `out.pan_ploidy.tsv` (contract `#pan-ploidy v1`, columns
+  `locus_id n_species n_members ploidy verdict n_alleles dosage_total fragmented
+  members alleles`, one row per eligible pan-locus) and
+  `out.pan_ploidy_alleles.fa` (`recalled` pan-loci, all allele consensus
+  records named `pan_L{id}_{canvas}_{gene}_{Ai}` with locus/canvas/gene/allele/
+  dosage in the header). This mode does not write per-canvas `ploidy.tsv` or
+  the old `ploidy_top2`; the joint table/fasta are authoritative.
+  `<out>.<sp>.target_*` and JSON are left untouched.
+- **Limits**: only pan-loci with at most one member per canvas participate
+  (multi-member copy families are skipped and counted in the banner); local
+  assembly extra contigs are not used (would double-count across canvases);
+  mutually exclusive with `--ploidy-regions`, `--ploidy-read-ref` and
+  `--ploidy-read-phase`; the default pan `--ploidy` path stays byte-identical.
+- **Fixture tests**: synthetic allopolyploid AABB (two canvases spA/spB with 6%
+  genome-wide divergence, sample = two A haplotypes + two B haplotypes, P=4,
+  full reads): both pan-loci are `recalled n=2`, total dosage 3.71/3.39 (≈4),
+  each locus has exactly one `spA` allele and one `spB` allele; consensus
+  sequences match the corresponding canvas reference gene bodies 100% on
+  non-N columns; identical-canvas control matches per-canvas calls with all
+  contigs owned by the first canvas; combinations with `--ploidy-regions` /
+  `--ploidy-read-ref` error; all existing ploidy/pan/dup/spliced/phase fixtures
+  pass.
+
+
 ### Legacy region-level view: `--ploidy-regions` (opt-in)
 
 With `--ploidy-regions`, calling returns to the legacy unit: merged reference

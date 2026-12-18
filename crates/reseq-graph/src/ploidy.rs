@@ -94,6 +94,8 @@ pub struct PloidyParams {
     /// read-backed 参考等位 fallback（opt-in）：同源 contig 区分列覆盖不足时，
     /// 用锚定 reads 逐列参考碱基/非参考共识碱基支持比估参考等位剂量。
     pub read_ref: bool,
+    /// pan 联合倍性抽取模式：按 owner 过滤证据并返回全部簇 + 同源池（供跨画布联合裁决）。
+    pub pan_extract: bool,
     /// 对齐允许的坐标微调（bp），吸收小 indel。
     pub max_shift: i64,
     /// 分簇共识列投票多数阈值（同 target 主共识制式）。
@@ -115,6 +117,7 @@ impl Default for PloidyParams {
             short_gene_max_bp: 0,
             ref_allele: false,
             read_ref: false,
+            pan_extract: false,
             max_shift: 10,
             min_majority: 0.6,
             min_complexity: 0.5,
@@ -523,6 +526,7 @@ struct GeneSlot {
 /// 把某 region 的 placements + purged 快照按基因体 overlap 分派到该 region 的
 /// 各基因 locus（局部坐标 rebase 到基因起点）。多候选：dup_hap 归属优先 →
 /// 最大 overlap ≥2× 次大则归最大者 → 否则归全部并列最大者。
+#[allow(clippy::too_many_arguments)]
 fn assign_region_gene_ev(
     slots: &[GeneSlot],
     placements: &[TargetPlacement],
@@ -531,87 +535,104 @@ fn assign_region_gene_ev(
     purged_idx: &[usize],
     purge: &PurgeResult,
     p: &PloidyParams,
+    owner: Option<(&[u32], usize)>,
 ) -> Vec<Vec<Ev>> {
     let mut out: Vec<Vec<Ev>> = vec![Vec::new(); slots.len()];
-    let push_one =
-        |pl: &TargetPlacement, is_purged: bool, off: usize, pidx: u32, out: &mut Vec<Vec<Ev>>| {
-            let ps = pl.start;
-            let pe = pl.start + pl.len as i64;
-            let min_ov = ev_min_overlap(pl.len, p);
-            let is_short = pl.len < p.min_overlap_bp;
-            let mut cands: Vec<(usize, i64)> = Vec::new();
-            for (si, s) in slots.iter().enumerate() {
-                if is_short
-                    && p.short_overlap_bp > 0
-                    && p.short_gene_max_bp > 0
-                    && (s.hi - s.lo) > p.short_gene_max_bp as i64
-                {
-                    continue; // 短证据门只服务短基因，长基因不接收短 contig
-                }
-                let ov = pe.min(s.hi) - ps.max(s.lo);
-                if ov >= min_ov {
-                    cands.push((si, ov));
-                }
-            }
-            if cands.is_empty() {
+    let push_one = |pl: &TargetPlacement,
+                    is_purged: bool,
+                    off: usize,
+                    pidx: u32,
+                    is_extra: bool,
+                    out: &mut Vec<Vec<Ev>>| {
+        if let Some((owner, canvas)) = owner {
+            if is_extra || pl.contig >= owner.len() || owner[pl.contig] != canvas as u32 {
                 return;
             }
-            let chosen: Vec<usize> = if cands.len() == 1 {
-                vec![cands[0].0]
-            } else {
-                let hap_hits: Vec<(usize, i64)> = cands
+        }
+        let ps = pl.start;
+        let pe = pl.start + pl.len as i64;
+        let min_ov = ev_min_overlap(pl.len, p);
+        let is_short = pl.len < p.min_overlap_bp;
+        let mut cands: Vec<(usize, i64)> = Vec::new();
+        for (si, s) in slots.iter().enumerate() {
+            if is_short
+                && p.short_overlap_bp > 0
+                && p.short_gene_max_bp > 0
+                && (s.hi - s.lo) > p.short_gene_max_bp as i64
+            {
+                continue; // 短证据门只服务短基因，长基因不接收短 contig
+            }
+            let ov = pe.min(s.hi) - ps.max(s.lo);
+            if ov >= min_ov {
+                cands.push((si, ov));
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        let chosen: Vec<usize> = if cands.len() == 1 {
+            vec![cands[0].0]
+        } else {
+            let hap_hits: Vec<(usize, i64)> = cands
+                .iter()
+                .copied()
+                .filter(|(si, _)| slots[*si].hap == Some(pl.contig))
+                .collect();
+            if !hap_hits.is_empty() {
+                // dup 归属优先：命中的成员独占（多命中取 overlap 最大、序号最小）。
+                let best = hap_hits
                     .iter()
-                    .copied()
-                    .filter(|(si, _)| slots[*si].hap == Some(pl.contig))
+                    .max_by_key(|(si, ov)| (*ov, std::cmp::Reverse(*si)))
+                    .map(|c| c.0)
+                    .unwrap_or(cands[0].0);
+                vec![best]
+            } else {
+                let max_ov = cands.iter().map(|c| c.1).max().unwrap_or(0);
+                let second = cands
+                    .iter()
+                    .map(|c| c.1)
+                    .filter(|&o| o < max_ov)
+                    .max()
+                    .unwrap_or(0);
+                let ties: Vec<usize> = cands
+                    .iter()
+                    .filter(|c| c.1 == max_ov)
+                    .map(|c| c.0)
                     .collect();
-                if !hap_hits.is_empty() {
-                    // dup 归属优先：命中的成员独占（多命中取 overlap 最大、序号最小）。
-                    let best = hap_hits
-                        .iter()
-                        .max_by_key(|(si, ov)| (*ov, std::cmp::Reverse(*si)))
-                        .map(|c| c.0)
-                        .unwrap_or(cands[0].0);
-                    vec![best]
+                if ties.len() == 1 && max_ov >= 2 * second {
+                    vec![ties[0]]
                 } else {
-                    let max_ov = cands.iter().map(|c| c.1).max().unwrap_or(0);
-                    let second = cands
-                        .iter()
-                        .map(|c| c.1)
-                        .filter(|&o| o < max_ov)
-                        .max()
-                        .unwrap_or(0);
-                    let ties: Vec<usize> = cands
-                        .iter()
-                        .filter(|c| c.1 == max_ov)
-                        .map(|c| c.0)
-                        .collect();
-                    if ties.len() == 1 && max_ov >= 2 * second {
-                        vec![ties[0]]
-                    } else {
-                        ties
-                    }
+                    ties
                 }
-            };
-            for si in chosen {
-                let s = &slots[si];
-                let mut p2 = pl.clone();
-                p2.contig = pl.contig + off;
-                p2.start = pl.start - s.lo;
-                out[si].push(Ev {
-                    pl: p2,
-                    purged: is_purged,
-                    pidx,
-                });
             }
         };
+        for si in chosen {
+            let s = &slots[si];
+            let mut p2 = pl.clone();
+            p2.contig = pl.contig + off;
+            p2.start = pl.start - s.lo;
+            out[si].push(Ev {
+                pl: p2,
+                purged: is_purged,
+                pidx,
+            });
+        }
+    };
     for (pi, pl) in placements.iter().enumerate() {
-        push_one(pl, false, 0, pi as u32, &mut out);
+        push_one(pl, false, 0, pi as u32, false, &mut out);
     }
     for pl in extra_placements {
-        push_one(pl, false, extra_off, u32::MAX, &mut out);
+        push_one(pl, false, extra_off, u32::MAX, true, &mut out);
     }
     for &pi in purged_idx {
-        push_one(&purge.purged[pi].placement, true, 0, u32::MAX, &mut out);
+        push_one(
+            &purge.purged[pi].placement,
+            true,
+            0,
+            u32::MAX,
+            false,
+            &mut out,
+        );
     }
     for v in out.iter_mut() {
         v.sort_by_key(|e| (e.pl.start, std::cmp::Reverse(e.pl.len), e.pl.contig));
@@ -635,13 +656,133 @@ pub fn recall_gene_regions(
     refwin_gene: impl Fn(usize, i64, i64) -> Option<Vec<u8>>,
     dup: Option<&DupAnnotation>,
 ) -> (Vec<GeneLocusMeta>, Vec<LocusRecall>, f64) {
+    let (metas, recalls, lam_est, _) = recall_gene_regions_impl(
+        regions,
+        purge,
+        contigs,
+        extra,
+        p,
+        coverage_peak_fallback,
+        refwin_gene,
+        dup,
+        GeneRecallOpts::default(),
+    );
+    (metas, recalls, lam_est)
+}
+
+/// pan 联合倍性 pass-1：按 contig owner 过滤证据后返回每基因原始列均深
+/// （不做召回；λ̂ 由调用方跨画布汇总估计）。
+#[allow(clippy::too_many_arguments)]
+pub fn gene_depths_pan(
+    regions: &[TargetRegion],
+    purge: &PurgeResult,
+    contigs: &[Unitig],
+    p: &PloidyParams,
+    owner_canvas: usize,
+    owner: &[u32],
+) -> (Vec<GeneLocusMeta>, Vec<f64>) {
+    let opts = GeneRecallOpts {
+        owner: Some((owner, owner_canvas)),
+        lam_override: None,
+        mode: GeneRecallMode::DepthsOnly,
+    };
+    let (metas, _, _, depths) = recall_gene_regions_impl(
+        regions,
+        purge,
+        contigs,
+        None,
+        p,
+        0.0,
+        |_, _, _| None::<Vec<u8>>,
+        None,
+        opts,
+    );
+    (metas, depths)
+}
+
+/// pan 联合倍性 pass-2：owner 过滤 + 外部 λ 标定，返回每个基因的全部等位簇
+/// （含同源池作为参考样簇，共识已生成；不做单画布四律裁决）。
+#[allow(clippy::too_many_arguments)]
+pub fn recall_gene_parts_pan(
+    regions: &[TargetRegion],
+    purge: &PurgeResult,
+    contigs: &[Unitig],
+    p: &PloidyParams,
+    lam_cov: f64,
+    refwin_gene: impl Fn(usize, i64, i64) -> Option<Vec<u8>>,
+    dup: Option<&DupAnnotation>,
+    owner_canvas: usize,
+    owner: &[u32],
+) -> (Vec<GeneLocusMeta>, Vec<LocusRecall>) {
+    let opts = GeneRecallOpts {
+        owner: Some((owner, owner_canvas)),
+        lam_override: Some(lam_cov),
+        mode: GeneRecallMode::ExtractParts,
+    };
+    let (metas, recalls, _, _) = recall_gene_regions_impl(
+        regions,
+        purge,
+        contigs,
+        None,
+        p,
+        0.0,
+        refwin_gene,
+        dup,
+        opts,
+    );
+    (metas, recalls)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GeneRecallMode {
+    Full,
+    DepthsOnly,
+    ExtractParts,
+}
+
+#[derive(Clone, Copy)]
+struct GeneRecallOpts<'a> {
+    owner: Option<(&'a [u32], usize)>,
+    lam_override: Option<f64>,
+    mode: GeneRecallMode,
+}
+
+impl Default for GeneRecallOpts<'_> {
+    fn default() -> Self {
+        Self {
+            owner: None,
+            lam_override: None,
+            mode: GeneRecallMode::Full,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recall_gene_regions_impl<F>(
+    regions: &[TargetRegion],
+    purge: &PurgeResult,
+    contigs: &[Unitig],
+    extra: Option<&LocalAsmEvidence>,
+    p: &PloidyParams,
+    coverage_peak_fallback: f64,
+    refwin_gene: F,
+    dup: Option<&DupAnnotation>,
+    opts: GeneRecallOpts<'_>,
+) -> (Vec<GeneLocusMeta>, Vec<LocusRecall>, f64, Vec<f64>)
+where
+    F: Fn(usize, i64, i64) -> Option<Vec<u8>>,
+{
+    let extra = if opts.owner.is_some() { None } else { extra };
     let extra_unitigs: &[Unitig] = extra.map(|e| e.unitigs.as_slice()).unwrap_or(&[]);
     let crefs = ContigRefs::new(contigs, extra_unitigs);
     let extra_off = contigs.len();
-    let p_gene = PloidyParams {
+    let mut p_gene = PloidyParams {
         body_shrink: 0,
         ..*p
     };
+    if opts.mode == GeneRecallMode::ExtractParts {
+        p_gene.pan_extract = true;
+    }
     let p = &p_gene;
     let p_strict = PloidyParams {
         short_overlap_bp: 0,
@@ -677,35 +818,47 @@ pub fn recall_gene_regions(
     }
     // pass 1：每基因体域列均深（与 recall_regions 同一公式/同一 q75 标定）。
     let mut depths = vec![0.0f64; metas.len()];
-    for (ri, reg) in regions.iter().enumerate() {
-        let slots = &slots_by_region[ri];
-        if slots.is_empty() {
-            continue;
-        }
-        let assigned =
-            assign_region_gene_ev(slots, &reg.placements, &[], 0, &by_region[ri], purge, p);
-        for (si, s) in slots.iter().enumerate() {
-            let ev = &assigned[si];
-            let win = s.hi - s.lo;
-            let (bl, bh) = body_span_win(win, &p_strict);
-            let mut total = 0.0f64;
-            let mut ivs: Vec<(i64, i64)> = Vec::new();
-            for e in ev {
-                let w = bclip(&e.pl, bl, bh);
-                if w < ev_min_overlap(e.pl.len, &p_strict) as f64 {
-                    continue;
-                }
-                total += crefs.get(e.pl.contig).cov_mean * w;
-                ivs.push((e.pl.start.max(bl), (e.pl.start + e.pl.len as i64).min(bh)));
+    if opts.mode != GeneRecallMode::ExtractParts {
+        for (ri, reg) in regions.iter().enumerate() {
+            let slots = &slots_by_region[ri];
+            if slots.is_empty() {
+                continue;
             }
-            depths[s.meta] = match cov_union(ivs) {
-                u if u > 0 => total / u as f64,
-                _ => 0.0,
-            };
+            let assigned = assign_region_gene_ev(
+                slots,
+                &reg.placements,
+                &[],
+                0,
+                &by_region[ri],
+                purge,
+                p,
+                opts.owner,
+            );
+            for (si, s) in slots.iter().enumerate() {
+                let ev = &assigned[si];
+                let win = s.hi - s.lo;
+                let (bl, bh) = body_span_win(win, &p_strict);
+                let mut total = 0.0f64;
+                let mut ivs: Vec<(i64, i64)> = Vec::new();
+                for e in ev {
+                    let w = bclip(&e.pl, bl, bh);
+                    if w < ev_min_overlap(e.pl.len, &p_strict) as f64 {
+                        continue;
+                    }
+                    total += crefs.get(e.pl.contig).cov_mean * w;
+                    ivs.push((e.pl.start.max(bl), (e.pl.start + e.pl.len as i64).min(bh)));
+                }
+                depths[s.meta] = match cov_union(ivs) {
+                    u if u > 0 => total / u as f64,
+                    _ => 0.0,
+                };
+            }
         }
     }
     let mut nz: Vec<f64> = depths.iter().copied().filter(|d| *d > 0.0).collect();
-    let lam_est = if nz.len() >= 2 {
+    let lam_est = if opts.mode == GeneRecallMode::ExtractParts {
+        opts.lam_override.unwrap_or(1.0)
+    } else if nz.len() >= 2 {
         nz.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
         let q75 = nz[(nz.len() as f64 * 0.75).ceil() as usize - 1];
         q75 / p.ploidy as f64
@@ -714,6 +867,9 @@ pub fn recall_gene_regions(
     } else {
         1.0
     };
+    if opts.mode == GeneRecallMode::DepthsOnly {
+        return (metas, Vec::new(), lam_est, depths);
+    }
     // pass 2：逐基因召回 + 共识/diff_ref（与 recall_regions 相同）。
     let mut recalls: Vec<LocusRecall> = Vec::with_capacity(metas.len());
     for (ri, reg) in regions.iter().enumerate() {
@@ -721,8 +877,16 @@ pub fn recall_gene_regions(
         if slots.is_empty() {
             continue;
         }
-        let assigned =
-            assign_region_gene_ev(slots, &reg.placements, &[], 0, &by_region[ri], purge, p);
+        let assigned = assign_region_gene_ev(
+            slots,
+            &reg.placements,
+            &[],
+            0,
+            &by_region[ri],
+            purge,
+            p,
+            opts.owner,
+        );
         let extra_reg = extra
             .and_then(|e| e.placements.get(ri))
             .map(Vec::as_slice)
@@ -730,7 +894,7 @@ pub fn recall_gene_regions(
         let assigned_extra = if extra_reg.is_empty() {
             Vec::new()
         } else {
-            assign_region_gene_ev(slots, &[], extra_reg, extra_off, &[], purge, p)
+            assign_region_gene_ev(slots, &[], extra_reg, extra_off, &[], purge, p, opts.owner)
         };
         let read_region = extra
             .and_then(|e| e.read_cols.as_ref())
@@ -808,7 +972,7 @@ pub fn recall_gene_regions(
                 rv,
                 &read_links,
             );
-            if rec.verdict == Verdict::Recalled {
+            if rec.verdict == Verdict::Recalled || p_use.pan_extract {
                 let (bl, bh) = body_span_win(win, p_use);
                 let rsl = rw.as_deref().map(|w| {
                     let a = bl.max(0) as usize;
@@ -830,7 +994,7 @@ pub fn recall_gene_regions(
             recalls.push(rec);
         }
     }
-    (metas, recalls, lam_est)
+    (metas, recalls, lam_est, depths)
 }
 
 /// 分簇列投票共识：只统计该分簇成员摆放，体域内逐列多数否则 N（同主共识
@@ -1453,6 +1617,75 @@ fn recall_one(
         });
     }
 
+    // pan 联合倍性抽取：返回全部非参考簇；同源池只在无任何非参考簇时作为
+    // 纯合参考样单簇，或经区分列考据确实覆盖参考碱基时作为独立参考样簇
+    // （与默认 ref-allele 同一判据，避免把保守块交集重复计成等位）。剂量已按
+    // 外部 λ 标定，不在此做四律裁决；跨画布联合裁决由 panploidy 完成。
+    if p.pan_extract {
+        let mut all: Vec<AllelePart> = parts
+            .into_iter()
+            .filter(|pt| pt.dosage >= p.min_dosage)
+            .collect();
+        if all.is_empty() {
+            if hom_w > 0.0 && homol_d >= p.min_dosage {
+                let mut ids = hom_ids.clone();
+                ids.sort_unstable();
+                ids.dedup();
+                all.push(AllelePart {
+                    contigs: ids,
+                    depth: hom_sum,
+                    dosage: homol_d,
+                    het_sites: 0,
+                    fragmented: false,
+                    consensus: None,
+                    diff_ref: 0,
+                    ref_cmp: 0,
+                });
+            }
+        } else if let Some(refw) = refwin {
+            if let Some((d_ref, n_disc)) =
+                ref_allele_evidence(&ev, &hom, &all, contigs, refw, bl, bh, p, lam_cov)
+            {
+                if d_ref >= p.min_dosage {
+                    let mut ids = hom_ids.clone();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    all.push(AllelePart {
+                        contigs: ids,
+                        depth: d_ref * lam_cov,
+                        dosage: d_ref,
+                        het_sites: n_disc,
+                        fragmented: false,
+                        consensus: None,
+                        diff_ref: 0,
+                        ref_cmp: 0,
+                    });
+                }
+            }
+        }
+        all.sort_by(|a, b| {
+            b.dosage
+                .partial_cmp(&a.dosage)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.contigs.first().cmp(&b.contigs.first()))
+        });
+        let d_total: f64 = all.iter().map(|pt| pt.dosage).sum();
+        let verdict = if all.len() >= 2 {
+            Verdict::Recalled
+        } else {
+            Verdict::Single
+        };
+        return LocusRecall {
+            region,
+            verdict,
+            n_alleles: all.len(),
+            dosage_total: d_total,
+            homol_d: 0.0,
+            parts: all,
+            n_direct,
+            n_purged,
+        };
+    }
     // ---- 铁律 2/3：门槛 + 降序 + 截断 ----
     let mut kept: Vec<AllelePart> = parts
         .into_iter()
@@ -2864,6 +3097,7 @@ mod tests {
             &[0],
             &purge,
             &params(4),
+            None,
         );
         let g0: Vec<(i64, bool)> = got[0].iter().map(|e| (e.pl.start, e.purged)).collect();
         assert_eq!(g0, vec![(0, false), (50, false)]);

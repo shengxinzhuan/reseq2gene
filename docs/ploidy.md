@@ -280,6 +280,50 @@ reads 做逐列 4 碱基 pileup，为这类候选提供一条 read-backed fallba
   `fragmented=0` 高置信子集。该 flag 是 opt-in 原型，默认路径不变。
 
 
+### pan 跨画布联合多倍体召回（`--ploidy-pan`，opt-in）
+
+现有 pan `--ploidy` 把每张画布当独立坐标锚、各自跑一遍四律，画布之间没有
+联合；`--ploidy-pan`（须配 `--ploidy`、多画布 `--species` 与 `--pan-loci`，
+仅基因级）改为 **pan-locus 粒度的一次联合召回**，支持异源多倍体/多参考亚
+基因组场景：
+
+- **contig owner 去重**：对每条 contig 统计它在各画布的 placements anchors
+  合计（含 purged 快照），取 anchors 最大的画布为唯一 owner（并列取 `--species`
+  声明序在前者，保证相同/冗余画布不重复计数；无摆放=未归属）。每个画布只保留
+  owner 为该画布的证据（主 placements + purged），画布间共享的保守碎片不会在
+  多张画布上重复计剂量；banner 输出各画布 owner 计数。
+- **跨画布 λ̂**：先按 owner 过滤逐画布算每个基因的原始列均深；每个 eligible
+  pan-locus 把各画布成员基因的列均深相加（每份拷贝归到唯一 owner 画布，和≈总
+  拷贝数×单拷贝深度），取非零 pan-locus 的 q75 ÷ P（与单画布同制式，非零不足
+  2 时退回 coverage_peak/2）。
+- **每画布等位抽取**：以跨画布 λ̂ 为共同标尺，按 owner 过滤后返回全部非参考
+  簇；参考样等位只在“无任何非参考簇（纯合参考样）”或“区分列考据同源摆放
+  确实覆盖参考碱基”（与默认 ref-allele 同一判据）时作为独立簇，避免把保守块
+  交集重复计成等位。随后同一 pan-locus 下所有画布的等位簇合并，统一执行剂量
+  门（`--ploidy-min-dosage`）、铁律 3 上界（总剂量 ≤ P+0.5 且簇数 ≤P）与
+  整数化自洽后给出 recalled/collapsed/single/lowdepth/absence/ambig；每个等位
+  带 `画布:基因:Ai:剂量` 标签，等位 consensus 取自其所属画布成员基因的列投票
+  （与既有 ploidy 同制式）。
+- **产物**：`out.pan_ploidy.tsv`（契约 `#pan-ploidy v1`，列
+  `locus_id n_species n_members ploidy verdict n_alleles dosage_total fragmented
+  members alleles`，每个 eligible pan-locus 一行）与
+  `out.pan_ploidy_alleles.fa`（`recalled` pan-locus 的全部等位 consensus，记录名
+  `pan_L{id}_{canvas}_{gene}_{Ai}`，头带 locus/canvas/gene/allele/dosage）。
+  本模式不写逐画布 `ploidy.tsv`/旧 `ploidy_top2`（联合结果以新表与 fasta 为准）；
+  `<out>.<sp>.target_*` 与 JSON 均不被修改。
+- **边界**：每张画布在该 pan-locus 至多 1 个成员才参与联合（多成员拷贝家族
+  语义不同，跳过并在 banner 报告 `多成员跳过 N`）；不使用 local-assembly 额外
+  contig 证据（跨画布会双计）；与 `--ploidy-regions`、`--ploidy-read-ref`、
+  `--ploidy-read-phase` 互斥；默认 pan `--ploidy` 路径逐字节不变。
+- **夹具实测**：合成异源四倍体 AABB（两幅全基因组 6% 分歧画布 spA/spB，样本
+  =2 份 A 单倍型 + 2 份 B 单倍型，P=4，`--solid/--k25` 全量 reads）：两个
+  pan-locus 均 `recalled n=2`、总剂量 3.71/3.39（≈4）、每个 locus 恰一条
+  `spA` 等位与一条 `spB` 等位；consensus 与对应画布参考基因体在非 N 列
+  100% 一致；相同画布对照（现有 pan 夹具）联合结果与逐画布裁决一致且 owner
+  全归首画布去重；`--ploidy-regions`/`--ploidy-read-ref` 组合报错；全部既有
+  ploidy/pan/dup/spliced/phase 夹具回归通过。
+
+
 ### 旧区域级视图：`--ploidy-regions`（opt-in）
 
 加 `--ploidy-regions` 回到旧行为：以装配阶段合并后的参考区域（相邻基因连同

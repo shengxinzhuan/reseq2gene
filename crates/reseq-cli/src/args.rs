@@ -180,6 +180,10 @@ pub struct Config {
     /// 复用局部组装分箱 reads 的 placement 完整序列包含关系，作为 ploidy 分簇的
     /// 连锁边（冲突组件绝不合并），减少碎片链合并造成的嵌合共识。
     pub ploidy_read_phase: bool,
+    /// pan 联合多倍体召回（opt-in，配 `--ploidy --species` 多画布）：按跨画布
+    /// anchors 给 contig 定唯一 owner 画布，各画布只计 owner 证据，按 pan-locus
+    /// 汇总统一剂量/四律并输出带画布/基因标签的等位簇。
+    pub ploidy_pan: bool,
     /// 兼容保留：多倍体代表视图已默认开启；写出为纯 no-op（旧脚本兼容）。
     pub ploidy_top2: bool,
     /// 拼接受体蛋白招募通道——**默认开启**：零摆放 contig 交 miniprot 子进程
@@ -289,6 +293,7 @@ impl Default for Config {
             no_ploidy_ref_allele: false,
             ploidy_read_ref: false,
             ploidy_read_phase: false,
+            ploidy_pan: false,
             ploidy_top2: false,
             spliced: false,
             no_spliced: false,
@@ -788,6 +793,11 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
                      read-backed 组件分相（opt-in，配 --ploidy --local-assemble，仅
                      基因级）：用局部组装分箱 reads 中完整包含 placement 序列的共现
                      连锁桥接碎片组件；合并前按冲突图拦截，绝不合并冲突等位
+  --ploidy-pan       pan 跨画布联合多倍体召回（opt-in，配 --ploidy 与多画布
+                     --species/--pan-loci，仅基因级）：按跨画布 anchors 给 contig
+                     定唯一 owner 画布去重，各画布只计 owner 证据，按 pan-locus
+                     汇总统一剂量/四律并标注等位所属画布/基因；输出
+                     out.pan_ploidy.tsv + out.pan_ploidy_alleles.fa
   --ploidy-min-dosage F
                      独立拷贝最低剂量（默认 0.6，范围 [0.1,0.9]）
   --ploidy-top2    兼容保留：代表视图已默认开启，写出为纯 no-op（旧脚本兼容）
@@ -1365,6 +1375,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             "--no-ploidy-ref-allele" => cfg.no_ploidy_ref_allele = true,
             "--ploidy-read-ref" => cfg.ploidy_read_ref = true,
             "--ploidy-read-phase" => cfg.ploidy_read_phase = true,
+            "--ploidy-pan" => cfg.ploidy_pan = true,
             "--ploidy-top2" => cfg.ploidy_top2 = true,
             "--count-backend" => {
                 let v = next_val("--count-backend")?;
@@ -2196,6 +2207,31 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     if cfg.ploidy_read_phase && cfg.ploidy_regions {
         return Err(ParseError(
             "--ploidy-read-phase 仅支持默认基因级视图；与 --ploidy-regions 互斥".into(),
+        ));
+    }
+    if cfg.ploidy_pan && cfg.ploidy == 0 {
+        return Err(ParseError(
+            "--ploidy-pan 须配 --ploidy：pan 联合多倍体召回只在多倍体模式下生效".into(),
+        ));
+    }
+    if cfg.ploidy_pan && cfg.species.len() < 2 {
+        return Err(ParseError(
+            "--ploidy-pan 须配 ≥2 个 --species（跨画布 anchors 联合判定）".into(),
+        ));
+    }
+    if cfg.ploidy_pan && cfg.ploidy_regions {
+        return Err(ParseError(
+            "--ploidy-pan 仅支持默认基因级视图；与 --ploidy-regions 互斥".into(),
+        ));
+    }
+    if cfg.ploidy_pan && cfg.ploidy_read_ref {
+        return Err(ParseError(
+            "--ploidy-pan 暂不支持与 --ploidy-read-ref 组合（跨画布 read 列坐标不同）".into(),
+        ));
+    }
+    if cfg.ploidy_pan && cfg.ploidy_read_phase {
+        return Err(ParseError(
+            "--ploidy-pan 暂不支持与 --ploidy-read-phase 组合".into(),
         ));
     }
     if cfg.ploidy_genes && cfg.ploidy_regions {
@@ -3060,7 +3096,7 @@ mod tests {
         .is_err());
         // 参考同源池考据已默认；显式兼容旗标仍须配 --ploidy、配了置位；opt-out 可关闭
         assert!(!c.ploidy_ref_allele && !c.no_ploidy_ref_allele);
-        assert!(!c.ploidy_read_ref && !c.ploidy_read_phase);
+        assert!(!c.ploidy_read_ref && !c.ploidy_read_phase && !c.ploidy_pan);
         let c = parse(
             &[
                 &base[..],
@@ -3199,6 +3235,44 @@ mod tests {
                     "--ploidy-read-phase",
                     "reads.fq",
                 ][..]
+            ]
+            .concat()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ploidy_pan_flag_requires_multi_canvas_pan() {
+        let two = [
+            "assembly",
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "loci.tsv",
+        ];
+        let c =
+            parse(&[&two[..], &["--ploidy", "4", "--ploidy-pan", "r.fq"][..]].concat()).unwrap();
+        assert!(c.ploidy_pan);
+        assert!(parse(&[&two[..], &["--ploidy-pan", "r.fq"][..]].concat()).is_err());
+        assert!(parse(
+            &[
+                &two[..],
+                &["--ploidy", "4", "--ploidy-pan", "--ploidy-regions", "r.fq"][..]
+            ]
+            .concat()
+        )
+        .is_err());
+        // 单参考/单画布不允许
+        let one = ["assembly", "--ref", "r.fa", "--gff", "r.gff"];
+        assert!(
+            parse(&[&one[..], &["--ploidy", "4", "--ploidy-pan", "r.fq"][..]].concat()).is_err()
+        );
+        assert!(parse(
+            &[
+                &two[..],
+                &["--ploidy", "4", "--ploidy-pan", "--ploidy-read-ref", "r.fq"][..]
             ]
             .concat()
         )
