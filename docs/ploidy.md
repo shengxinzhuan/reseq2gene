@@ -299,8 +299,13 @@ reads 做逐列 4 碱基 pileup，为这类候选提供一条 read-backed fallba
 - **每画布等位抽取**：以跨画布 λ̂ 为共同标尺，按 owner 过滤后返回全部非参考
   簇；参考样等位只在“无任何非参考簇（纯合参考样）”或“区分列考据同源摆放
   确实覆盖参考碱基”（与默认 ref-allele 同一判据）时作为独立簇，避免把保守块
-  交集重复计成等位。随后同一 pan-locus 下所有画布的等位簇合并，统一执行剂量
-  门（`--ploidy-min-dosage`）、铁律 3 上界（总剂量 ≤ P+0.5 且簇数 ≤P）与
+  交集重复计成等位。**碎片剂量封顶**：短碎片证据把同一份拷贝拆成多个等位簇时
+  各簇都按自身覆盖块均深计剂量会重复累加；跨画布合并前，先按该成员基因的
+  原始列均深 ÷ λ̂（该画布观测到的拷贝剂量）对来自该成员的所有簇总剂量做上限
+  归一（仅当簇剂量之和超过观测值才等比压低），再执行 `--ploidy-min-dosage`
+  过滤，恢复总剂量≈观测拷贝数，避免碎片多簇把总剂量推过 P+0.5 造成 ambig
+  洪泛。随后同一 pan-locus 下所有画布的等位簇合并，统一执行剂量门
+  （`--ploidy-min-dosage`）、铁律 3 上界（总剂量 ≤ P+0.5 且簇数 ≤P）与
   整数化自洽后给出 recalled/collapsed/single/lowdepth/absence/ambig；每个等位
   带 `画布:基因:Ai:剂量` 标签，等位 consensus 取自其所属画布成员基因的列投票
   （与既有 ploidy 同制式）。
@@ -315,9 +320,19 @@ reads 做逐列 4 碱基 pileup，为这类候选提供一条 read-backed fallba
   语义不同，跳过并在 banner 报告 `多成员跳过 N`）；不使用 local-assembly 额外
   contig 证据（跨画布会双计）；与 `--ploidy-regions`、`--ploidy-read-ref`、
   `--ploidy-read-phase` 互斥；默认 pan `--ploidy` 路径逐字节不变。
+- **真批实测（两画布近缘种混池，P=4）**：按基因体 21-mer 共享比例≤0.50 的
+  6,106 个 1:1 strong pan-locus 评估——碎片剂量封顶前 recalled 1,702/6,106
+  （27.9%）、ambig 3,855；封顶后 recalled 3,288（53.8%，高于单画布基线
+  49.1%）、ambig 483，全体 recalled 8,049→10,907、ambig 12,177→3,035，
+  λ̂=10.63 不变，等位 own-ref identity 中位 0.903→0.934。配
+  `--target-seed-k 25`（与 25bp 最短 contig 匹配）后 strong recalled
+  3,811（62.4%）、跨画布双等位占 recalled 52.9%（种子 k=21 时 21.9%）、
+  own-ref identity 中位 0.961；离线多 k-mer 可分性：1:1 基因体 shared≤0.50
+  在 k=15/21/25/31 分别为 17.6%/37.4%/55.9%/78.7%，但 k=31 时 55.3% contig
+  （40.3% bp）短于 31bp 无法锚定，故本批 k=25 是覆盖与区分度的折中点。
 - **夹具实测**：合成异源四倍体 AABB（两幅全基因组 6% 分歧画布 spA/spB，样本
   =2 份 A 单倍型 + 2 份 B 单倍型，P=4，`--solid/--k25` 全量 reads）：两个
-  pan-locus 均 `recalled n=2`、总剂量 3.71/3.39（≈4）、每个 locus 恰一条
+  pan-locus 均 `recalled n=2`、总剂量 3.80/3.80（≈4）、每个 locus 恰一条
   `spA` 等位与一条 `spB` 等位；consensus 与对应画布参考基因体在非 N 列
   100% 一致；相同画布对照（现有 pan 夹具）联合结果与逐画布裁决一致且 owner
   全归首画布去重；`--ploidy-regions`/`--ploidy-read-ref` 组合报错；全部既有

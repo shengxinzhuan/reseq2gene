@@ -393,9 +393,17 @@ for allopolyploid / multi-reference subgenome scenarios:
   there are no non-reference clusters (homozygous reference-like) or when
   discriminating-column accounting of homologous placements supports reference
   bases (same criterion as default ref-allele), avoiding double-counting
-  conserved intersections. All allele clusters from all canvases of a pan-locus
-  are merged and judged once with the dosage gate, rule-3 upper bound (total
-  dosage ≤ P+0.5 and cluster count ≤P) and integer self-consistency, producing
+  conserved intersections. **Fragmented-dosage capping**: when short fragmented
+  evidence splits one copy into multiple allele clusters, each cluster's dosage
+  is its own covered-block mean depth and the sum over-counts the copies; before
+  cross-canvas merging, the total dosage of all clusters from each member gene
+  is capped at that member's raw column mean depth ÷ λ̂ (the observed copy dosage
+  on that canvas; scaled down only when the sum exceeds it), then filtered by
+  `--ploidy-min-dosage`. This restores total dosage ≈ observed copies and avoids
+  fragment over-counting pushing totals past P+0.5 into an ambig flood. All
+  allele clusters from all canvases of a pan-locus are then merged and judged
+  once with the dosage gate, rule-3 upper bound (total dosage ≤ P+0.5 and cluster
+  count ≤P) and integer self-consistency, producing
   recalled/collapsed/single/lowdepth/absence/ambig; each allele carries a
   `canvas:gene:Ai:dosage` label and the column-voting consensus from its source
   canvas member gene (same consensus convention as existing ploidy).
@@ -412,9 +420,22 @@ for allopolyploid / multi-reference subgenome scenarios:
   assembly extra contigs are not used (would double-count across canvases);
   mutually exclusive with `--ploidy-regions`, `--ploidy-read-ref` and
   `--ploidy-read-phase`; the default pan `--ploidy` path stays byte-identical.
+- **Real-batch measurements (two close-species canvases, mixed pool, P=4)**:
+  on the 6,106 1:1 strong pan-loci with gene-body 21-mer shared fraction ≤0.50,
+  before fragmented-dosage capping recalled was 1,702/6,106 (27.9%) with 3,855
+  ambig; after capping recalled is 3,288 (53.8%, above the single-canvas
+  baseline 49.1%) with 483 ambig, overall recalled 8,049→10,907 and ambig
+  12,177→3,035 at unchanged λ̂=10.63, and median own-ref consensus identity
+  0.903→0.934. With `--target-seed-k 25` (matching the 25bp minimum contig
+  length), strong recalled reaches 3,811 (62.4%), cross-canvas two-allele calls
+  are 52.9% of recalled (21.9% at seed k=21), and median own-ref identity is
+  0.961. Offline multi-k separability: the shared≤0.50 1:1 gene count is
+  17.6%/37.4%/55.9%/78.7% at k=15/21/25/31, but at k=31 55.3% of contigs
+  (40.3% of bp) are shorter than 31bp and cannot anchor, so k=25 is the
+  coverage/specificity compromise for this batch.
 - **Fixture tests**: synthetic allopolyploid AABB (two canvases spA/spB with 6%
   genome-wide divergence, sample = two A haplotypes + two B haplotypes, P=4,
-  full reads): both pan-loci are `recalled n=2`, total dosage 3.71/3.39 (≈4),
+  full reads): both pan-loci are `recalled n=2`, total dosage 3.80/3.80 (≈4),
   each locus has exactly one `spA` allele and one `spB` allele; consensus
   sequences match the corresponding canvas reference gene bodies 100% on
   non-N columns; identical-canvas control matches per-canvas calls with all

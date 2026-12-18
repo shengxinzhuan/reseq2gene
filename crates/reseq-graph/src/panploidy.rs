@@ -109,6 +109,8 @@ pub fn build_pan_calls(
     names: &[String],
     recalls: &[HashMap<String, LocusRecall>],
     p: &PloidyParams,
+    depth_maps: &[HashMap<String, f64>],
+    lam_cov: f64,
 ) -> (Vec<PanCall>, PanBuildStats) {
     let mut calls: Vec<PanCall> = Vec::new();
     let mut stats = PanBuildStats::default();
@@ -134,8 +136,18 @@ pub fn build_pan_calls(
             let Some(rec) = recalls[si].get(&m.gene) else {
                 continue;
             };
+            // 该画布成员基因的证据原始列均深 → 观测到的拷贝剂量上限。碎片化
+            // 证据的多个等位簇各自按覆盖块均深计剂量时会重复累加（各块都按
+            // 整份拷贝算），先按此上限等比压低总剂量再过滤 min_dosage。
+            let expected = depth_maps
+                .get(si)
+                .and_then(|dm| dm.get(&m.gene))
+                .copied()
+                .unwrap_or(0.0)
+                / lam_cov.max(1e-9);
+            let start = parts.len();
             for pt in &rec.parts {
-                if !pt.dosage.is_finite() || pt.dosage + 1e-9 < p.min_dosage {
+                if !pt.dosage.is_finite() || pt.dosage <= 0.0 {
                     continue;
                 }
                 parts.push(PanAllele {
@@ -147,7 +159,15 @@ pub fn build_pan_calls(
                     fragmented: pt.fragmented,
                 });
             }
+            let sum_parts: f64 = parts[start..].iter().map(|x| x.dosage).sum();
+            if expected > 1e-9 && sum_parts > expected {
+                let scale = expected / sum_parts;
+                for x in &mut parts[start..] {
+                    x.dosage *= scale;
+                }
+            }
         }
+        parts.retain(|x| x.dosage + 1e-9 >= p.min_dosage);
         parts.sort_by(|a, b| {
             b.dosage
                 .partial_cmp(&a.dosage)
@@ -409,7 +429,8 @@ mod tests {
         let mut rb = HashMap::new();
         rb.insert("gB".to_string(), rec(vec![part(1, 2.0, b"CCCC")]));
         let recalls = vec![ra, rb];
-        let (calls, stats) = build_pan_calls(&loci, &names, &recalls, &PloidyParams::default());
+        let (calls, stats) =
+            build_pan_calls(&loci, &names, &recalls, &PloidyParams::default(), &[], 1.0);
         assert_eq!(stats.eligible, 1);
         assert_eq!(calls.len(), 1);
         let c = &calls[0];
@@ -421,6 +442,39 @@ mod tests {
     }
 
     #[test]
+    fn dosage_overcount_is_capped_by_observed_canvas_depth() {
+        // 碎片化证据把同一份拷贝拆成多个等位簇时各簇都按整份剂量累加；
+        // 合并前按该画布原始列均深/λ 观测到的拷贝剂量封顶，恢复总剂量≈P。
+        let names = vec!["A".to_string()];
+        let loci = vec![PanLocus {
+            id: 3,
+            members: vec![member("A", "gA")],
+        }];
+        let mut ra = HashMap::new();
+        ra.insert(
+            "gA".to_string(),
+            rec(vec![
+                part(0, 2.5, b"AAAA"),
+                part(1, 2.5, b"AAAT"),
+                part(2, 2.5, b"AAAG"),
+            ]),
+        );
+        let recalls = vec![ra];
+        let mut dm = HashMap::new();
+        dm.insert("gA".to_string(), 4.0);
+        let p = PloidyParams {
+            ploidy: 4,
+            ..PloidyParams::default()
+        };
+        let (calls, _) = build_pan_calls(&loci, &names, &recalls, &p, &[dm], 1.0);
+        assert_eq!(calls.len(), 1);
+        let c = &calls[0];
+        assert_eq!(c.verdict, Verdict::Recalled);
+        assert!((c.dosage_total - 4.0).abs() < 1e-9);
+        assert_eq!(c.n_alleles, 3);
+    }
+
+    #[test]
     fn multi_member_locus_is_skipped() {
         let names = vec!["A".to_string(), "B".to_string()];
         let loci = vec![PanLocus {
@@ -428,7 +482,8 @@ mod tests {
             members: vec![member("A", "g1"), member("A", "g2"), member("B", "g3")],
         }];
         let empty = vec![HashMap::new(), HashMap::new()];
-        let (calls, stats) = build_pan_calls(&loci, &names, &empty, &PloidyParams::default());
+        let (calls, stats) =
+            build_pan_calls(&loci, &names, &empty, &PloidyParams::default(), &[], 1.0);
         assert!(calls.is_empty());
         assert_eq!(stats.multi_member, 1);
         assert_eq!(stats.eligible, 0);

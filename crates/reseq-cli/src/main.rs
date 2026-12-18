@@ -1932,7 +1932,6 @@ fn run_pan_assembly(
         }
         let (pan_lam, nz_loci) =
             panploidy::estimate_pan_lambda(&loci, &names, &depth_maps, cfg.ploidy, coverage_peak);
-        drop(depth_maps);
         // pass-2：逐画布按 pan λ 抽取等位簇（含同源池参考样簇），再跨画布合并裁决。
         let mut recalls_by_canvas: Vec<HashMap<String, ploidy::LocusRecall>> =
             Vec::with_capacity(targets.len());
@@ -1962,7 +1961,14 @@ fn run_pan_assembly(
             }
             recalls_by_canvas.push(m);
         }
-        let (calls, pstats) = panploidy::build_pan_calls(&loci, &names, &recalls_by_canvas, &p_pan);
+        let (calls, pstats) = panploidy::build_pan_calls(
+            &loci,
+            &names,
+            &recalls_by_canvas,
+            &p_pan,
+            &depth_maps,
+            pan_lam,
+        );
         let tsv = std::path::PathBuf::from(format!("{}.pan_ploidy.tsv", cfg.output.display()));
         let fa =
             std::path::PathBuf::from(format!("{}.pan_ploidy_alleles.fa", cfg.output.display()));
