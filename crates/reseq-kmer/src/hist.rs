@@ -77,17 +77,45 @@ pub fn analyze(counter: &impl HistSource) -> HistStats {
             lambda = c as u64;
         }
     }
+    let no_interior_peak =
+        lambda == 5 && hist.get(5).copied().unwrap_or(0) <= hist.get(4).copied().unwrap_or(0);
     if lambda == 0 {
         lambda = 1;
-    } else {
+    } else if !no_interior_peak {
         // 平滑会把峰展宽：在平台附近用原始直方图精修真正的峰顶。
-        let lo = lambda.saturating_sub(3).max(2);
+        // 精修窗口必须保持 ≥5，否则低 count 错误峰（count=2..4）会被重新
+        // 选中（真批某高杂合样本 λ=2 即此路径），污染下游覆盖度门控。
+        let lo = lambda.saturating_sub(3).max(5);
         let hi = (lambda + 3).min(hist.len() as u64 - 2);
         if lo <= hi {
             let refined = (lo..=hi)
                 .max_by_key(|&c| hist[c as usize])
                 .unwrap_or(lambda);
             lambda = refined;
+        }
+    }
+    if no_interior_peak {
+        // 直方图在允许区间 [5,..] 上单调下降（高杂合/高错误谱，真实覆盖峰被
+        // 低 count 桶淹没，如真批某高杂合样本）：以 solid 区 k-mer 的平均计数
+        // 作为 λ 的稳健回退（实测 ≈13.8，下游等位门限需此量级才不误杀）。
+        let prov_cut = (lambda / 10).max(3) as usize;
+        let mut sk = 0u64;
+        let mut si = 0u64;
+        for (c, &h) in hist
+            .iter()
+            .enumerate()
+            .take(hist.len().saturating_sub(1))
+            .skip(prov_cut)
+        {
+            sk += h;
+            si += h * c as u64;
+        }
+        sk += hist[hist.len() - 1];
+        if sk > 0 {
+            let mean = (si as f64 / sk as f64).round() as u64;
+            if mean >= lambda {
+                lambda = mean;
+            }
         }
     }
 
@@ -188,6 +216,57 @@ mod tests {
         assert!(s.genome_size > 0);
         // solid 数 = count≥cutoff 的 distinct k-mer（500 真实 + 60 count=3 + 40 count=4）
         assert_eq!(s.solid_kmers, 600);
+    }
+
+    #[test]
+    fn refinement_does_not_fall_back_to_low_count_error_peak() {
+        // 错误 k-mer 在 count=2 堆出极高桶，真实覆盖峰在 count=6：平滑主峰
+        // 取在 6，旧精修窗口 [3,9] 会回头选 count=2；修复后必须留在 ≥5。
+        let mut v = Vec::new();
+        let mut key = 1u64;
+        for _ in 0..10000 {
+            v.push((key, 2));
+            key += 1;
+        }
+        for _ in 0..100 {
+            v.push((key, 5));
+            key += 1;
+        }
+        for _ in 0..300 {
+            v.push((key, 6));
+            key += 1;
+        }
+        for _ in 0..100 {
+            v.push((key, 7));
+            key += 1;
+        }
+        let c = make_counter(&v);
+        let s = analyze(&c);
+        assert_eq!(s.lambda, 6);
+        assert_eq!(s.cutoff, 3);
+    }
+
+    #[test]
+    fn no_interior_peak_falls_back_to_solid_mean() {
+        // 单调下降的高杂合/高错误谱（无内部峰）：回退为 solid k-mer 平均计数，
+        // 不能停在边界 count=5，也不能被 count=2 的错误峰拉低。
+        let mut v: Vec<(u64, u16)> = Vec::new();
+        let mut key = 1u64;
+        for _ in 0..1000 {
+            v.push((key, 2));
+            key += 1;
+        }
+        for c in 3..=50u16 {
+            let n = 100 - (c - 3) as usize;
+            for _ in 0..n {
+                v.push((key, c));
+                key += 1;
+            }
+        }
+        let c = make_counter(&v);
+        let s = analyze(&c);
+        assert!(s.lambda > 5, "lambda={}", s.lambda);
+        assert_eq!(s.cutoff, 3);
     }
 
     #[test]

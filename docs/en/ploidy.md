@@ -476,9 +476,17 @@ placements. The more fragmented the evidence, the harder it is to reconcile
 per-cluster dosages with total depth, which conservatively triggers `ambig` —
 this means "do not guess when the evidence disagrees", not that the alleles
 already separated were called wrong. Note also that automatic coverage-peak
-estimation can fail on mixed pools: this pool was assigned λ=2 (single-parent
-batch λ=16) with a 7.76 Gb genome-size estimate (the reference is ~386 Mb).
-Check the coverage peak and assembly fragmentation before interpreting a mixed
+estimation can fail on mixed pools / highly heterozygous samples: old logs
+assigned λ=2 (the homozygous single-parent batch λ=16) with 7.76 Gb / 3.86 Gb
+genome-size estimates. The cause was the histogram refinement window falling
+back to low-count error peaks at counts 2–4 and having no fallback when no
+interior peak exists. `hist::analyze` now keeps the refinement floor ≥5 and,
+when no interior peak exists, falls back to the solid-region k-mer mean count
+(real highly heterozygous diploid sample: λ 2→14, genome estimate 3.86 Gb→552
+Mb; single-ref rerun allele groups 0→28,773, candidate het sites 0→115,243,
+while manifest full/partial/missing 20,221/6,063/1,849 and assembly contigs
+stay unchanged). Check the coverage peak and assembly fragmentation before
+interpreting a mixed
 pool; repeat arrays are merged first by the default automatic dup grouping
 (`--dup-backend jcvi` switches to the external collinearity backend). The
 measured effect of default dup grouping is modest (legacy region-level A/B:
