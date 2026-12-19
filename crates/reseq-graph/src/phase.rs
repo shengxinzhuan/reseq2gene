@@ -290,7 +290,7 @@ pub fn write_phase_locus_tsv(
                 let (sh, cv, _) = cell(si, m);
                 shares.push(sh);
                 cov += cv;
-                span += (m.hi - m.lo + 1).max(0) as u64;
+                span += (m.hi - m.lo).max(0) as u64;
             }
             if sp_hit(cov, span) {
                 covered_sp[si] = true;

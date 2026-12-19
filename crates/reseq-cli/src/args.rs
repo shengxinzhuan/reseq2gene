@@ -1002,7 +1002,8 @@ pub fn parse_size(s: &str) -> Result<u64, ParseError> {
     let n: u64 = num
         .parse()
         .map_err(|_| ParseError(format!("无法解析大小: {s}")))?;
-    Ok(n * mult)
+    n.checked_mul(mult)
+        .ok_or_else(|| ParseError(format!("大小溢出: {s}")))
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, ParseError> {
@@ -2047,6 +2048,9 @@ fn parse_panloci_args<I: IntoIterator<Item = String>>(
     if cfg.k < 4 || cfg.k > 31 {
         return Err(ParseError(format!("--dup-k 必须在 [4,31]: {}", cfg.k)));
     }
+    if cfg.sketch < 8 {
+        return Err(ParseError(format!("--dup-sketch 必须 ≥8: {}", cfg.sketch)));
+    }
     if cfg.cpu == 0 {
         return Err(ParseError("--cpu 必须 ≥1".into()));
     }
@@ -2457,6 +2461,26 @@ mod tests {
         assert_eq!(c.right.len(), 2);
         assert_eq!(c.output, PathBuf::from("out"));
         assert_eq!(c.k, 25);
+    }
+
+    #[test]
+    fn rejects_overflow_size_and_zero_sketch() {
+        assert!(parse_size("18446744073709551615G").is_err());
+        assert_eq!(parse_size("24G").unwrap(), 24_000_000_000);
+        let base = vec![
+            "--species".to_string(),
+            "A=a.fa:a.gff".to_string(),
+            "--species".to_string(),
+            "B=b.fa:b.gff".to_string(),
+            "--orth".to_string(),
+            "orth.tsv".to_string(),
+        ];
+        let mut zero = base.clone();
+        zero.extend(["--dup-sketch".to_string(), "0".to_string()]);
+        assert!(parse_panloci_args(zero).is_err());
+        let mut eight = base;
+        eight.extend(["--dup-sketch".to_string(), "8".to_string()]);
+        assert!(parse_panloci_args(eight).is_ok());
     }
 
     #[test]
