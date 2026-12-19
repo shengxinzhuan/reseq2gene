@@ -55,20 +55,29 @@ pub fn parse_cds(path: &Path) -> Result<Vec<Cds>, CommonError> {
         r.read_to_string(&mut text)?;
     }
     let mut out = Vec::new();
-    for line in text.lines() {
+    for (ln, line) in text.lines().enumerate() {
         if line.starts_with('#') || line.trim().is_empty() {
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 9 || f[2] != "CDS" {
+        if f.len() < 9 {
+            return Err(CommonError::Param(format!("GFF 第{}行字段不足 9 列", ln + 1)));
+        }
+        if f[2] != "CDS" {
             continue;
         }
-        let (Ok(start), Ok(end)) = (f[3].parse::<i64>(), f[4].parse::<i64>()) else {
-            continue;
-        };
-        let start = start - 1;
+        let start1: i64 = f[3]
+            .parse()
+            .map_err(|_| CommonError::Param(format!("GFF 第{}行 CDS start 非整数", ln + 1)))?;
+        if start1 <= 0 {
+            return Err(CommonError::Param(format!("GFF 第{}行 CDS start 必须 ≥1", ln + 1)));
+        }
+        let start = start1 - 1;
+        let end: i64 = f[4]
+            .parse()
+            .map_err(|_| CommonError::Param(format!("GFF 第{}行 CDS end 非整数", ln + 1)))?;
         if end <= start {
-            continue;
+            return Err(CommonError::Param(format!("GFF 第{}行 CDS end <= start", ln + 1)));
         }
         let phase = f[7].parse::<usize>().unwrap_or(0) % 3;
         let attrs = parse_attrs(f[8]);
@@ -466,6 +475,20 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn parse_cds_rejects_bad_coordinates() {
+        let dir = std::env::temp_dir().join(format!("reseq_protein_cds_bad_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gff = dir.join("bad.gff3");
+        std::fs::write(
+            &gff,
+            "chr1\tx\tCDS\t0\t100\t.\t+\t0\tID=c1\n",
+        )
+        .unwrap();
+        assert!(parse_cds(&gff).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -362,25 +362,30 @@ pub fn parse_gff(path: &Path) -> Result<Vec<Gene>, CommonError> {
         r.read_to_string(&mut text)?;
     }
     let mut by_type: HashMap<String, Vec<Gene>> = HashMap::new();
-    for line in text.lines() {
+    for (ln, line) in text.lines().enumerate() {
         if line.starts_with('#') || line.trim().is_empty() {
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 9 {
-            continue;
+            return Err(CommonError::Param(format!("GFF 第{}行字段不足 9 列", ln + 1)));
         }
         let ty = f[2];
-        let start: i64 = match f[3].parse::<i64>() {
-            Ok(v) => v - 1,
-            Err(_) => continue,
-        };
-        let end: i64 = match f[4].parse::<i64>() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if end <= start {
+        if !matches!(ty, "gene" | "mRNA" | "transcript" | "CDS") {
             continue;
+        }
+        let start1: i64 = f[3]
+            .parse()
+            .map_err(|_| CommonError::Param(format!("GFF 第{}行 start 非整数", ln + 1)))?;
+        if start1 <= 0 {
+            return Err(CommonError::Param(format!("GFF 第{}行 start 必须 ≥1", ln + 1)));
+        }
+        let start = start1 - 1;
+        let end: i64 = f[4]
+            .parse()
+            .map_err(|_| CommonError::Param(format!("GFF 第{}行 end 非整数", ln + 1)))?;
+        if end <= start {
+            return Err(CommonError::Param(format!("GFF 第{}行 end <= start", ln + 1)));
         }
         let attrs = parse_attrs(f[8]);
         let name = attrs
@@ -445,8 +450,8 @@ pub fn build_regions(genes: &[Gene], refs: &[RefRecord], flank: i64) -> (Vec<Reg
         list.sort_by_key(|g| (g.start, g.end));
         let mut cur: Option<RegionDef> = None;
         for g in list {
-            let s = (g.start - flank).max(0);
-            let e = (g.end + flank).min(len);
+            let s = g.start.saturating_sub(flank).max(0);
+            let e = g.end.saturating_add(flank).min(len);
             if e <= s {
                 continue;
             }
@@ -3456,6 +3461,26 @@ mod tests {
         assert_eq!(regions[0].genes.len(), 2); // G1/G2 扩展后重叠合并
         assert_eq!(regions[0].start, 500);
         assert_eq!(regions[1].start, 8500);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gff_parse_rejects_bad_coordinates() {
+        let dir = std::env::temp_dir().join(format!("reseq_target_gff_bad_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gff = dir.join("bad.gff3");
+        std::fs::write(
+            &gff,
+            "chr1\tx\tgene\t0\t100\t.\t+\t.\tID=g1\n",
+        )
+        .unwrap();
+        assert!(parse_gff(&gff).is_err());
+        std::fs::write(
+            &gff,
+            "chr1\tx\tgene\tabc\t100\t.\t+\t.\tID=g1\n",
+        )
+        .unwrap();
+        assert!(parse_gff(&gff).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 
