@@ -150,13 +150,15 @@ After a run, two files tell you how well it went:
   the outcome — **complete** (`full`, ≥90% covered), **incomplete** (`partial`,
   some sequence recovered), **not recovered** (`missing`, no sample sequence);
 - With `--ploidy`, `ploidy.tsv` gives every locus a verdict — **paired**
-  (`recalled`, two distinguishable alleles), **homozygous** (`collapsed`,
-  identical copies, one sequence only), **missing copies** (`lowdepth`), **no
-  evidence** (`absence`), **inconsistent** (`ambig`, contradictory readings, no
-  verdict). Each paired locus emits one sequence by default: one into
-  `sub1.fa`, one into `sub2.fa` (both files have the same record count); add
-  `--ploidy-all` to additionally write `ploidy_alleles.fa` with every allele
-  copy.
+  (`recalled`, at least two distinguishable allele clusters), **homozygous
+  collapse** (`collapsed`), **single form** (`single`), **missing copies**
+  (`lowdepth`), **no evidence** (`absence`), **inconsistent** (`ambig`,
+  contradictory readings, no verdict). Only `recalled` loci emit allele
+  sequences: the default representative view takes one into `sub1.fa` and one
+  into `sub2.fa` (both files have the same record count); add `--ploidy-all` to
+  additionally write `ploidy_alleles.fa` with every allele copy. `collapsed` and
+  `single` only appear as metadata rows in `ploidy_top2.tsv` and do not produce
+  FASTA records.
 
 Polyploid calling is **gene-level** by default: one locus per gene, and
 `ploidy.tsv` / other artifacts use the gene name as the `region` column and

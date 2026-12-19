@@ -122,11 +122,12 @@ reseq2gene predict out --ref-gff near_species.gff3
   （`full`，覆盖 ≥90%）、**不全**（`partial`，拿到了一部分）、**没拿到**
   （`missing`，没有任何样本序列）；
 - 如果开了多倍体（`--ploidy`），`ploidy.tsv` 会给每个位点一个结论——**成对**
-  （`recalled`，拿到两条可区分的等位序列）、**纯合**（`collapsed`，几份拷贝
-  一模一样，只能给一条）、**缺份**（`lowdepth`）、**没证据**（`absence`）、
-  **对不上**（`ambig`，读数互相矛盾，不给结论）。每个成对位点默认输出一对
-  序列：一条进 `sub1.fa`、一条进 `sub2.fa`（两个文件条数相同）；需要全部等位
-  序列时加 `--ploidy-all`，才会额外写 `ploidy_alleles.fa`。
+  （`recalled`，至少两条可区分的等位分簇）、**纯合塌缩**（`collapsed`）、
+  **单一形态**（`single`）、**缺份**（`lowdepth`）、**没证据**（`absence`）、
+  **对不上**（`ambig`，读数互相矛盾，不给结论）。只有 `recalled` 位点会写等位
+  序列：默认代表视图每对取一条进 `sub1.fa`、一条进 `sub2.fa`（两个文件条数
+  相同）；需要全部等位序列时加 `--ploidy-all`，才会额外写 `ploidy_alleles.fa`。
+  `collapsed`/`single` 只在 `ploidy_top2.tsv` 留一行元数据，不产生 FASTA 记录。
 
 多倍体判定默认是**基因级**：每个基因一个位点，`ploidy.tsv` 等产物直接以基因名
 作为 `region` 列与序列记录名前缀。旧行为按**参考区域**判定——位置相邻、加上

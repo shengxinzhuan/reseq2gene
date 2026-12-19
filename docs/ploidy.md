@@ -25,9 +25,9 @@ dup_hap 归属优先）做**等位召回**：同一个基因可以给出多条�
    可区分的拷贝。
 
 判定分六档：**成对**（`recalled`，≥2 条可区分分簇，输出序列）、**纯合塌缩**
-（`collapsed`，可区分形态少于份数，输出一条共识）、**单一形态**（`single`，
-1 种形态 × P 份）、**缺份**（`lowdepth`，如实降级）、**无证据**（`absence`）、
-**不自洽**（`ambig`）。`out.ploidy.tsv`
+（`collapsed`）、**单一形态**（`single`）、**缺份**（`lowdepth`，如实降级）、
+**无证据**（`absence`）、**不自洽**（`ambig`）。`collapsed`/`single` 只在
+`ploidy_top2.tsv` 留一行元数据，不产生 FASTA 记录。`out.ploidy.tsv`
 （`#ploidy v1`，13 列：每簇 `A1:d1.96;A2:d1.96`、位点总剂量、判定、het 位点数、
 direct/purged 证据计数、同源池剂量）包含全部位点；`out.ploidy_alleles.fa`
 （需 `--ploidy-all`）包含 `recalled` 位点的全部等位序列。

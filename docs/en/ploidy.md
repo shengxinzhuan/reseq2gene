@@ -34,10 +34,10 @@ separately". Four rules:
    a distinguishable copy.
 
 Six verdicts: **paired** (`recalled`, ≥2 distinguishable clusters, sequences
-emitted), **homozygous collapse** (`collapsed`, fewer distinct forms than
-copies, one consensus emitted), **single form** (`single`, 1 form × P copies),
-**missing copies** (`lowdepth`, honestly demoted), **no evidence**
-(`absence`), **inconsistent** (`ambig`).
+emitted), **homozygous collapse** (`collapsed`), **single form** (`single`),
+**missing copies** (`lowdepth`, honestly demoted), **no evidence** (`absence`),
+**inconsistent** (`ambig`). `collapsed` and `single` only appear as metadata
+rows in `ploidy_top2.tsv` and do not produce FASTA records.
 `out.ploidy.tsv` (`#ploidy v1`, 13 columns: per-cluster
 `A1:d1.96;A2:d1.96`, locus total dosage, verdict, het-site count,
 direct/purged evidence counts, homologous-pool dosage) contains every locus;

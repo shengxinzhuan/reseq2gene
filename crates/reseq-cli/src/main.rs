@@ -1479,7 +1479,7 @@ fn run_ploidy_single(
     );
     match &loci {
         Loci::Regions => eprintln!(
-            "[reseq2gene] ploidy: 判定单位=参考区域——{} 个基因合并为 {} 个区域（每区 {}–{} 个）；基因级结果见 target_gene_manifest.tsv",
+            "[reseq2gene] ploidy: 判定单位=参考区域——{} 个基因合并为 {} 个区域（每区 {}–{} 个）；区域级 verdict 见 ploidy.tsv，基因覆盖见 target_gene_manifest.tsv",
             ngenes,
             res.regions.len(),
             rmin,
