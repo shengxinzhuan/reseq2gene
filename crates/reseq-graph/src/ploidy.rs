@@ -1020,8 +1020,9 @@ fn part_consensus(
 ) -> Vec<u8> {
     let len = (hi - lo).max(0) as usize;
     let mut counts: Vec<[u32; 4]> = vec![[0u32; 4]; len];
+    let part_contigs: HashSet<usize> = part.contigs.iter().copied().collect();
     for e in ev {
-        if !part.contigs.contains(&e.pl.contig) || !is_dna_ev(e) {
+        if !part_contigs.contains(&e.pl.contig) || !is_dna_ev(e) {
             continue;
         }
         let u = contigs.get(e.pl.contig);
