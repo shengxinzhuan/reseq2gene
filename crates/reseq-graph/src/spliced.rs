@@ -232,7 +232,7 @@ pub struct PafRec {
 
 /// 解析 miniprot PAF 文本（列序 qname qlen qs qe strand tname tlen tstart
 /// tend alen blen mapq tags…）。
-pub fn parse_paf(text: &str) -> Vec<PafRec> {
+pub fn parse_paf(text: &str) -> Result<Vec<PafRec>, CommonError> {
     let mut out = Vec::new();
     for line in text.lines() {
         if line.is_empty() || line.starts_with('#') {
@@ -240,25 +240,34 @@ pub fn parse_paf(text: &str) -> Vec<PafRec> {
         }
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 12 {
-            continue;
+            return Err(CommonError::Param(format!("PAF 行字段不足 12 列: {line}")));
         }
-        let (Ok(qs), Ok(qe), Ok(tlen), Ok(tstart), Ok(tend), Ok(mapq)) = (
+        let (qs, qe, tlen, tstart, tend, mapq) = (
             f[2].parse::<i64>(),
             f[3].parse::<i64>(),
             f[6].parse::<i64>(),
             f[7].parse::<i64>(),
             f[8].parse::<i64>(),
             f[11].parse::<i32>(),
-        ) else {
-            continue;
+        );
+        let (qs, qe, tlen, tstart, tend, mapq) = match (qs, qe, tlen, tstart, tend, mapq) {
+            (Ok(qs), Ok(qe), Ok(tlen), Ok(tstart), Ok(tend), Ok(mapq)) => {
+                (qs, qe, tlen, tstart, tend, mapq)
+            }
+            _ => return Err(CommonError::Param(format!("PAF 数值列错误: {line}"))),
         };
+        if qs > qe || tstart > tend {
+            return Err(CommonError::Param(format!("PAF 坐标区间反向: {line}")));
+        }
         let mut cs = None;
         let mut score = 0i64;
         for tag in &f[12..] {
             if let Some(v) = tag.strip_prefix("cs:Z:") {
                 cs = Some(v.to_string());
             } else if let Some(v) = tag.strip_prefix("AS:i:") {
-                score = v.parse().unwrap_or(0);
+                score = v
+                    .parse()
+                    .map_err(|_| CommonError::Param(format!("PAF AS:i 数值错误: {v}")))?;
             }
         }
         out.push(PafRec {
@@ -275,7 +284,7 @@ pub fn parse_paf(text: &str) -> Vec<PafRec> {
             cs,
         });
     }
-    out
+    Ok(out)
 }
 
 /// cs 走纸带产出的无缺口 run（视图坐标；aa 区间可因契约外 token 失效）。
@@ -560,7 +569,7 @@ pub fn run_spliced(
 
     let gene_by_name: FxHashMap<&str, usize> =
         genes.iter().enumerate().map(|(i, (g, _))| (g.uniq.as_str(), i)).collect();
-    let recs = parse_paf(&paf);
+    let recs = parse_paf(&paf)?;
     out.n_records = recs.len();
 
     // 同 contig 竞争防线：AS 与该 contig 最优比较（见 SplicedParams::keep_frac）
@@ -738,12 +747,19 @@ mod tests {
     #[test]
     fn paf_parse_basic() {
         let line = "GENE1\t600\t0\t600\t+\tctg1\t6104\t2000\t4104\t1800\t1800\t0\tAS:i:3189\tcs:Z::300~gt304ag:300";
-        let recs = parse_paf(line);
+        let recs = parse_paf(line).unwrap();
         assert_eq!(recs.len(), 1);
         let r = &recs[0];
         assert!(!r.minus && r.score == 3189 && r.cs.is_some());
         assert_eq!((r.qs, r.qe, r.tstart, r.tlen), (0, 600, 2000, 6104));
-        assert!(parse_paf("junk").is_empty());
+        assert!(parse_paf("junk").is_err());
+    }
+
+    #[test]
+    fn paf_parse_rejects_malformed_rows() {
+        assert!(parse_paf("a\tb\tc").is_err());
+        let bad = "GENE1\t600\t0\t600\t+\tctg1\t6104\t2000\t4104\t1800\t1800\t0\tAS:i:xyz";
+        assert!(parse_paf(bad).is_err());
     }
 
     #[test]
