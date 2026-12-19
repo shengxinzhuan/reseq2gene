@@ -1451,20 +1451,19 @@ fn recall_one(
     let mut uf: Vec<usize> = (0..n).collect();
     let mut comparable: Vec<(usize, usize)> = Vec::new(); // 成功比对的摆放对
     let mut het_pairs: Vec<(usize, usize, usize)> = Vec::new(); // (i,j,错配数)
-    for i in 0..n {
-        if hom[i] {
-            continue;
-        }
-        for j in i + 1..n {
-            if hom[j] {
-                continue;
+    let mut dna_order: Vec<usize> = (0..n)
+        .filter(|&i| !hom[i] && is_dna_ev(&ev[i]))
+        .collect();
+    dna_order.sort_unstable_by_key(|&i| ev[i].pl.start);
+    for (oi, &i) in dna_order.iter().enumerate() {
+        let ei = ev[i].pl.start + ev[i].pl.len as i64;
+        for &j in &dna_order[oi + 1..] {
+            // dna_order 按 start 升序；start 已超过 ei+max_shift 时，
+            //之后 Placement 即使允许最大 shift 也无足够重叠，可直接 break。
+            if ev[j].pl.start > ei + p.max_shift {
+                break;
             }
             let (a, b) = (&ev[i].pl, &ev[j].pl);
-            if !(matches!(a.source, PlacementSource::Dna)
-                && matches!(b.source, PlacementSource::Dna))
-            {
-                continue; // 蛋白/PE 坐标非逐碱基精确：参与剂量不参与分簇
-            }
             let pair_min = pair_min_overlap(a.len, b.len, p);
             let max_ov = (a.start + a.len as i64).min(b.start + b.len as i64 + p.max_shift)
                 - a.start.max(b.start - p.max_shift);
@@ -1500,13 +1499,16 @@ fn recall_one(
 
     // ---- 组件（含 fragmented 合并标志）----
     let mut comps: Vec<(Vec<usize>, bool)> = Vec::new(); // (members, fragmented)
+    let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
     for (i, &r) in uf.iter().enumerate() {
         if hom[i] || !is_dna_ev(&ev[i]) {
             continue;
         }
-        match comps.iter_mut().find(|(m, _)| m[0] == r) {
-            Some((m, _)) => m.push(i),
-            None => comps.push((vec![i], false)),
+        if let Some(&ci) = root_to_comp.get(&r) {
+            comps[ci].0.push(i);
+        } else {
+            root_to_comp.insert(r, comps.len());
+            comps.push((vec![i], false));
         }
     }
     for (m, _) in comps.iter_mut() {
