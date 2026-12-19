@@ -14,11 +14,13 @@
 //! 选择 primary（而不是做 consensus）保证了主输出是一条真实单倍型，不会在
 //! 杂合位点产生嵌合序列；被移除的等位完整保留在 `target_purged.fa` 中。
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use rayon::prelude::*;
+use crate::builder::revcomp_seq;
 use crate::target::{PlacementSource, TargetPlacement};
 use crate::types::Unitig;
 
@@ -343,6 +345,17 @@ pub(crate) fn pair_identity(
     if need <= 0 {
         return None;
     }
+    // flip 后的序列只构造一次，避免内层每个碱基重复 reverse-index/complement。
+    let a_seq: Cow<'_, [u8]> = if pa.flip {
+        Cow::Owned(revcomp_seq(&a.seq))
+    } else {
+        Cow::Borrowed(&a.seq[..])
+    };
+    let b_seq: Cow<'_, [u8]> = if pb.flip {
+        Cow::Owned(revcomp_seq(&b.seq))
+    } else {
+        Cow::Borrowed(&b.seq[..])
+    };
     let mut best: Option<(usize, usize, i64)> = None; // (matches, valid, shift)
     for d in -max_shift..=max_shift {
         let bstart = pb.start + d;
@@ -357,7 +370,17 @@ pub(crate) fn pair_identity(
         for t in 0..ov {
             let ia = lo - pa.start + t;
             let ib = lo - bstart + t;
-            if let (Some(x), Some(y)) = (base_at(a, pa.flip, ia), base_at(b, pb.flip, ib)) {
+            let x = usize::try_from(ia)
+                .ok()
+                .and_then(|i| a_seq.get(i))
+                .copied()
+                .filter(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'));
+            let y = usize::try_from(ib)
+                .ok()
+                .and_then(|i| b_seq.get(i))
+                .copied()
+                .filter(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'));
+            if let (Some(x), Some(y)) = (x, y) {
                 valid += 1;
                 if x == y {
                     matches += 1;
