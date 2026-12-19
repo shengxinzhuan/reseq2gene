@@ -19,6 +19,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
@@ -159,6 +161,20 @@ fn tail(s: &str) -> String {
     s.trim().lines().rev().take(6).collect::<Vec<_>>().join(" | ")
 }
 
+static DUPJCV_WORKDIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 在 caller/base 下创建唯一 workdir；只删除这个子目录，绝不删除 caller 根目录。
+pub(crate) fn fresh_workdir(base: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = DUPJCV_WORKDIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("{prefix}_{}_{}_{}", std::process::id(), nanos, seq));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 fn cleanup_wd(wd: &Path, keep: bool) {
     if !keep {
         let _ = std::fs::remove_dir_all(wd);
@@ -176,11 +192,11 @@ pub fn scan_jcvi(
     let genes = build_gene_table(refs, cds);
     st.genes = genes.len();
 
-    let wd = match &p.workdir {
+    let base = match &p.workdir {
         Some(w) => w.clone(),
-        None => std::env::temp_dir().join(format!("reseq-dupjcvi-{}", std::process::id())),
+        None => std::env::temp_dir(),
     };
-    std::fs::create_dir_all(&wd)?;
+    let wd = fresh_workdir(&base, "reseq-dupjcvi")?;
 
     // ---- 1. 比对输入：基因 = CDS 串联，安全 id（无点/空白，防后缀剥离歧义） ----
     let mut fa = String::new();

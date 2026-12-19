@@ -31,7 +31,7 @@ use rayon::prelude::*;
 use reseq_common::error::CommonError;
 
 use crate::builder::revcomp_seq;
-use crate::dupjcvi::run;
+use crate::dupjcvi::{fresh_workdir, run};
 use crate::protein::Cds;
 use crate::target::{parse_attrs, read_reference, RefRecord};
 
@@ -418,11 +418,11 @@ pub fn run_panorth(
         }
     }
 
-    let wd = match &p.workdir {
+    let base = match &p.workdir {
         Some(w) => w.clone(),
-        None => std::env::temp_dir().join(format!("reseq-panorth-{}", std::process::id())),
+        None => std::env::temp_dir(),
     };
-    std::fs::create_dir_all(&wd)?;
+    let wd = fresh_workdir(&base, "reseq-panorth")?;
 
     // ---- 1. 逐物种抽蛋白（串行：同一时刻只驻留一套基因组） ----
     // 全局基因表：rsg{gi:06} → (species_idx, gene)
