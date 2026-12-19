@@ -98,7 +98,7 @@ impl SketchWorkers {
         Ok(())
     }
 
-    fn finish(self) -> ShardedCounter {
+    fn finish(self) -> Result<ShardedCounter, CommonError> {
         for tx in &self.senders {
             let _ = tx.send(Msg::Finish);
         }
@@ -106,10 +106,9 @@ impl SketchWorkers {
         let mut shards: Vec<Option<CompactCounter>> =
             (0..self.nshard).map(|_| None).collect();
         for _ in 0..self.n {
-            let locals = match self.res_rx.recv() {
-                Ok(v) => v,
-                Err(_) => break,
-            };
+            let locals = self.res_rx.recv().map_err(|_| {
+                CommonError::Param("sketch worker result channel closed".into())
+            })?;
             for (s, c) in locals.into_iter().enumerate() {
                 if c.is_some() {
                     shards[s] = c;
@@ -117,14 +116,15 @@ impl SketchWorkers {
             }
         }
         for h in self.handles {
-            let _ = h.join();
+            h.join()
+                .map_err(|_| CommonError::Param("sketch worker panicked".into()))?;
         }
-        ShardedCounter::from_shards(
+        Ok(ShardedCounter::from_shards(
             shards
                 .into_iter()
                 .map(|c| c.unwrap_or_else(CompactCounter::new))
                 .collect(),
-        )
+        ))
     }
 }
 
@@ -205,7 +205,7 @@ pub fn count_pairs_sketch(
     }
 
     let counter = match workers {
-        Some(ws) => ws.finish(),
+        Some(ws) => ws.finish()?,
         None => {
             let (c, _) = single.take().unwrap();
             ShardedCounter::from_single(c)

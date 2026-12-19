@@ -1020,17 +1020,16 @@ impl ShardWorkers {
         Ok(())
     }
 
-    fn finish(self) -> ShardedCounter {
+    fn finish(self) -> Result<ShardedCounter, CommonError> {
         for tx in &self.senders {
             let _ = tx.send(Msg::Finish);
         }
         drop(self.senders);
         let mut shards: Vec<Option<CompactCounter>> = (0..self.nshard).map(|_| None).collect();
         for _ in 0..self.n {
-            let locals = match self.res_rx.recv() {
-                Ok(v) => v,
-                Err(_) => break,
-            };
+            let locals = self.res_rx.recv().map_err(|_| {
+                CommonError::Param("count worker result channel closed".into())
+            })?;
             for (s, c) in locals.into_iter().enumerate() {
                 if c.is_some() {
                     shards[s] = c;
@@ -1038,19 +1037,20 @@ impl ShardWorkers {
             }
         }
         for h in self.handles {
-            let _ = h.join();
+            h.join()
+                .map_err(|_| CommonError::Param("count worker panicked".into()))?;
         }
         let shards: Vec<CompactCounter> = shards
             .into_iter()
             .map(|c| c.unwrap_or_else(CompactCounter::new))
             .collect();
         let slot_base = slot_bases(&shards);
-        ShardedCounter {
+        Ok(ShardedCounter {
             shards,
             shift: self.shift,
             mask: self.mask,
             slot_base,
-        }
+        })
     }
 }
 
@@ -1079,7 +1079,7 @@ pub fn count_inputs(cfg: &CountConfig<'_>) -> Result<ShardedCounter, CommonError
         })?;
     }
     flush(&mut batch)?;
-    Ok(workers.finish())
+    workers.finish()
 }
 
 /// reads 缓存形态（`--read-cache`）；auto 解析后总落到三者之一。
@@ -1152,7 +1152,7 @@ pub fn count_pairs_cached(
     }
 
     let counter = match workers {
-        Some(ws) => ws.finish(),
+        Some(ws) => ws.finish()?,
         None => ShardedCounter::from_single(single.take().unwrap()),
     };
     let cache = match mode {
