@@ -722,6 +722,9 @@ pub fn read_loci(path: &Path, names: &[String]) -> Result<Vec<PanLocus>, CommonE
         let (Ok(lo), Ok(hi)) = (f[4].parse::<i64>(), f[5].parse::<i64>()) else {
             return Err(CommonError::Param(format!("pan-loci 坐标列: {line}")));
         };
+        if lo < 0 || hi < lo {
+            return Err(CommonError::Param(format!("pan-loci 坐标越界: {line}")));
+        }
         let m = LocusMember {
             species: f[1].to_string(),
             gene: f[2].to_string(),
@@ -738,6 +741,9 @@ pub fn read_loci(path: &Path, names: &[String]) -> Result<Vec<PanLocus>, CommonE
     let mut loci: Vec<PanLocus> = order.iter().filter_map(|i| by_id.remove(i)).collect();
     for l in &mut loci {
         l.canon_sort();
+    }
+    if !version_checked {
+        return Err(CommonError::Param("pan-loci 缺少 '#pan-loci v1' 头".into()));
     }
     Ok(loci)
 }
@@ -864,6 +870,20 @@ mod tests {
             OrthEdge { a: 0, gene_a: "covA".into(), b: 1, gene_b: "covB".into(), pident: 99.0, bits: 700.0 },
         ];
         (names, genes, gangs, orth)
+    }
+
+    #[test]
+    fn read_loci_rejects_missing_header_and_bad_coords() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let dir = std::env::temp_dir().join(format!("panloci_neg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nohead = dir.join("nohead.tsv");
+        std::fs::write(&nohead, "L1\ta\tg1\tchr1\t0\t100\torth\n").unwrap();
+        assert!(read_loci(&nohead, &names).is_err());
+        let badcoord = dir.join("badcoord.tsv");
+        std::fs::write(&badcoord, "#pan-loci v1\nL1\ta\tg1\tchr1\t100\t0\torth\n").unwrap();
+        assert!(read_loci(&badcoord, &names).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

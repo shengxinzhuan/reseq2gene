@@ -370,8 +370,20 @@ fn file_create_with_parent(path: &Path) -> std::io::Result<std::fs::File> {
 pub fn read_groups(path: &Path) -> Result<Vec<DupGroup>, CommonError> {
     let text = std::fs::read_to_string(path)?;
     let mut out = Vec::new();
+    let mut version_checked = false;
     for line in text.lines() {
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            if !version_checked {
+                if line.trim_end() != "#dup-groups v1" {
+                    return Err(CommonError::Param(format!(
+                        "dup-groups 契约版本不符（需要 '#dup-groups v1'）: {line}"
+                    )));
+                }
+                version_checked = true;
+            }
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
@@ -391,9 +403,20 @@ pub fn read_groups(path: &Path) -> Result<Vec<DupGroup>, CommonError> {
                 "proximal" => DupClass::Proximal,
                 other => return Err(CommonError::Param(format!("class: {other}"))),
             },
-            min_sim: f[5].parse().unwrap_or(0.0),
+            min_sim: {
+                let v: f64 = f[5]
+                    .parse()
+                    .map_err(|_| CommonError::Param(format!("min_sim 需要数值: {}", f[5])))?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(CommonError::Param(format!("min_sim 越界: {v}")));
+                }
+                v
+            },
             members: f[6].split(',').map(|s| s.to_string()).collect(),
         });
+    }
+    if !version_checked {
+        return Err(CommonError::Param("dup-groups 缺少 '#dup-groups v1' 头".into()));
     }
     Ok(out)
 }
@@ -557,6 +580,19 @@ mod tests {
             cds("chr1", 10500, 12000, false, "geneD"),
         ];
         (refs, cds)
+    }
+
+    #[test]
+    fn read_groups_rejects_missing_header_and_bad_min_sim() {
+        let dir = std::env::temp_dir().join(format!("dupg_neg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nohead = dir.join("nohead.tsv");
+        std::fs::write(&nohead, "g1\tchr1\t0\t100\ttandem\t0.5\tg1,g2\n").unwrap();
+        assert!(read_groups(&nohead).is_err());
+        let badsim = dir.join("badsim.tsv");
+        std::fs::write(&badsim, "#dup-groups v1\ng1\tchr1\t0\t100\ttandem\tNaN\tg1,g2\n").unwrap();
+        assert!(read_groups(&badsim).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

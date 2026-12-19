@@ -598,6 +598,9 @@ pub fn read_orth(path: &Path, names: &[String]) -> Result<Vec<OrthEdge>, CommonE
         let (Ok(pid), Ok(bits)) = (f[4].parse::<f64>(), f[5].parse::<f64>()) else {
             return Err(CommonError::Param(format!("pan-orth 数值列错误: {line}")));
         };
+        if !pid.is_finite() || !(0.0..=100.0).contains(&pid) || !bits.is_finite() || bits < 0.0 {
+            return Err(CommonError::Param(format!("pan-orth 数值越界: {line}")));
+        }
         out.push(OrthEdge {
             a: ai.min(bi),
             gene_a: if ai <= bi { f[1].to_string() } else { f[3].to_string() },
@@ -606,6 +609,9 @@ pub fn read_orth(path: &Path, names: &[String]) -> Result<Vec<OrthEdge>, CommonE
             pident: pid,
             bits,
         });
+    }
+    if !version_checked {
+        return Err(CommonError::Param("pan-orth 缺少 '#pan-orth v1' 头".into()));
     }
     Ok(out)
 }
@@ -689,6 +695,12 @@ mod tests {
         let p2 = dir.join("badsp.tsv");
         std::fs::write(&p2, "#pan-orth v1\nghost\tg1\tb\th1\t90.0\t10.0\n").unwrap();
         assert!(read_orth(&p2, &names).is_err());
+        let p3 = dir.join("noheader.tsv");
+        std::fs::write(&p3, "a\tg1\tb\th1\t90.0\t10.0\n").unwrap();
+        assert!(read_orth(&p3, &names).is_err());
+        let p4 = dir.join("nan.tsv");
+        std::fs::write(&p4, "#pan-orth v1\na\tg1\tb\th1\tNaN\t10.0\n").unwrap();
+        assert!(read_orth(&p4, &names).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
