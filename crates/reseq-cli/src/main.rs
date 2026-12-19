@@ -464,7 +464,7 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
     if let Some(limit) = cfg.max_mem_bytes {
         if (table_gb * 1e9) as u64 > limit {
             eprintln!(
-                "[reseq2gene] WARNING: 计数表超过 --max-mem（{:.2} GB > {:.2} GB）；P3 将提供分桶计数后端",
+                "[reseq2gene] WARNING: 计数表超过 --max-mem（{:.2} GB > {:.2} GB）；可考虑 --count-backend bucket，当前 --max-mem 仍为 advisory",
                 table_gb,
                 limit as f64 / 1e9
             );
@@ -1916,7 +1916,7 @@ fn run_pan_assembly(
         );
     }
     // ---- G-pan：pan 跨画布联合多倍体召回（--ploidy-pan，opt-in）----
-    // contig 按跨画布 anchors 唯一 owner 到画布（并列取输入序在前者）去重；
+    // contig 按跨画布 anchors 唯一 owner 到画布（严格最大才归属，并列=共享不归属）去重；
     // 各画布只保留 owner 证据、按跨画布汇总 λ̂ 抽取等位簇；同一 pan-locus 下
     // 各画布簇合并后统一执行剂量/四律并标注画布+基因来源。
     if cfg.ploidy > 0 && cfg.ploidy_pan {

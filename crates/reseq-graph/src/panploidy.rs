@@ -329,8 +329,9 @@ pub fn write_pan_ploidy_alleles_fa(path: &Path, calls: &[PanCall]) -> Result<usi
     Ok(n)
 }
 
-/// 从跨画布 anchor 分数表算每条 contig 的 owner 画布（并列取输入序在前者，
-/// 无摆放证据 = u32::MAX）；返回 `(owners, 各画布计数)`。
+/// 从跨画布 anchor 分数表算每条 contig 的 owner 画布（严格最大才归属，
+/// 并列=共享保守内容不归属任何画布；无摆放证据 = u32::MAX）。返回
+/// `(owners, 各画布计数)`。
 pub fn canvas_owners(
     per_sp: &[FxHashMap<usize, ContigScore>],
     n_unitigs: usize,

@@ -241,7 +241,7 @@ pub struct TargetStats {
     pub protein_placements: usize,
     pub pe_placements: usize,
     pub cds_used: usize,
-    // ---- spliced 通道（opt-in；关闭时 JSON 无这些键 = 逐字节不变）----
+    // ---- spliced 通道（默认开启；--no-spliced 关闭时 JSON 无这些键）----
     pub spliced_placements: usize,
     pub spliced_contigs: usize,
     pub spliced_queries: usize,

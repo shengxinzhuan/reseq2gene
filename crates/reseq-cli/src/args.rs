@@ -17,7 +17,7 @@ pub enum CountBackend {
 /// `--read-cache`：计数阶段解码 reads 的复用形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheChoice {
-    /// 目前落到 ram；S2 起会按 --max-mem 自动选 disk
+    /// 当前 Auto==Ram；--max-mem 暂为 advisory，不自动切 disk
     Auto,
     /// 全部常驻内存（最快）
     Ram,
