@@ -62,6 +62,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
+use std::time::Instant;
 
 use reseq_common::error::CommonError;
 
@@ -783,6 +784,7 @@ fn recall_gene_regions_impl<F>(
 where
     F: Fn(usize, i64, i64) -> Option<Vec<u8>>,
 {
+    let t_impl = Instant::now();
     let extra = if opts.owner.is_some() { None } else { extra };
     let extra_unitigs: &[Unitig] = extra.map(|e| e.unitigs.as_slice()).unwrap_or(&[]);
     let crefs = ContigRefs::new(contigs, extra_unitigs);
@@ -829,6 +831,7 @@ where
     }
     // pass 1：每基因体域列均深（与 recall_regions 同一公式/同一 q75 标定）。
     let mut depths = vec![0.0f64; metas.len()];
+    let t_pass1 = Instant::now();
     if opts.mode != GeneRecallMode::ExtractParts {
         for (ri, reg) in regions.iter().enumerate() {
             let slots = &slots_by_region[ri];
@@ -866,6 +869,7 @@ where
             }
         }
     }
+    let pass1_secs = t_pass1.elapsed().as_secs_f64();
     let mut nz: Vec<f64> = depths.iter().copied().filter(|d| *d > 0.0).collect();
     let lam_est = if opts.mode == GeneRecallMode::ExtractParts {
         opts.lam_override.unwrap_or(1.0)
@@ -882,6 +886,7 @@ where
         return (metas, Vec::new(), lam_est, depths);
     }
     // pass 2：逐基因召回 + 共识/diff_ref（与 recall_regions 相同）。
+    let t_pass2 = Instant::now();
     let mut recalls: Vec<LocusRecall> = Vec::with_capacity(metas.len());
     for (ri, reg) in regions.iter().enumerate() {
         let slots = &slots_by_region[ri];
@@ -1004,6 +1009,14 @@ where
             }
             recalls.push(rec);
         }
+    }
+    if std::env::var_os("RESEQ_DEBUG_TIMINGS").is_some() {
+        eprintln!(
+            "[reseq2gene] ploidy-genecall: pass1={:.2}s pass2={:.2}s total={:.2}s",
+            pass1_secs,
+            t_pass2.elapsed().as_secs_f64(),
+            t_impl.elapsed().as_secs_f64()
+        );
     }
     (metas, recalls, lam_est, depths)
 }
