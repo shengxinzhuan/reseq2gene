@@ -25,7 +25,7 @@ use reseq_common::error::CommonError;
 use rustc_hash::FxHashMap;
 
 use crate::panloci::LocusMember;
-use crate::target::TargetResult;
+use crate::target::{PlacementSource, TargetResult};
 
 /// 单条 contig 在一个物种画布上的摆放证据合计：(anchors, 摆放长度 bp, 区段数)。
 pub type ContigScore = (u64, u64, u32);
@@ -35,6 +35,11 @@ pub fn score_placements(res: &TargetResult) -> FxHashMap<usize, ContigScore> {
     let mut m: FxHashMap<usize, ContigScore> = FxHashMap::default();
     for r in &res.regions {
         for p in &r.placements {
+            // phase/pan-ploidy owner 只比较 dna/protein/pe；spliced 只影响
+            // presence/列投票，不得进入跨画布 anchors 竞争。
+            if p.source == PlacementSource::Spliced {
+                continue;
+            }
             let e = m.entry(p.contig).or_insert((0, 0, 0));
             e.0 += p.anchors as u64;
             e.1 += p.len as u64;
@@ -50,6 +55,9 @@ pub fn score_all_placements(res: &TargetResult) -> FxHashMap<usize, ContigScore>
     let mut m = score_placements(res);
     for pp in &res.purge.purged {
         let p = &pp.placement;
+        if p.source == PlacementSource::Spliced {
+            continue;
+        }
         let e = m.entry(p.contig).or_insert((0, 0, 0));
         e.0 += p.anchors as u64;
         e.1 += p.len as u64;
@@ -436,5 +444,45 @@ mod tests {
         }
         assert_eq!(agg[&4], (40, 5500, 2));
         assert_eq!(agg[&9], (5, 200, 1));
+    }
+
+    #[test]
+    fn score_placements_excludes_spliced_sources() {
+        use crate::target::{PlacementSource, TargetPlacement, TargetRegion};
+        let mk = |source| TargetPlacement {
+            qstart: 0,
+            contig: 1,
+            start: 0,
+            len: 100,
+            flip: false,
+            anchors: 100,
+            source,
+        };
+        let tr = TargetRegion {
+            def: crate::target::RegionDef {
+                seqid_idx: 0,
+                start: 0,
+                end: 1000,
+                genes: vec![],
+            },
+            seq: Vec::new(),
+            depth_sum: 0,
+            covered: 0,
+            placements: vec![mk(PlacementSource::Dna), mk(PlacementSource::Spliced)],
+        };
+        let res = TargetResult {
+            regions: vec![tr],
+            stats: Default::default(),
+            timings: Default::default(),
+            purge: Default::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: None,
+            pruned_genes: Vec::new(),
+        };
+        let m = score_placements(&res);
+        assert_eq!(m.get(&1).map(|s| s.0), Some(100));
+        assert_eq!(m.get(&1).map(|s| s.2), Some(1));
     }
 }
