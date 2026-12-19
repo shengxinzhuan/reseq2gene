@@ -12,7 +12,7 @@
 //! - 计数用原子数组，批次内并行；计数和与线程调度无关，结果确定。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
@@ -67,6 +67,11 @@ pub struct GapFillStats {
 #[derive(Debug, Clone, Default)]
 pub struct ReadColumnCounts {
     pub cols: Vec<Box<[u8]>>,
+}
+
+#[inline]
+fn col_count_u8(a: &AtomicU32) -> u8 {
+    a.load(Ordering::Relaxed).min(255) as u8
 }
 
 impl ReadColumnCounts {
@@ -213,7 +218,7 @@ fn count_read(
     index: &RegionLocIndex,
     regions: &[TargetRegion],
     counts: &[Box<[AtomicU32]>],
-    col_counts: Option<&[Box<[AtomicU16]>]>,
+    col_counts: Option<&[Box<[AtomicU32]>]>,
     seq: &[u8],
     p: &GapFillParams,
     hits: &mut Vec<(u32, bool, i64)>,
@@ -222,7 +227,7 @@ fn count_read(
         return false;
     };
     let arr: &[AtomicU32] = counts.get(rid).map(|a| &a[..]).unwrap_or(&[]);
-    let ccols: &[AtomicU16] = col_counts
+    let ccols: &[AtomicU32] = col_counts
         .and_then(|c| c.get(rid))
         .map(|a| &a[..])
         .unwrap_or(&[]);
@@ -265,7 +270,7 @@ fn process_batch(
     index: &RegionLocIndex,
     regions: &[TargetRegion],
     counts: &[Box<[AtomicU32]>],
-    col_counts: Option<&[Box<[AtomicU16]>]>,
+    col_counts: Option<&[Box<[AtomicU32]>]>,
     p: &GapFillParams,
 ) -> (u64, u64) {
     let chunk = (batch.len() / rayon::current_num_threads().max(1)).max(256);
@@ -425,13 +430,13 @@ fn fill_region_gaps_with(
             }
         })
         .collect();
-    let col_counts: Option<Vec<Box<[AtomicU16]>>> = if collect_cols {
+    let col_counts: Option<Vec<Box<[AtomicU32]>>> = if collect_cols {
         Some(
             regions
                 .par_iter()
                 .map(|r| {
                     (0..4 * r.seq.len())
-                        .map(|_| AtomicU16::new(0))
+                        .map(|_| AtomicU32::new(0))
                         .collect::<Vec<_>>()
                         .into_boxed_slice()
                 })
@@ -518,7 +523,7 @@ fn fill_region_gaps_with(
             .into_par_iter()
             .map(|arr| {
                 arr.iter()
-                    .map(|a| a.load(Ordering::Relaxed).min(255) as u8)
+                    .map(col_count_u8)
                     .collect::<Vec<u8>>()
                     .into_boxed_slice()
             })
@@ -581,6 +586,16 @@ mod tests {
             depth_sum: 0,
             placements: Vec::new(),
         }
+    }
+
+    #[test]
+    fn column_counter_saturates_without_wrapping() {
+        let a = AtomicU32::new(65_536);
+        assert_eq!(col_count_u8(&a), 255);
+        let b = AtomicU32::new(255);
+        assert_eq!(col_count_u8(&b), 255);
+        let c = AtomicU32::new(300);
+        assert_eq!(col_count_u8(&c), 255);
     }
 
     #[test]

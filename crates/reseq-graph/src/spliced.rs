@@ -35,6 +35,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -517,8 +519,15 @@ pub fn run_spliced(
         return Ok(out);
     }
 
-    let qpath = p.tmpdir.join("reseq.spliced_query.faa");
-    let tpath = p.tmpdir.join("reseq.spliced_target.fna");
+    static SPLICED_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SPLICED_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let uniq = format!("{}_{}_{}", std::process::id(), nanos, seq);
+    let qpath = p.tmpdir.join(format!("reseq.spliced_query.{uniq}.faa"));
+    let tpath = p.tmpdir.join(format!("reseq.spliced_target.{uniq}.fna"));
     let write_res = (|| -> Result<(), CommonError> {
         use std::io::Write;
         let mut qf = std::fs::File::create(&qpath)?;

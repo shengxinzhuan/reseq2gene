@@ -581,7 +581,10 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
     if !cfg.fill_gaps && !cfg.local_assemble {
         cached_reads = None;
     }
-    let coverage_peak = hs.lambda as f64;
+    let coverage_peak = cfg.coverage_peak.unwrap_or(hs.lambda as f64);
+    if let Some(v) = cfg.coverage_peak {
+        eprintln!("[reseq2gene] 覆盖峰 λ={v:.1}（用户指定，等位覆盖度门控）");
+    }
     Ok(Assembly {
         unitigs,
         hs: Some(hs),
@@ -2443,7 +2446,12 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
     if let Some(hs) = &hs {
         st.solid_kmers = hs.solid_kmers;
         st.genome_size_est = hs.genome_size;
-        st.coverage_peak = hs.lambda;
+        st.coverage_peak = if cfg.coverage_peak.is_some() {
+            // 仅显式 override 时记录实际生效值；默认路径保持 histogram λ 逐字节不变。
+            coverage_peak.round() as u64
+        } else {
+            hs.lambda
+        };
         st.min_cov_used = min_cov as u64;
     }
     if let Some(s) = scaf_stats {

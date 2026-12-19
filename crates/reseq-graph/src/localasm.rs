@@ -19,6 +19,8 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -701,6 +703,32 @@ fn bin_path(dir: &Path, b: usize) -> PathBuf {
     dir.join(format!("bin_{b:02}.dat"))
 }
 
+static LOCAL_ASM_WORKDIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 只删除程序自己创建的唯一 workdir；随后尝试删除空的 caller 根目录。
+/// 根目录若非空（如 sentinel/输入 reads）remove_dir 会失败而保留，绝不递归删除。
+struct OwnedWorkDir {
+    dir: PathBuf,
+    base: PathBuf,
+}
+impl Drop for OwnedWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir(&self.base);
+    }
+}
+
+fn fresh_work_dir(base: &Path) -> std::io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = LOCAL_ASM_WORKDIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("work_{}_{}_{}", std::process::id(), nanos, seq));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 fn write_read(w: &mut BufWriter<File>, rid: u32, seq: &[u8]) -> std::io::Result<()> {
     w.write_all(&rid.to_le_bytes())?;
     w.write_all(&(seq.len() as u32).to_le_bytes())?;
@@ -834,15 +862,18 @@ fn local_assemble_core(
     if p.collect_phase {
         ev.phase_links = vec![Vec::new(); regions.len()];
     }
-    let _ = fs::remove_dir_all(tmp_dir);
-    fs::create_dir_all(tmp_dir)?;
+    let work_dir = fresh_work_dir(tmp_dir)?;
+    let _guard = OwnedWorkDir {
+        dir: work_dir.clone(),
+        base: tmp_dir.to_path_buf(),
+    };
     let index = RegionAnchorIndex::build(refs, regions, p.anchor_k);
 
     // ---- 1) 分箱：按锚定 region 写二进制 ----
     // 锚定是纯函数且是主要 CPU 开销；按批并行计算归属，写盘仍串行（顺序确定）。
     let mut writers: Vec<BufWriter<File>> = (0..NBINS)
         .map(|b| {
-            File::create(bin_path(tmp_dir, b))
+            File::create(bin_path(&work_dir, b))
                 .map(|f| BufWriter::with_capacity(1 << 20, f))
                 .map_err(CommonError::Io)
         })
@@ -921,7 +952,7 @@ fn local_assemble_core(
     let mut phase_regions = 0usize;
     let mut phase_links = 0usize;
     for b in 0..NBINS {
-        let path = bin_path(tmp_dir, b);
+        let path = bin_path(&work_dir, b);
         let data = fs::read(&path)?;
         let _ = fs::remove_file(&path);
         let mut groups: FxHashMap<u32, Vec<Vec<u8>>> = FxHashMap::default();
@@ -1031,7 +1062,6 @@ fn local_assemble_core(
             phase_regions, phase_links
         );
     }
-    let _ = fs::remove_dir_all(tmp_dir);
     Ok((st, ev))
 }
 
@@ -1124,6 +1154,48 @@ mod tests {
         assert_eq!(regions[0].seq[400..700], refseq[400..700]);
         assert!(st.filled_positions >= 300, "stats={st:?}");
         assert!(st.contigs > 0 && st.contig_bp >= 900, "stats={st:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_dir_is_preserved_and_only_owned_workdir_is_removed() {
+        let refseq = rand_seq(600, 13);
+        let mut rseq = refseq.clone();
+        for b in &mut rseq[250..350] {
+            *b = b'N';
+        }
+        let reads: Vec<Vec<u8>> = (0..50)
+            .step_by(10)
+            .map(|s| refseq[s..s + 150].to_vec())
+            .collect();
+        let dir = test_dir("tmpdir_safety");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("r.fq");
+        write_fastq(&fq, &reads);
+        let sentinel = dir.join("sentinel.txt");
+        fs::write(&sentinel, b"keep").unwrap();
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let mut regions = vec![region(&refseq, rseq)];
+        let p = LocalAsmParams {
+            min_reads: 1,
+            ..Default::default()
+        };
+        // tmp_dir 就是输入 reads 所在目录；旧实现会 remove_dir_all 删除它。
+        let _ = local_assemble_regions(
+            &mut regions,
+            &refs,
+            &[fq.clone()],
+            &[],
+            SeqType::Fq,
+            &dir,
+            &p,
+        );
+        assert!(sentinel.exists(), "caller tmp_dir must not be removed");
+        assert!(fq.exists(), "input reads must not be removed");
         let _ = fs::remove_dir_all(&dir);
     }
 

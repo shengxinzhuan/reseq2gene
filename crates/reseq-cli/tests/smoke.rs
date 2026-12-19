@@ -12,11 +12,11 @@ fn tmp_dir(tag: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test-tmp")
         .join(format!(
-        "reseq_smoke_{}_{}_{}",
-        std::process::id(),
-        nanos,
-        tag
-    ));
+            "reseq_smoke_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            tag
+        ));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -265,7 +265,42 @@ fn spliced_default_on_preflight_fails_fast() {
     let o2 = mk(&["--no-spliced"]);
     assert!(!o2.status.success());
     let e2 = String::from_utf8_lossy(&o2.stderr);
-    assert!(e2.contains("输入文件不存在"), "逃生口应回到常规输入检查路径:\n{e2}");
+    assert!(
+        e2.contains("输入文件不存在"),
+        "逃生口应回到常规输入检查路径:\n{e2}"
+    );
     assert!(!e2.contains("miniprot"), "{e2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coverage_peak_override_is_honored_in_log_and_stats() {
+    let dir = tmp_dir("covpeak");
+    write_ref(&dir.join("ref.fa"), 6000);
+    let out = dir.join("out");
+    let o = Command::new(env!("CARGO_BIN_EXE_reseq2gene"))
+        .args([
+            "--single",
+            dir.join("ref.fa").to_str().unwrap(),
+            "--seq-type",
+            "fa",
+            "--k",
+            "21",
+            "--min-cov",
+            "1",
+            "--cpu",
+            "2",
+            "--coverage-peak",
+            "99",
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("用户指定"), "{stderr}");
+    let json = std::fs::read_to_string(format!("{}.assembly_stats.json", out.display())).unwrap();
+    assert!(json.contains("\"coverage_peak\": 99"), "{json}");
     let _ = std::fs::remove_dir_all(&dir);
 }

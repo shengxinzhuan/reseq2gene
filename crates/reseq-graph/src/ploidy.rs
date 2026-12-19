@@ -1019,7 +1019,12 @@ fn part_consensus(
         } else {
             std::borrow::Cow::Borrowed(&u.seq[..])
         };
-        for (i, &b) in s.iter().enumerate() {
+        // 与 target 主投影同一口径：spliced 等部分块 placement 只吃
+        // qstart..qstart+len 切片，不能把整条 contig 重复投到参考区间。
+        let q0 = e.pl.qstart.min(s.len());
+        let q1 = e.pl.qstart.saturating_add(e.pl.len).min(s.len());
+        let seg = &s[q0..q1];
+        for (i, &b) in seg.iter().enumerate() {
             let rp = e.pl.start + i as i64 - lo;
             if rp < 0 || rp >= len as i64 {
                 continue;
@@ -2886,6 +2891,31 @@ mod tests {
             diff_ref: 0,
             ref_cmp: 0,
         }
+    }
+
+    #[test]
+    fn part_consensus_honors_qstart_len_for_spliced_blocks() {
+        // contig = AAAACCCC；spliced placement 只覆盖后半块 CCCC，且投影到
+        // 参考起点 0。错误实现会用整条 contig 投票并得到 AAAA。
+        let contigs = vec![unitig(b"AAAACCCC", 10.0)];
+        let crefs = ContigRefs::new(&contigs, &[]);
+        let pl = TargetPlacement {
+            qstart: 4,
+            contig: 0,
+            start: 0,
+            len: 4,
+            flip: false,
+            anchors: 1,
+            source: PlacementSource::Spliced,
+        };
+        let ev = vec![Ev {
+            pl,
+            purged: false,
+            pidx: 0,
+        }];
+        let part = part_with(b"", 1.0);
+        let cons = part_consensus(&part, &ev, &crefs, 0, 4, 0.5);
+        assert_eq!(cons, b"CCCC");
     }
 
     #[test]
