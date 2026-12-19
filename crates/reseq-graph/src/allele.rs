@@ -539,6 +539,11 @@ pub fn purge_alleles(
                     let pj = &slot[j];
                     (pj.start, pj.start + pj.len as i64)
                 };
+                // active 按 start 升序；start 已超过 ei+max_shift 时，
+                // 即使允许最大 shift 也不可能再有足够重叠，可直接 break。
+                if sj > ei + p.max_shift {
+                    break;
+                }
                 let ov = (ei.min(ej) - si.max(sj)).max(0);
                 let min_len = slot[i].len.min(slot[j].len) as i64;
                 let need =
