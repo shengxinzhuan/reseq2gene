@@ -367,7 +367,17 @@ pub(crate) fn pair_identity(
         if valid == 0 {
             continue;
         }
-        if best.is_none_or(|(bm, _, _)| matches > bm) {
+        let better = match best {
+            None => true,
+            Some((bm, bv, _)) => {
+                // 先按 identity（matches/valid）比较，避免“匹配数更多但身份更低”的 shift 胜出；
+                // identity 相同时再按 valid/matches 取更优，完全并列保持先见 shift。
+                let lhs = (matches as u128) * (bv as u128);
+                let rhs = (bm as u128) * (valid as u128);
+                lhs > rhs || (lhs == rhs && (valid > bv || matches > bm))
+            }
+        };
+        if better {
             best = Some((matches, valid, d));
         }
     }
@@ -842,6 +852,20 @@ mod tests {
             &dna(1, 250, 1500),
             &params,
         ));
+    }
+
+    #[test]
+    fn pair_identity_prefers_higher_identity_shift() {
+        // d=0：3/5 匹配（identity 0.6）；d=1：3/3 匹配（identity 1.0）。
+        // 旧实现按 matches 单独比较会保留 d=0，修复后应选 d=1。
+        let contigs = vec![unitig(b"AAAAA".to_vec()), unitig(b"AAATT".to_vec())];
+        let pa = dna(0, 0, 5);
+        let pb = dna(1, 0, 5);
+        let (ident, valid, shift) =
+            pair_identity(&contigs[0], &pa, &contigs[1], &pb, 0.5, 1, 0.0, 1).unwrap();
+        assert_eq!(shift, 1);
+        assert_eq!(valid, 4);
+        assert!((ident - 0.75).abs() < 1e-9);
     }
 
     #[test]
