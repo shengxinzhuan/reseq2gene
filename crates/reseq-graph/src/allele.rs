@@ -496,7 +496,9 @@ pub fn purge_alleles(
 
         // ---- 1. 以"近同区间 + 高一致性"建并查集 ----
         let mut uf: Vec<usize> = (0..n).collect();
-        let mut order: Vec<usize> = (0..n).collect();
+        // purge 只清理 DNA 精确锚定；非 DNA placement 不参与 pair 扫描，
+        // 避免大量 protein/PE/spliced 行把 active撑大并触发 pair_budget 熔断。
+        let mut order: Vec<usize> = (0..n).filter(|&i| exact_anchor(&slot[i])).collect();
         order.sort_unstable_by_key(|&i| slot[i].start);
         let mut active: Vec<usize> = Vec::new();
         // G6 熔断：本 region 可扫描的 pair 数（retain 扫 + 内层扫都算，以
@@ -789,6 +791,17 @@ mod tests {
         }
     }
 
+    fn spliced(contig: usize, start: i64, len: usize) -> TargetPlacement {
+        TargetPlacement { qstart: 0,
+            contig,
+            start,
+            len,
+            flip: false,
+            anchors: 100,
+            source: PlacementSource::Spliced,
+        }
+    }
+
     const OTHER: [u8; 4] = [b'C', b'G', b'T', b'A'];
 
     fn mutate(seq: &mut [u8], pos: usize) {
@@ -848,6 +861,32 @@ mod tests {
         assert_eq!(res.purged[0].class, PurgeClass::Allelic);
         assert_eq!(pls[0].len(), 1, "alt placement must be removed");
         assert_eq!(pls[0][0].contig, 0, "longer/first contig should be primary");
+    }
+
+    #[test]
+    fn purge_pair_scan_ignores_non_dna_placements() {
+        let a = rand_seq(1500, 17);
+        let mut b = a.clone();
+        mutate(&mut b, 700);
+        mutate(&mut b, 900);
+        let contigs = vec![unitig(a), unitig(b)];
+        let mut pls = vec![vec![
+            dna(0, 250, 1500),
+            dna(1, 250, 1500),
+            // 非 DNA 噪声放在 DNA 之前，旧实现会把 active 撑大并触发 pair_budget 熔断。
+            spliced(0, 0, 1500),
+            spliced(0, 10, 1500),
+            spliced(0, 20, 1500),
+            spliced(0, 30, 1500),
+            spliced(0, 40, 1500),
+        ]];
+        let params = AlleleParams {
+            pair_budget: 5,
+            ..AlleleParams::default()
+        };
+        let res = purge_alleles(&contigs, &mut pls, &params, None);
+        assert_eq!(res.stats.aborted_regions, 0, "{:?}", res.stats);
+        assert_eq!(res.purged.len(), 1, "{:?}", res.stats);
     }
 
     #[test]
