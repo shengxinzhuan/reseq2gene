@@ -229,6 +229,17 @@ struct Ev {
 }
 
 #[inline]
+fn is_dna_ev(e: &Ev) -> bool {
+    matches!(e.pl.source, PlacementSource::Dna)
+}
+
+#[inline]
+fn is_dose_ev(e: &Ev) -> bool {
+    // spliced 只影响 presence/列投票，不进 ploidy 剂量规则。
+    !matches!(e.pl.source, PlacementSource::Spliced)
+}
+
+#[inline]
 fn bidx(b: u8) -> Option<usize> {
     match b {
         b'A' => Some(0),
@@ -1010,7 +1021,7 @@ fn part_consensus(
     let len = (hi - lo).max(0) as usize;
     let mut counts: Vec<[u32; 4]> = vec![[0u32; 4]; len];
     for e in ev {
-        if !part.contigs.contains(&e.pl.contig) {
+        if !part.contigs.contains(&e.pl.contig) || !is_dna_ev(e) {
             continue;
         }
         let u = contigs.get(e.pl.contig);
@@ -1351,11 +1362,12 @@ fn recall_one(
     // 覆盖**的体域列并集而非全体域——等位臂只盖分歧块时按全窗折算会把 4 份
     // 读成 1 份、铁律 4 全线假阳性（夹具实测第四课）。多等位共列时积分天然
     // 求和（各等位的 kmer 深度都真实落在同一列），读数 = 列均深 ÷ 单拷贝深。
-    let total_depth: f64 = ev
+    let dose_ev: Vec<&Ev> = ev.iter().filter(|e| is_dose_ev(e)).collect();
+    let total_depth: f64 = dose_ev
         .iter()
         .map(|e| contigs.get(e.pl.contig).cov_mean * bclip(&e.pl, bl, bh))
         .sum();
-    let mut ivs: Vec<(i64, i64)> = ev
+    let mut ivs: Vec<(i64, i64)> = dose_ev
         .iter()
         .map(|e| (e.pl.start.max(bl), (e.pl.start + e.pl.len as i64).min(bh)))
         .filter(|(a, b)| b > a)
@@ -1385,7 +1397,7 @@ fn recall_one(
     // ---- 同源池：体域内 ≥60bp 与真参考一致 ≥0.995 → 纯合内容，不入分簇 ----
     let hom: Vec<bool> = if let Some(rw) = refwin {
         ev.iter()
-            .map(|e| homologous(contigs.get(e.pl.contig), &e.pl, rw, bl, bh, p))
+            .map(|e| is_dna_ev(e) && homologous(contigs.get(e.pl.contig), &e.pl, rw, bl, bh, p))
             .collect()
     } else {
         vec![false; ev.len()]
@@ -1467,7 +1479,7 @@ fn recall_one(
         }
     }
     for (x, &is_hom) in hom.iter().enumerate() {
-        if !is_hom {
+        if !is_hom && is_dna_ev(&ev[x]) {
             uf_find(&mut uf, x);
         }
     }
@@ -1475,7 +1487,7 @@ fn recall_one(
     // ---- 组件（含 fragmented 合并标志）----
     let mut comps: Vec<(Vec<usize>, bool)> = Vec::new(); // (members, fragmented)
     for (i, &r) in uf.iter().enumerate() {
-        if hom[i] {
+        if hom[i] || !is_dna_ev(&ev[i]) {
             continue;
         }
         match comps.iter_mut().find(|(m, _)| m[0] == r) {
@@ -2895,8 +2907,8 @@ mod tests {
 
     #[test]
     fn part_consensus_honors_qstart_len_for_spliced_blocks() {
-        // contig = AAAACCCC；spliced placement 只覆盖后半块 CCCC，且投影到
-        // 参考起点 0。错误实现会用整条 contig 投票并得到 AAAA。
+        // contig = AAAACCCC；placement 只覆盖后半块 CCCC，且投影到参考起点 0。
+        // 错误实现会用整条 contig 投票并得到 AAAA。
         let contigs = vec![unitig(b"AAAACCCC", 10.0)];
         let crefs = ContigRefs::new(&contigs, &[]);
         let pl = TargetPlacement {
@@ -2906,7 +2918,7 @@ mod tests {
             len: 4,
             flip: false,
             anchors: 1,
-            source: PlacementSource::Spliced,
+            source: PlacementSource::Dna,
         };
         let ev = vec![Ev {
             pl,
@@ -2916,6 +2928,46 @@ mod tests {
         let part = part_with(b"", 1.0);
         let cons = part_consensus(&part, &ev, &crefs, 0, 4, 0.5);
         assert_eq!(cons, b"CCCC");
+    }
+
+    #[test]
+    fn part_consensus_excludes_non_dna_sources() {
+        // 同一条 contig 上同时有 DNA 与 spliced placement；只有 DNA 参与 ploidy 共识。
+        let contigs = vec![unitig(b"AAAACCCC", 10.0)];
+        let crefs = ContigRefs::new(&contigs, &[]);
+        let dna = TargetPlacement {
+            qstart: 0,
+            contig: 0,
+            start: 0,
+            len: 4,
+            flip: false,
+            anchors: 1,
+            source: PlacementSource::Dna,
+        };
+        let spliced = TargetPlacement {
+            qstart: 4,
+            contig: 0,
+            start: 0,
+            len: 4,
+            flip: false,
+            anchors: 1,
+            source: PlacementSource::Spliced,
+        };
+        let ev = vec![
+            Ev {
+                pl: dna,
+                purged: false,
+                pidx: 0,
+            },
+            Ev {
+                pl: spliced,
+                purged: false,
+                pidx: 1,
+            },
+        ];
+        let part = part_with(b"", 1.0);
+        let cons = part_consensus(&part, &ev, &crefs, 0, 4, 0.5);
+        assert_eq!(cons, b"AAAA");
     }
 
     #[test]
