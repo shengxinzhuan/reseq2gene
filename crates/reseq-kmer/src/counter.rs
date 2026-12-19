@@ -963,6 +963,9 @@ impl ShardWorkers {
     fn new(n: usize, k: usize) -> Self {
         // 固定 64 分片：与历史 cpu64 基线分片布局一致，使计数表键序与 --cpu 无关。
         let nshard = 64usize.min(MAX_SHARDS);
+        // worker 数超过 shard 数时，高编号 worker 不会负责任何 shard，
+        // 但仍会枚举全部 reads/k-mers；裁到 shard 数可避免空转，结果不变。
+        let n = n.min(nshard);
         let shift = if nshard <= 1 {
             0
         } else {
