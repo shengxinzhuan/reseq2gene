@@ -1450,11 +1450,15 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
     // G4 伴侣规则（仓惯例：显式非默认值即视为意图开启，须配主旗标）。
     if !cfg.pan_prune
         && (cfg.pan_orth.is_some()
-            || cfg.pan_anchor.is_some()
             || (cfg.pan_prune_pident - 0.95).abs() > f64::EPSILON)
     {
         return Err(ParseError(
-            "--pan-orth/--pan-anchor/--pan-prune-pident 只在 --pan-prune 时有意义".into(),
+            "--pan-orth/--pan-prune-pident 只在 --pan-prune 时有意义".into(),
+        ));
+    }
+    if cfg.pan_anchor.is_some() && cfg.species.len() < 2 {
+        return Err(ParseError(
+            "--pan-anchor 需要多参考 --species（普通 pan 代表序列平手也可用）".into(),
         ));
     }
     if cfg.species.is_empty() {
@@ -1523,17 +1527,15 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
             "多物种 --species 需要 --pan-loci（reseq2gene panloci 的产物）".into(),
         ));
     }
-    if cfg.pan_prune {
-        if cfg.pan_orth.is_none() {
-            return Err(ParseError(
-                "--pan-prune 需要 --pan-orth（分箱的身份源：#pan-orth v1 含 pident）".into(),
-            ));
+    if let Some(a) = &cfg.pan_anchor {
+        if !cfg.species.iter().any(|sp| sp.name == *a) {
+            return Err(ParseError(format!("--pan-anchor 未声明的物种: {a}")));
         }
-        if let Some(a) = &cfg.pan_anchor {
-            if !cfg.species.iter().any(|sp| sp.name == *a) {
-                return Err(ParseError(format!("--pan-anchor 未声明的物种: {a}")));
-            }
-        }
+    }
+    if cfg.pan_prune && cfg.pan_orth.is_none() {
+        return Err(ParseError(
+            "--pan-prune 需要 --pan-orth（分箱的身份源：#pan-orth v1 含 pident）".into(),
+        ));
     }
     if cfg.phase && cfg.species.len() > 8 {
         return Err(ParseError(format!(
@@ -2970,7 +2972,8 @@ mod tests {
         )
         .is_ok());
         assert!(parse(&[&two[..], &["--pan-prune-pident", "0.9", "r.fq"]].concat()).is_err());
-        assert!(parse(&[&two[..], &["--pan-anchor", "A", "r.fq"]].concat()).is_err());
+        assert!(parse(&[&two[..], &["--pan-anchor", "A", "r.fq"]].concat()).is_ok());
+        assert!(parse(&[&two[..], &["--pan-anchor", "X", "r.fq"]].concat()).is_err());
         // --pan-prune 缺身份源 / 锚物种未声明 / τ 越界 → 拒
         let e = parse(&[&two[..], &["--pan-prune", "r.fq"]].concat())
             .err()
