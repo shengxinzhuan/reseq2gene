@@ -30,8 +30,9 @@ reseq2gene assembly \
   目录并使用固定名 `reseq.*`。
 
 相邻基因在加上两侧 `--flank` 后如果区间重叠，会合并成一个参考区域
-（region）；摆放、覆盖统计与多倍体判定都以区域为单位，而
-`target_gene_manifest.tsv` 仍按每个基因一行输出。
+（region）；摆放与覆盖统计以区域为单位，`target_gene_manifest.tsv` 仍按每个基因
+一行输出。多倍体判定默认是**基因级**（每个基因一个 locus）；旧区域级判定需显式
+加 `--ploidy-regions`。
 
 主要产物：
 
@@ -51,6 +52,11 @@ reseq2gene assembly \
 | `out.contigs.fa` | 招募所用的 contig |
 | `out.scaffolds.fa` | scaffold（有双端 reads 输入时） |
 | `out.assembly_stats.json` | contig/scaffold 统计 |
+| `out.scaffold_placements.tsv` | scaffold 的 PE 链接与 placement 明细 |
+| `out.target_novel.fa` / `out.target_novel.gff3` | 无参考同源的救援 contig |
+| `out.target_novel_alt.fa` / `out.target_novel_alt.gff3` | 救援 alt 等位 |
+| `out.target_novel_alleles.tsv` | 救援等位组明细 |
+| `out.kmer_hist.tsv` | `--cov-hist`：k-mer 计数直方图（count, distinct_kmers） |
 
 ## 结果怎么读
 

@@ -32,8 +32,10 @@ Input conventions:
   ends with `/`), outputs are written into it with fixed names `reseq.*`.
 
 Adjacent genes whose flanked intervals overlap are merged into one reference
-region; placement, coverage statistics and polyploid calling all work per
-region, while `target_gene_manifest.tsv` still writes one row per gene.
+region; placement and coverage statistics work per region, while
+`target_gene_manifest.tsv` still writes one row per gene. Polyploid calling is
+gene-level by default (one locus per gene); the legacy region-level view requires
+`--ploidy-regions`.
 
 Main outputs:
 
@@ -53,6 +55,11 @@ Main outputs:
 | `out.contigs.fa` | contigs used for recruitment |
 | `out.scaffolds.fa` | scaffolds (when paired-end input is given) |
 | `out.assembly_stats.json` | contig/scaffold statistics |
+| `out.scaffold_placements.tsv` | scaffold PE links and placement details |
+| `out.target_novel.fa` / `out.target_novel.gff3` | rescue contigs without a reference homolog |
+| `out.target_novel_alt.fa` / `out.target_novel_alt.gff3` | rescue alt alleles |
+| `out.target_novel_alleles.tsv` | rescue allele-group details |
+| `out.kmer_hist.tsv` | `--cov-hist`: k-mer count histogram (`count, distinct_kmers`) |
 
 ## How to read the results
 

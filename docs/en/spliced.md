@@ -37,7 +37,7 @@ reseq2gene assembly … --no-spliced -o out/reseq      # turn off: back to the o
 | `--spliced` | — (kept for compatibility) | the channel is already on; a pure no-op for legacy scripts |
 | `--miniprot-bin` | `miniprot` | engine path (bare name resolved via PATH; a directory path resolved as a file) |
 | `--spliced-min-contig` | 300 | shortest contig handed to the engine (bp) |
-| `--spliced-min-block` | 24 | shortest placement block entering the column vote (codons) |
+| `--spliced-min-block` | 24 | shortest placement block entering the column vote (target bp) |
 | `--spliced-max-intron` | 200000 | max intron (passed through as miniprot `-G`) |
 
 Artifacts and observability: stderr banner `spliced: miniprot blocks=N

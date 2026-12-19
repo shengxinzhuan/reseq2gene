@@ -31,7 +31,7 @@ reseq2gene assembly … --no-spliced -o out/reseq      # 关闭：回到旧默�
 | `--spliced` | —（兼容保留） | 通道已默认开启，写出为纯 no-op（兼容旧脚本） |
 | `--miniprot-bin` | `miniprot` | 引擎路径（裸名查 PATH；带目录按文件解析） |
 | `--spliced-min-contig` | 300 | 交给引擎的最小 contig 长度（bp） |
-| `--spliced-min-block` | 24 | 进入列投票的最小定位块长度（密码子数） |
+| `--spliced-min-block` | 24 | 进入列投票的最小定位块长度（target 碱基长度） |
 | `--spliced-max-intron` | 200000 | 最大内含子（直传 miniprot `-G`） |
 
 产物与可观测性：stderr 提示 `spliced: miniprot 摆放块=N 本通道放置 contig=N

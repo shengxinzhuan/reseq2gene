@@ -738,7 +738,11 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
         OUT.target_placements.tsv / OUT.target_summary.json /
         OUT.target_gene_manifest.tsv（每基因状态/覆盖/一致性）
         OUT.target_purged.fa / OUT.target_alleles.tsv / OUT.target_het.tsv
-        OUT.target_pseudo.fa / OUT.target_pseudo.gff3
+        OUT.target_pseudo.fa / OUT.target_pseudo.gff3 /
+        OUT.target_novel.fa / OUT.target_novel.gff3 /
+        OUT.target_novel_alt.fa / OUT.target_novel_alt.gff3 /
+        OUT.target_novel_alleles.tsv / OUT.scaffold_placements.tsv /
+        OUT.kmer_hist.tsv（--cov-hist）
 
 其它:
   -h, --help         显示帮助
@@ -757,7 +761,7 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --pan-orth F       panorth 的 #pan-orth v1 产物（--pan-prune 分箱的 pident 源）
   --pan-prune-pident F  可裁所需直系同源对 pident 下限（默认 0.95，[0.5,1.0]）
   --pan-anchor S     锚画布物种名（默认 = --species 声明序第一个）
-  --phase            F1 亚基因组分相（≥2 物种）：contig 按跨画布 anchors 优势
+  --phase            F1 亚基因组分相（≥2 且 ≤8 物种）：contig 按跨画布 anchors 优势
                      （≥ --phase-margin 倍）唯一归属，逐物种以归属子集重走抽取，
                      产纯净切片 out.<sp>.phase.target_*（禁用跨物种借用）+
                      out.phase.tsv / out.phase_locus.tsv
