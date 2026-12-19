@@ -2171,6 +2171,12 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
                 .into(),
         ));
     }
+    if cfg.no_ploidy_ref_allele && cfg.ploidy == 0 {
+        return Err(ParseError(
+            "--no-ploidy-ref-allele 须配 --ploidy： 关闭参考同源池考据只在多倍体召回中 meaningful"
+                .into(),
+        ));
+    }
     if cfg.ploidy_read_ref && cfg.ploidy == 0 {
         return Err(ParseError(
             "--ploidy-read-ref 须配 --ploidy：read-backed 参考等位 fallback 来自多倍体位点召回，二倍体默认管线没有多等位池"
@@ -2352,6 +2358,11 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
             cfg.dup_backend
         )));
     }
+    if cfg.no_dup_groups && cfg.dup_backend != "internal" {
+        return Err(ParseError(
+            "--no-dup-groups 与 --dup-backend jcvi 矛盾：关闭自动分组时后端选择无效".into(),
+        ));
+    }
     if cfg.dup_groups.is_some() && cfg.no_dup_groups {
         return Err(ParseError(
             "--dup-groups 与 --no-dup-groups 矛盾：显式分组文件与关闭自动分组只能二选一".into(),
@@ -2373,9 +2384,24 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     if !(cfg.allele_max_cov_frac > 0.0 && cfg.allele_max_cov_frac <= 1.0) {
         return Err(ParseError("--allele-max-cov-frac 必须在 (0,1]".into()));
     }
+    if cfg.no_read_cache && cfg.read_cache != CacheChoice::Auto {
+        return Err(ParseError(
+            "--no-read-cache 与 --read-cache 矛盾：只能二选一".into(),
+        ));
+    }
     if cfg.left.is_empty() && cfg.single.is_empty() && cfg.contigs.is_none() {
         return Err(ParseError(
             "至少需要 --left、--single 或 --contigs 输入".into(),
+        ));
+    }
+    let has_reads = !cfg.left.is_empty() || !cfg.single.is_empty();
+    if cfg.contigs.is_some()
+        && !has_reads
+        && (cfg.fill_gaps || cfg.local_assemble || cfg.ploidy_read_ref || cfg.ploidy_read_phase)
+    {
+        return Err(ParseError(
+            "--contigs 模式下 --fill-gaps/--local-assemble/--ploidy-read-* 需要 reads（--left/--single）"
+                .into(),
         ));
     }
     if cfg.contigs.is_some()
@@ -2389,6 +2415,13 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     }
     if cfg.links.is_some() && cfg.contigs.is_none() {
         return Err(ParseError("--links 仅在 --contigs 模式下使用".into()));
+    }
+    if !cfg.left.is_empty() && !cfg.right.is_empty() && cfg.left.len() != cfg.right.len() {
+        return Err(ParseError(format!(
+            "--left/--right 文件数必须一致: {} != {}",
+            cfg.left.len(),
+            cfg.right.len()
+        )));
     }
     if cfg.contigs.is_none() && cfg.left.is_empty() && !cfg.right.is_empty() {
         return Err(ParseError("--right 必须与 --left 配对使用".into()));
@@ -2424,6 +2457,29 @@ mod tests {
         assert_eq!(c.right.len(), 2);
         assert_eq!(c.output, PathBuf::from("out"));
         assert_eq!(c.k, 25);
+    }
+
+    #[test]
+    fn rejects_invalid_flag_combinations() {
+        assert!(parse(&["--single", "x.fq", "--no-ploidy-ref-allele"]).is_err());
+        assert!(parse(&[
+            "--single",
+            "x.fq",
+            "--no-read-cache",
+            "--read-cache",
+            "disk"
+        ])
+        .is_err());
+        assert!(parse(&["--contigs", "x.fa", "--fill-gaps"]).is_err());
+        assert!(parse(&[
+            "--single",
+            "x.fq",
+            "--no-dup-groups",
+            "--dup-backend",
+            "jcvi"
+        ])
+        .is_err());
+        assert!(parse(&["--left", "a.fq,b.fq", "--right", "c.fq"]).is_err());
     }
 
     #[test]
