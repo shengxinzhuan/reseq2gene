@@ -17,7 +17,7 @@
 //! 有界。默认关闭，不改变旧输出。
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -729,6 +729,33 @@ fn fresh_work_dir(base: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// 流式读取一个分箱 bin：`[u32 rid][u32 len][bytes]` 重复记录。
+/// 不再一次性 `fs::read` 整个 bin，并严格拒绝截断/越界 rid。
+fn read_bin(path: &Path, nregions: usize) -> Result<FxHashMap<u32, Vec<Vec<u8>>>, CommonError> {
+    let file = File::open(path)?;
+    let mut r = BufReader::with_capacity(1 << 20, file);
+    let mut groups: FxHashMap<u32, Vec<Vec<u8>>> = FxHashMap::default();
+    loop {
+        let mut hdr = [0u8; 8];
+        let n = r.read(&mut hdr[..1])?;
+        if n == 0 {
+            break;
+        }
+        r.read_exact(&mut hdr[1..])?;
+        let rid = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if rid as usize >= nregions {
+            return Err(CommonError::Param(format!(
+                "bin region 索引越界: rid={rid} nregions={nregions}"
+            )));
+        }
+        let mut seq = vec![0u8; len];
+        r.read_exact(&mut seq)?;
+        groups.entry(rid).or_default().push(seq);
+    }
+    Ok(groups)
+}
+
 fn write_read(w: &mut BufWriter<File>, rid: u32, seq: &[u8]) -> std::io::Result<()> {
     w.write_all(&rid.to_le_bytes())?;
     w.write_all(&(seq.len() as u32).to_le_bytes())?;
@@ -953,25 +980,8 @@ fn local_assemble_core(
     let mut phase_links = 0usize;
     for b in 0..NBINS {
         let path = bin_path(&work_dir, b);
-        let data = fs::read(&path)?;
+        let groups = read_bin(&path, regions.len())?;
         let _ = fs::remove_file(&path);
-        let mut groups: FxHashMap<u32, Vec<Vec<u8>>> = FxHashMap::default();
-        let mut i = 0usize;
-        while i + 8 <= data.len() {
-            let rid = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-            let len =
-                u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]) as usize;
-            i += 8;
-            if i + len > data.len() {
-                break;
-            }
-            groups
-                .entry(rid)
-                .or_default()
-                .push(data[i..i + len].to_vec());
-            i += len;
-        }
-        drop(data);
 
         let mut items: Vec<(u32, Vec<Vec<u8>>)> = groups
             .into_iter()
@@ -1154,6 +1164,44 @@ mod tests {
         assert_eq!(regions[0].seq[400..700], refseq[400..700]);
         assert!(st.filled_positions >= 300, "stats={st:?}");
         assert!(st.contigs > 0 && st.contig_bp >= 900, "stats={st:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bin_streams_and_rejects_truncated_or_bad_rid() {
+        let dir = test_dir("read_bin");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.bin");
+        {
+            let mut w = BufWriter::new(File::create(&good).unwrap());
+            w.write_all(&0u32.to_le_bytes()).unwrap();
+            w.write_all(&4u32.to_le_bytes()).unwrap();
+            w.write_all(b"ACGT").unwrap();
+            w.flush().unwrap();
+        }
+        let groups = read_bin(&good, 1).unwrap();
+        assert_eq!(groups.get(&0).unwrap(), &vec![b"ACGT".to_vec()]);
+
+        let truncated = dir.join("truncated.bin");
+        {
+            let mut w = BufWriter::new(File::create(&truncated).unwrap());
+            w.write_all(&0u32.to_le_bytes()).unwrap();
+            w.write_all(&100u32.to_le_bytes()).unwrap();
+            w.write_all(b"ACGT").unwrap();
+            w.flush().unwrap();
+        }
+        assert!(read_bin(&truncated, 1).is_err());
+
+        let bad_rid = dir.join("bad_rid.bin");
+        {
+            let mut w = BufWriter::new(File::create(&bad_rid).unwrap());
+            w.write_all(&9u32.to_le_bytes()).unwrap();
+            w.write_all(&4u32.to_le_bytes()).unwrap();
+            w.write_all(b"ACGT").unwrap();
+            w.flush().unwrap();
+        }
+        assert!(read_bin(&bad_rid, 1).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
