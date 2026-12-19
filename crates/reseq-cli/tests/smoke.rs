@@ -304,3 +304,58 @@ fn coverage_peak_override_is_honored_in_log_and_stats() {
     assert!(json.contains("\"coverage_peak\": 99"), "{json}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn output_directory_contract_is_uniform() {
+    let dir = tmp_dir("outdir");
+    write_ref(&dir.join("ref.fa"), 6000);
+    std::fs::write(
+        dir.join("genes.gff3"),
+        concat!(
+            "##gff-version 3\n",
+            "smoke\tsmoke\tgene\t1001\t2000\t.\t+\t.\tID=g1;Name=G1\n",
+            "smoke\tsmoke\tCDS\t1001\t2000\t.\t+\t0\tID=c1;Parent=g1\n"
+        ),
+    )
+    .unwrap();
+    let run = |out: &str| {
+        Command::new(env!("CARGO_BIN_EXE_reseq2gene"))
+            .arg("assembly")
+            .args([
+                "--single",
+                dir.join("ref.fa").to_str().unwrap(),
+                "--seq-type",
+                "fa",
+                "--k",
+                "21",
+                "--min-cov",
+                "1",
+                "--no-scaffold",
+                "--no-spliced",
+                "--cpu",
+                "2",
+                "--ref",
+                dir.join("ref.fa").to_str().unwrap(),
+                "--gff",
+                dir.join("genes.gff3").to_str().unwrap(),
+                "--flank",
+                "300",
+                "-o",
+                out,
+            ])
+            .status()
+            .unwrap()
+    };
+    let existing = dir.join("existing");
+    std::fs::create_dir_all(&existing).unwrap();
+    assert!(run(existing.to_str().unwrap()).success());
+    assert!(existing.join("reseq.target_regions.fa").exists());
+    assert!(!PathBuf::from(format!("{}.target_regions.fa", existing.display())).exists());
+
+    let trail = dir.join("trail");
+    let trail_arg = format!("{}/", trail.display());
+    assert!(run(&trail_arg).success());
+    assert!(trail.join("reseq.target_regions.fa").exists());
+    assert!(!trail.join(".target_regions.fa").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

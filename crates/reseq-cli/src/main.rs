@@ -197,6 +197,21 @@ struct Artifacts {
     target_gene_manifest: PathBuf,
 }
 
+/// 统一 `-o`.contract：已有目录或以 `/` 结尾 ⇒ 目录内固定名前缀 `reseq`；
+/// 所有后续产物都必须基于 এই规范化后的 output，避免目录外 sibling/隐藏文件。
+fn normalize_output(output: &mut PathBuf) -> std::io::Result<()> {
+    let is_dir = output.is_dir() || output.to_string_lossy().ends_with('/');
+    if is_dir {
+        std::fs::create_dir_all(&output)?;
+        *output = output.join("reseq");
+    } else if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
 fn artifact_paths(output: &Path) -> std::io::Result<Artifacts> {
     let is_dir = output.is_dir() || output.to_string_lossy().ends_with('/');
     if is_dir {
@@ -2353,6 +2368,8 @@ fn run_pan_assembly(
 }
 
 fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
+    let mut cfg = cfg;
+    normalize_output(&mut cfg.output)?;
     // 让 rayon 驱动的阶段（unitig / scaffold / target）也遵守 --cpu。
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.cpu.max(1))
