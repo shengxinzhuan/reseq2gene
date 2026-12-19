@@ -102,28 +102,41 @@ fn read_scaffold_links(path: &Path) -> Result<Vec<ScaffoldLink>, Box<dyn Error>>
     let mut out = Vec::new();
     let mut prev: Option<(usize, bool)> = None;
     let mut cur_scaf: Option<String> = None;
+    let mut lineno = 0usize;
     loop {
         line.clear();
         if r.read_line(&mut line)? == 0 {
             break;
         }
+        lineno += 1;
         let t = line.trim_end();
         if t.is_empty() {
             continue;
         }
         let f: Vec<&str> = t.split('\t').collect();
-        if f.len() < 7 || f[0] == "scaffold" {
+        if f.len() < 7 {
+            return Err(format!("links 第{}行字段不足 7 列", lineno).into());
+        }
+        if f[0] == "scaffold" {
             continue;
         }
-        let Some(contig) = f[2]
+        let contig: usize = f[2]
             .strip_prefix("NODE_")
-            .and_then(|s| s.parse::<usize>().ok())
-        else {
-            continue;
+            .ok_or_else(|| format!("links 第{}行 contig 名不是 NODE_*", lineno))?
+            .parse()
+            .map_err(|_| format!("links 第{}行 NODE id 非整数", lineno))?;
+        if contig == 0 {
+            return Err(format!("links 第{}行 NODE_0 无效", lineno).into());
+        }
+        let c = contig - 1;
+        let flip = match f[5] {
+            "+" => false,
+            "-" => true,
+            other => return Err(format!("links 第{}行 strand 非 +/-: {}", lineno, other).into()),
         };
-        let c = contig.saturating_sub(1);
-        let flip = f[5] == "-";
-        let gap = f[6].parse::<i64>().unwrap_or(0);
+        let gap: i64 = f[6]
+            .parse()
+            .map_err(|_| format!("links 第{}行 gap 非整数: {}", lineno, f[6]))?;
         let new_scaf = cur_scaf.as_deref() != Some(f[0]);
         if new_scaf {
             prev = Some((c, flip));
@@ -2512,4 +2525,24 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         mem_report()
     );
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaffold_links_reject_bad_rows() {
+        let dir = std::env::temp_dir().join(format!("reseq_links_bad_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("links.tsv");
+        std::fs::write(&p, "scaffold_1\tchr1\tNODE_0\t0\t100\t+\t0\n").unwrap();
+        assert!(read_scaffold_links(&p).is_err());
+        std::fs::write(&p, "scaffold_1\tchr1\tNODE_2\t0\t100\t+\tabc\n").unwrap();
+        assert!(read_scaffold_links(&p).is_err());
+        std::fs::write(&p, "scaffold_1\tchr1\tNODE_2\t0\t100\tx\t0\n").unwrap();
+        assert!(read_scaffold_links(&p).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
