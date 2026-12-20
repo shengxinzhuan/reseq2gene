@@ -284,6 +284,31 @@ fn base_at(u: &Unitig, flip: bool, i: i64) -> Option<u8> {
     matches!(b, b'A' | b'C' | b'G' | b'T').then_some(b)
 }
 
+const fn acgt_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    t[b'A' as usize] = true;
+    t[b'C' as usize] = true;
+    t[b'G' as usize] = true;
+    t[b'T' as usize] = true;
+    t
+}
+static ACGT_TABLE: [bool; 256] = acgt_table();
+
+#[inline]
+fn is_acgt(b: u8) -> bool {
+    ACGT_TABLE[b as usize]
+}
+
+/// 8-mer code 的 reverse-complement（2-bit 分组反序 + 补码）。
+#[inline]
+fn rc8(code: u64) -> u64 {
+    let x = (code as u16) ^ 0xFFFF;
+    let x = ((x & 0x3333) << 2) | ((x & 0xCCCC) >> 2);
+    let x = ((x & 0x0F0F) << 4) | ((x & 0xF0F0) >> 4);
+    let x = ((x & 0x00FF) << 8) | ((x & 0xFF00) >> 8);
+    x as u64
+}
+
 /// 8-mer 多样性：distinct canonical 8-mer / 可能的 8-mer 数。
 /// 卫星重复（周期 ≤10）通常只有几个 distinct 8-mer，明显低于随机/编码序列；
 /// 用 8-mer 而不是 4-mer，避免长随机序列被 4^4=256 的空间上限压低比例。
@@ -292,12 +317,20 @@ fn complexity(u: &Unitig, flip: bool, start: i64, end: i64) -> f64 {
     let mut total = 0usize;
     let mut code = 0u64;
     let mut n = 0u8;
-    for i in start..end {
-        let Some(b) = base_at(u, flip, i) else {
+    // 越界位置在旧实现里产生 None（reset code/n）；区间首/尾的越界不会影响
+    // 有效区段内任何 8-mer，直接裁到序列有效范围可保持逐碱基等价。
+    let len = u.seq.len() as i64;
+    let lo = start.max(0);
+    let hi = end.min(len);
+    if hi <= lo {
+        return 0.0;
+    }
+    let mut push = |b: u8| {
+        if !is_acgt(b) {
             code = 0;
             n = 0;
-            continue;
-        };
+            return;
+        }
         let v = match b {
             b'A' => 0u64,
             b'C' => 1,
@@ -310,14 +343,18 @@ fn complexity(u: &Unitig, flip: bool, start: i64, end: i64) -> f64 {
             n += 1;
         }
         if n >= 8 {
-            let mut x = code;
-            let mut rc = 0u64;
-            for _ in 0..8 {
-                rc = (rc << 2) | ((x & 3) ^ 3);
-                x >>= 2;
-            }
-            seen.insert(code.min(rc));
+            seen.insert(code.min(rc8(code)));
             total += 1;
+        }
+    };
+    if flip {
+        let seq = &u.seq;
+        for i in lo..hi {
+            push(comp(seq[len as usize - 1 - i as usize]));
+        }
+    } else {
+        for &b in &u.seq[lo as usize..hi as usize] {
+            push(b);
         }
     }
     if total == 0 {
@@ -327,7 +364,117 @@ fn complexity(u: &Unitig, flip: bool, start: i64, end: i64) -> f64 {
     }
 }
 
-/// 在允许的坐标偏移内，找使匹配碱基数最多的对齐；返回 (identity, 比较位点数, shift)。
+/// 对齐核心：在给定（已按 flip 定向的）序列切片上找最优 shift。
+/// 与旧 `pair_identity` 的基读取语义逐位等价：越界/非 ACGT 碱基不计 valid，
+/// 21 个 shift 按 identity（matches/valid）取优，identity 相同再比 valid/matches，
+/// 完全并列保持先见 shift。`a_seq`/`b_seq` 是各自摆放坐标 0 起的定向序列。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn identity_on_seqs(
+    a_seq: &[u8],
+    pa_start: i64,
+    pa_len: usize,
+    b_seq: &[u8],
+    pb_start: i64,
+    pb_len: usize,
+    min_overlap: f64,
+    min_overlap_bp: usize,
+    max_shift: i64,
+) -> Option<(f64, usize, i64)> {
+    let min_len = pa_len.min(pb_len) as i64;
+    let need = ((min_len as f64 * min_overlap).ceil() as i64).max(min_overlap_bp as i64);
+    if need <= 0 {
+        return None;
+    }
+    let mut best: Option<(usize, usize, i64)> = None; // (matches, valid, shift)
+    for d in -max_shift..=max_shift {
+        let bstart = pb_start + d;
+        let lo = pa_start.max(bstart);
+        let hi = (pa_start + pa_len as i64).min(bstart + pb_len as i64);
+        let ov = hi - lo;
+        if ov < need {
+            continue;
+        }
+        // 旧实现对越界索引 get→None：等价于把有效区间裁到双方真实序列长度。
+        let end = hi
+            .min(pa_start + a_seq.len() as i64)
+            .min(bstart + b_seq.len() as i64);
+        if end <= lo {
+            continue;
+        }
+        let n = (end - lo) as usize;
+        let ia0 = (lo - pa_start) as usize;
+        let ib0 = (lo - bstart) as usize;
+        let sa = &a_seq[ia0..ia0 + n];
+        let sb = &b_seq[ib0..ib0 + n];
+        let mut valid = 0usize;
+        let mut matches = 0usize;
+        for (&x, &y) in sa.iter().zip(sb.iter()) {
+            let ok = is_acgt(x) & is_acgt(y);
+            valid += ok as usize;
+            matches += (ok & (x == y)) as usize;
+        }
+        if valid == 0 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((bm, bv, _)) => {
+                // 先按 identity（matches/valid）比较，避免“匹配数更多但身份更低”的 shift 胜出；
+                // identity 相同时再按 valid/matches 取更优，完全并列保持先见 shift。
+                let lhs = (matches as u128) * (bv as u128);
+                let rhs = (bm as u128) * (valid as u128);
+                lhs > rhs || (lhs == rhs && (valid > bv || matches > bm))
+            }
+        };
+        if better {
+            best = Some((matches, valid, d));
+        }
+    }
+    let (m, v, d) = best?;
+    Some((m as f64 / v as f64, v, d))
+}
+
+/// 指定 shift（保持原 `identity_on_seqs` 的重叠/越界语义）下是否为
+/// “所有有效碱基全匹配且有效碱基数 ≥ min_valid”。是则最佳 identity=1，
+/// 且最佳有效位点数 ≥ min_valid——调用方可不依赖其余 shift 直接接受。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn perfect_match_at_shift(
+    a_seq: &[u8],
+    pa_start: i64,
+    pa_len: usize,
+    b_seq: &[u8],
+    pb_start: i64,
+    pb_len: usize,
+    shift: i64,
+    min_valid: usize,
+) -> bool {
+    let bstart = pb_start + shift;
+    let lo = pa_start.max(bstart);
+    let hi = (pa_start + pa_len as i64).min(bstart + pb_len as i64);
+    let end = hi
+        .min(pa_start + a_seq.len() as i64)
+        .min(bstart + b_seq.len() as i64);
+    if end <= lo {
+        return false;
+    }
+    let n = (end - lo) as usize;
+    let ia0 = (lo - pa_start) as usize;
+    let ib0 = (lo - bstart) as usize;
+    let sa = &a_seq[ia0..ia0 + n];
+    let sb = &b_seq[ib0..ib0 + n];
+    let mut valid = 0usize;
+    for (&x, &y) in sa.iter().zip(sb.iter()) {
+        if is_acgt(x) & is_acgt(y) {
+            if x != y {
+                return false;
+            }
+            valid += 1;
+        }
+    }
+    valid >= min_valid
+}
+
+/// 在允许的坐标偏移内，找使身份最高的对齐；返回 (identity, 比较位点数, shift)。
 /// `pub(crate)`：等位判定（purge）与倍性分簇（ploidy）共用同一对齐语义。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pair_identity(
@@ -356,65 +503,30 @@ pub(crate) fn pair_identity(
     } else {
         Cow::Borrowed(&b.seq[..])
     };
-    let mut best: Option<(usize, usize, i64)> = None; // (matches, valid, shift)
-    for d in -max_shift..=max_shift {
+    let (ident, valid, d) = identity_on_seqs(
+        &a_seq,
+        pa.start,
+        pa.len,
+        &b_seq,
+        pb.start,
+        pb.len,
+        min_overlap,
+        min_overlap_bp,
+        max_shift,
+    )?;
+    // 低复杂度重叠（卫星/串联重复）不参与等位判定：这里的"一致性"没有意义。
+    // min_complexity ≤ 0 时复杂度门恒不拒绝（旧实现仍白算两次 HashSet）。
+    if min_complexity > 0.0 {
         let bstart = pb.start + d;
         let lo = pa.start.max(bstart);
         let hi = (pa.start + pa.len as i64).min(bstart + pb.len as i64);
-        let ov = hi - lo;
-        if ov < need {
-            continue;
-        }
-        let mut valid = 0usize;
-        let mut matches = 0usize;
-        for t in 0..ov {
-            let ia = lo - pa.start + t;
-            let ib = lo - bstart + t;
-            let x = usize::try_from(ia)
-                .ok()
-                .and_then(|i| a_seq.get(i))
-                .copied()
-                .filter(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'));
-            let y = usize::try_from(ib)
-                .ok()
-                .and_then(|i| b_seq.get(i))
-                .copied()
-                .filter(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'));
-            if let (Some(x), Some(y)) = (x, y) {
-                valid += 1;
-                if x == y {
-                    matches += 1;
-                }
-            }
-        }
-        if valid == 0 {
-            continue;
-        }
-        let better = match best {
-            None => true,
-            Some((bm, bv, _)) => {
-                // 先按 identity（matches/valid）比较，避免“匹配数更多但身份更低”的 shift 胜出；
-                // identity 相同时再按 valid/matches 取更优，完全并列保持先见 shift。
-                let lhs = (matches as u128) * (bv as u128);
-                let rhs = (bm as u128) * (valid as u128);
-                lhs > rhs || (lhs == rhs && (valid > bv || matches > bm))
-            }
-        };
-        if better {
-            best = Some((matches, valid, d));
+        let ca = complexity(a, pa.flip, lo - pa.start, hi - pa.start);
+        let cb = complexity(b, pb.flip, lo - bstart, hi - bstart);
+        if ca.min(cb) < min_complexity {
+            return None;
         }
     }
-    let (m, v, d) = best?;
-    // 低复杂度重叠（卫星/串联重复）不参与等位判定：这里的"一致性"没有意义。
-    let bstart = pb.start + d;
-    let lo = pa.start.max(bstart);
-    let hi = (pa.start + pa.len as i64).min(bstart + pb.len as i64);
-    let ca = complexity(a, pa.flip, lo - pa.start, hi - pa.start);
-    let cb = complexity(b, pb.flip, lo - bstart, hi - bstart);
-    if ca.min(cb) < min_complexity {
-        return None;
-    }
-    Some((m as f64 / v as f64, v, d))
+    Some((ident, valid, d))
 }
 
 /// 收集 primary 与 alt 在同一坐标上的差异位点（使用 pair_identity 选出的 shift）。
@@ -880,6 +992,60 @@ mod tests {
             &dna(1, 250, 1500),
             &params,
         ));
+    }
+
+    #[test]
+    fn complexity_matches_naive_with_flip_and_ambiguous_bases() {
+        fn naive(u: &Unitig, flip: bool, start: i64, end: i64) -> f64 {
+            let mut seen: FxHashSet<u64> = FxHashSet::default();
+            let mut total = 0usize;
+            let mut code = 0u64;
+            let mut n = 0u8;
+            for i in start..end {
+                let Some(b) = base_at(u, flip, i) else {
+                    code = 0;
+                    n = 0;
+                    continue;
+                };
+                let v = match b {
+                    b'A' => 0u64,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                };
+                code = ((code << 2) | v) & 0xFFFF;
+                if n < 8 {
+                    n += 1;
+                }
+                if n >= 8 {
+                    let mut x = code;
+                    let mut rc = 0u64;
+                    for _ in 0..8 {
+                        rc = (rc << 2) | ((x & 3) ^ 3);
+                        x >>= 2;
+                    }
+                    seen.insert(code.min(rc));
+                    total += 1;
+                }
+            }
+            if total == 0 {
+                0.0
+            } else {
+                seen.len() as f64 / total as f64
+            }
+        }
+        let mut seq = rand_seq(180, 77);
+        seq[20] = b'N';
+        seq[55] = b'X';
+        seq[120] = b'n';
+        let u = unitig(seq);
+        for flip in [false, true] {
+            for (s, e) in [(-5, 200), (0, 180), (15, 140), (30, 30), (100, 60)] {
+                let got = complexity(&u, flip, s, e);
+                let want = naive(&u, flip, s, e);
+                assert!((got - want).abs() < 1e-12, "{flip} {s}..{e}: {got} != {want}");
+            }
+        }
     }
 
     #[test]

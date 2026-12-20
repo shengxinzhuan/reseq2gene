@@ -66,7 +66,7 @@ use std::time::Instant;
 
 use reseq_common::error::CommonError;
 
-use crate::allele::{pair_identity, PurgeResult};
+use crate::allele::{identity_on_seqs, pair_identity, perfect_match_at_shift, PurgeResult};
 use crate::builder::revcomp_seq;
 use crate::localasm::LocalAsmEvidence;
 use crate::target::{DupAnnotation, PlacementSource, TargetPlacement, TargetRegion};
@@ -340,28 +340,41 @@ fn homologous(
     if s1 <= s0 {
         return false;
     }
-    let v = Unitig {
-        seq: refwin[s0..s1].to_vec(),
-        cov_min: 0,
-        cov_mean: 0.0,
-        cov_max: 0,
-        n_kmers: (s1 - s0).saturating_sub(24),
-        lonely_left: false,
-        lonely_right: false,
-        bucket: 0,
-    };
-    let vpl = TargetPlacement {
-        qstart: 0,
-        contig: usize::MAX,
-        start: s0 as i64,
-        len: s1 - s0,
-        flip: false,
-        anchors: 0,
-        source: PlacementSource::Dna,
-    };
-    // 参考序列无复杂度概念之外的比对通道：借用同一 pair_identity 制式。
+    // 参考序列无复杂度概念之外的比对通道：复用同一 pair_identity 对齐核心，
+    // 但不拷贝/包装整个参考体域窗口（旧实现每个摆放都复制一条虚拟 Unitig）。
     let pair_min = pair_min_overlap(pl.len, s1 - s0, p);
-    match pair_identity(u, pl, &v, &vpl, 0.0, pair_min, 0.0, p.max_shift) {
+    let a_seq: std::borrow::Cow<'_, [u8]> = if pl.flip {
+        std::borrow::Cow::Owned(revcomp_seq(&u.seq))
+    } else {
+        std::borrow::Cow::Borrowed(&u.seq[..])
+    };
+    let rwin = &refwin[s0..s1];
+    // 最快路径：常见摆放与参考在 shift=0 逐碱基完全一致（含 N 位点不计）。
+    // 此时最优 identity=1，且任意其他 shift 不可能给出更低的最终判定：
+    // 即使别的 shift 也满分，其 valid 必须更大才会替换，仍 ≥ pair_min。
+    if perfect_match_at_shift(
+        &a_seq,
+        pl.start,
+        pl.len,
+        rwin,
+        s0 as i64,
+        s1 - s0,
+        0,
+        pair_min,
+    ) {
+        return true;
+    }
+    match identity_on_seqs(
+        &a_seq,
+        pl.start,
+        pl.len,
+        rwin,
+        s0 as i64,
+        s1 - s0,
+        0.0,
+        pair_min,
+        p.max_shift,
+    ) {
         Some((ident, valid, _)) => valid >= pair_min && ident >= 0.995,
         None => false,
     }
@@ -1348,6 +1361,81 @@ fn read_ref_allele_evidence(
     Some((d_ref, n_sel, ref_seq))
 }
 
+/// 不可判合并（保持旧同序贪心语义）：两组件间零条成功比对 = 无法证明不同
+/// → 合并记碎片链。旧实现对每个组件对重扫全部 comparable；这里用原组件
+/// 邻接位图 + 合并簇的成员/邻接并集。合并只增加链接、不会让已 linked 的
+/// 组件对变回 unlinked，因此扫描游标无需回退；合并顺序、成员排序与
+/// fragmented 标志与旧实现逐位一致。
+fn merge_unlinked_comps(
+    mut comps: Vec<(Vec<usize>, bool)>,
+    comparable: &[(usize, usize)],
+    n: usize,
+) -> Vec<(Vec<usize>, bool)> {
+    if comps.len() <= 1 {
+        return comps;
+    }
+    let c0 = comps.len();
+    let mut comp_of = vec![usize::MAX; n];
+    for (ci, (m, _)) in comps.iter().enumerate() {
+        for &i in m {
+            comp_of[i] = ci;
+        }
+    }
+    let words = c0.div_ceil(64);
+    let mut cur_adj = vec![vec![0u64; words]; c0];
+    for &(i, j) in comparable {
+        if i >= comp_of.len() || j >= comp_of.len() {
+            continue;
+        }
+        let (ci, cj) = (comp_of[i], comp_of[j]);
+        if ci != usize::MAX && cj != usize::MAX && ci != cj {
+            cur_adj[ci][cj / 64] |= 1u64 << (cj % 64);
+            cur_adj[cj][ci / 64] |= 1u64 << (ci % 64);
+        }
+    }
+    let mut mem = vec![vec![0u64; words]; c0];
+    for ci in 0..c0 {
+        mem[ci][ci / 64] |= 1u64 << (ci % 64);
+    }
+    let mut members: Vec<Vec<usize>> = comps.iter().map(|(m, _)| m.clone()).collect();
+    let mut frag: Vec<bool> = comps.iter().map(|(_, f)| *f).collect();
+    let mut active: Vec<usize> = (0..c0).collect();
+    let mut ai = 0usize;
+    while ai < active.len() {
+        let mut bi = ai + 1;
+        while bi < active.len() {
+            let sa = active[ai];
+            let sb = active[bi];
+            let linked = cur_adj[sa]
+                .iter()
+                .zip(mem[sb].iter())
+                .any(|(x, y)| (x & y) != 0);
+            if linked {
+                bi += 1;
+                continue;
+            }
+            let sb = active.remove(bi);
+            let sb_mem = std::mem::take(&mut mem[sb]);
+            let sb_adj = std::mem::take(&mut cur_adj[sb]);
+            for w in 0..words {
+                mem[sa][w] |= sb_mem[w];
+                cur_adj[sa][w] |= sb_adj[w];
+            }
+            let mut gm = std::mem::take(&mut members[sb]);
+            members[sa].append(&mut gm);
+            members[sa].sort_unstable();
+            frag[sa] = true;
+            // active.remove(bi) 后同一位置即原下一个组件，bi 不自增。
+        }
+        ai += 1;
+    }
+    comps = active
+        .into_iter()
+        .map(|s| (std::mem::take(&mut members[s]), frag[s]))
+        .collect();
+    comps
+}
+
 /// 单点召回：同源池 → 分簇 → 不可判合并 → 剂量 → 四律判定。
 #[allow(clippy::too_many_arguments)]
 fn recall_one(
@@ -1586,29 +1674,7 @@ fn recall_one(
             .collect();
         comps.sort_by_key(|(m, _)| m[0]);
     }
-    // 不可判合并：两组件间零条成功比对 = 无法证明不同 → 合并记碎片链。
-    // 零错配关系已进并查集，可判关系不消失，合并只减不增，轮次有限。
-    loop {
-        let mut hit: Option<(usize, usize)> = None;
-        'outer: for ai in 0..comps.len() {
-            for bi in ai + 1..comps.len() {
-                let linked = comparable.iter().any(|(i, j)| {
-                    (comps[ai].0.contains(i) && comps[bi].0.contains(j))
-                        || (comps[ai].0.contains(j) && comps[bi].0.contains(i))
-                });
-                if !linked {
-                    hit = Some((ai, bi));
-                    break 'outer;
-                }
-            }
-        }
-        let Some((ai, bi)) = hit else { break };
-        let (mut m, _) = comps.remove(bi);
-        m.append(&mut comps[ai].0);
-        m.sort_unstable();
-        comps[ai].0 = m;
-        comps[ai].1 = true;
-    }
+    comps = merge_unlinked_comps(comps, &comparable, n);
 
     // ---- 剂量（拷贝份数口径：簇体域加权平均深度 ÷ 单拷贝深度）+ 跨簇错配计数 ----
     let mut parts: Vec<AllelePart> = Vec::new();
@@ -3621,5 +3687,72 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Recalled);
         assert_eq!(r.n_alleles, 2);
         assert!(r.parts.iter().all(|p| !p.fragmented));
+    }
+
+    #[test]
+    fn unlinked_merge_bitset_matches_naive_greedy_order() {
+        fn naive(
+            mut comps: Vec<(Vec<usize>, bool)>,
+            comparable: &[(usize, usize)],
+        ) -> Vec<(Vec<usize>, bool)> {
+            loop {
+                let mut hit: Option<(usize, usize)> = None;
+                'outer: for ai in 0..comps.len() {
+                    for bi in ai + 1..comps.len() {
+                        let linked = comparable.iter().any(|(i, j)| {
+                            (comps[ai].0.contains(i) && comps[bi].0.contains(j))
+                                || (comps[ai].0.contains(j) && comps[bi].0.contains(i))
+                        });
+                        if !linked {
+                            hit = Some((ai, bi));
+                            break 'outer;
+                        }
+                    }
+                }
+                let Some((ai, bi)) = hit else { break };
+                let (mut m, _) = comps.remove(bi);
+                m.append(&mut comps[ai].0);
+                m.sort_unstable();
+                comps[ai].0 = m;
+                comps[ai].1 = true;
+            }
+            comps
+        }
+        fn next(x: &mut u64) -> usize {
+            *x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*x >> 33) as usize
+        }
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        for _ in 0..300 {
+            let n = 1 + next(&mut seed) % 12;
+            let ng = 1 + next(&mut seed) % 5;
+            let mut groups: Vec<Vec<usize>> = vec![Vec::new(); ng];
+            for i in 0..n {
+                groups[next(&mut seed) % ng].push(i);
+            }
+            let mut comps: Vec<(Vec<usize>, bool)> = groups
+                .into_iter()
+                .filter(|g| !g.is_empty())
+                .map(|mut g| {
+                    let frag = next(&mut seed).is_multiple_of(3);
+                    g.sort_unstable();
+                    (g, frag)
+                })
+                .collect();
+            comps.sort_by_key(|(m, _)| m[0]);
+            let mut comparable = Vec::new();
+            for i in 0..n {
+                for j in i + 1..n {
+                    if next(&mut seed) % 5 < 2 {
+                        comparable.push((i, j));
+                    }
+                }
+            }
+            let got = merge_unlinked_comps(comps.clone(), &comparable, n);
+            let want = naive(comps, &comparable);
+            assert_eq!(got, want, "comparable={comparable:?}");
+        }
     }
 }
