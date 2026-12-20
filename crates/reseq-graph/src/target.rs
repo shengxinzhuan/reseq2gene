@@ -1247,11 +1247,16 @@ impl TargetIndex {
     }
 }
 
-/// 单链聚类：相邻锚点起点差 > tol 则新簇。返回 (最大簇大小, 中位起点, 次大簇大小)。
-pub(crate) fn cluster_stats(starts: &[i64], tol: i64) -> (usize, i64, usize) {
-    let mut v = starts.to_vec();
+/// 单链聚类（复用调用方排序/簇缓冲）：相邻锚点起点差 > tol 则新簇。
+/// 返回 (最大簇大小, 中位起点, 次大簇大小)。`v` 会被原地排序，`clusters`
+/// 清空后复用（避免高命中 contig 上每键一次堆分配）。
+pub(crate) fn cluster_stats_in_place(
+    v: &mut [i64],
+    tol: i64,
+    clusters: &mut Vec<(usize, usize, usize)>,
+) -> (usize, i64, usize) {
     v.sort_unstable();
-    let mut clusters: Vec<(usize, usize, usize)> = Vec::new(); // (start_idx, end_idx, count)
+    clusters.clear();
     let mut s = 0usize;
     for i in 1..=v.len() {
         if i == v.len() || v[i] - v[i - 1] > tol {
@@ -1264,6 +1269,13 @@ pub(crate) fn cluster_stats(starts: &[i64], tol: i64) -> (usize, i64, usize) {
     let med = v[bs + (be - bs) / 2];
     let second = clusters.get(1).map_or(0, |c| c.2);
     (bc, med, second)
+}
+
+/// 单链聚类：相邻锚点起点差 > tol 则新簇。返回 (最大簇大小, 中位起点, 次大簇大小)。
+pub(crate) fn cluster_stats(starts: &[i64], tol: i64) -> (usize, i64, usize) {
+    let mut v = starts.to_vec();
+    let mut clusters: Vec<(usize, usize, usize)> = Vec::new(); // (start_idx, end_idx, count)
+    cluster_stats_in_place(&mut v, tol, &mut clusters)
 }
 
 // ---------------------------------------------------------------------------

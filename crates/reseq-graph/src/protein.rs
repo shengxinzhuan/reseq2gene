@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 use reseq_common::error::CommonError;
 
 use crate::builder::revcomp_seq;
-use crate::target::{cluster_stats, parse_attrs, RefRecord, RegionDef};
+use crate::target::{cluster_stats_in_place, parse_attrs, RefRecord, RegionDef};
 
 #[derive(Debug, Clone)]
 pub struct ProteinParams {
@@ -169,9 +169,29 @@ struct CdsMeta {
     phase: usize,
 }
 
+/// 预展开的蛋白锚点命中：`tag = (region << 1) | minus`，`base = g - region.start`
+/// （`g` 为该 5-mer 对应参考 CDS 起点坐标）。每条 contig 只需加减查询偏移
+/// 即得 region 坐标，避免内层随机访问 `metas`/`regions`。
+#[derive(Clone, Copy)]
+struct ProteinHit {
+    base: i64,
+    tag: u32,
+}
+
+impl ProteinHit {
+    #[inline]
+    fn region(self) -> u32 {
+        self.tag >> 1
+    }
+    #[inline]
+    fn minus(self) -> bool {
+        self.tag & 1 != 0
+    }
+}
+
 pub struct ProteinIndex {
     pub k: usize,
-    hits: FxHashMap<u64, Vec<(u32, u32)>>, // aa kmer → (cds_idx, aa_pos)
+    hits: FxHashMap<u64, Vec<ProteinHit>>,
     metas: Vec<CdsMeta>,
 }
 
@@ -288,14 +308,13 @@ impl ProteinIndex {
         // 第二遍：只索引出现次数 ≤ MAX_HITS 的 k-mer。
         // 每个 chunk 产局部 hits，reduce 按 chunk 顺序拼接 → 每键 posting
         // 仍是 payload 输入序（与串行版逐字节一致）。
-        let chunk_hits: Vec<FxHashMap<u64, Vec<(u32, u32)>>> = payloads
+        let chunk_hits: Vec<FxHashMap<u64, Vec<ProteinHit>>> = payloads
             .par_chunks(pchunk)
-            .enumerate()
             .zip(metas.par_chunks(pchunk))
-            .map(|((gi, ps), ms)| {
-                let mut h = FxHashMap::<u64, Vec<(u32, u32)>>::default();
-                for (li, (p, meta)) in ps.iter().zip(ms.iter()).enumerate() {
-                    let ci = gi * pchunk + li;
+            .map(|(ps, ms)| {
+                let mut h = FxHashMap::<u64, Vec<ProteinHit>>::default();
+                for (p, meta) in ps.iter().zip(ms.iter()) {
+                    let rstart = regions[meta.region as usize].start;
                     let aa = peptide(p, meta);
                     let mut code = 0u64;
                     let mut valid = 0usize;
@@ -310,7 +329,17 @@ impl ProteinIndex {
                         code = ((code * 32) + a as u64) & mask;
                         valid += 1;
                         if valid >= k && counts.get(&code).copied().unwrap_or(0) <= MAX_HITS {
-                            h.entry(code).or_default().push((ci as u32, (a_idx + 1 - k) as u32));
+                            let aa_pos = (a_idx + 1 - k) as i64;
+                            let g = if meta.minus {
+                                meta.end - 1 - (meta.phase as i64 + 3 * aa_pos)
+                            } else {
+                                meta.start + meta.phase as i64 + 3 * aa_pos
+                            };
+                            let tag = (meta.region << 1) | u32::from(meta.minus);
+                            h.entry(code).or_default().push(ProteinHit {
+                                base: g - rstart,
+                                tag,
+                            });
                         }
                         a_idx += 1;
                     }
@@ -318,7 +347,7 @@ impl ProteinIndex {
                 h
             })
             .collect();
-        let mut hits: FxHashMap<u64, Vec<(u32, u32)>> = FxHashMap::default();
+        let mut hits: FxHashMap<u64, Vec<ProteinHit>> = FxHashMap::default();
         for h in chunk_hits {
             for (key, v) in h {
                 hits.entry(key).or_default().extend(v);
@@ -345,7 +374,10 @@ impl ProteinIndex {
         }
         let rc = revcomp_seq(contig);
         let mask = (1u64 << (5 * self.k)) - 1;
-        let mut groups: FxHashMap<(u32, bool), Vec<i64>> = FxHashMap::default();
+        // 平表收集 (key=(region<<1)|flip, start)，按键排序后分组；每组用
+        // 可复用缓冲做 cluster_stats。旧实现每个 (region,flip) 一次 HashMap
+        // entry + Vec 分配，高命中 contig 上分配量过大。
+        let mut raw: Vec<(u64, i64)> = Vec::with_capacity(l.saturating_mul(4) + 16);
 
         for frame in 0..6 {
             let rev = frame >= 3;
@@ -370,22 +402,16 @@ impl ProteinIndex {
                     if let Some(list) = self.hits.get(&code) {
                         let first_aa = (aa_idx + 1 - self.k) as i64;
                         let o0 = off as i64 + 3 * first_aa;
-                        for &(ci, aa_pos) in list {
-                            let m = &self.metas[ci as usize];
-                            let rstart = regions[m.region as usize].start;
-                            let g = if m.minus {
-                                m.end - 1 - (m.phase as i64 + 3 * aa_pos as i64)
+                        for &hit in list {
+                            let minus = hit.minus();
+                            let start = if minus {
+                                hit.base + o0 - (l as i64 - 1)
                             } else {
-                                m.start + m.phase as i64 + 3 * aa_pos as i64
+                                hit.base - o0
                             };
-                            // 统一到 region 坐标系（与 DNA 锚定一致）
-                            let start = if m.minus {
-                                g + o0 - (l as i64 - 1) - rstart
-                            } else {
-                                g - o0 - rstart
-                            };
-                            let flip = rev != m.minus;
-                            groups.entry((m.region, flip)).or_default().push(start);
+                            let flip = rev != minus;
+                            let key = (u64::from(hit.region()) << 1) | u64::from(flip);
+                            raw.push((key, start));
                         }
                     }
                 }
@@ -393,19 +419,30 @@ impl ProteinIndex {
                 pos += 3;
             }
         }
-        if groups.is_empty() {
+        if raw.is_empty() {
             return None;
         }
+        raw.sort_unstable_by_key(|h| h.0);
 
         let mut best: Option<(u32, bool, usize, i64)> = None;
         let mut competitor = 0usize;
-        // 固定评估顺序，保证并列最佳时的选择可复现。
-        let mut keys: Vec<(u32, bool)> = groups.keys().copied().collect();
-        keys.sort_unstable();
-        for key in keys {
-            let starts = &groups[&key];
-            let (rid, flip) = key;
-            let (count, med, second) = cluster_stats(starts, p.cluster_tol);
+        let mut starts: Vec<i64> = Vec::new();
+        let mut clusters: Vec<(usize, usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < raw.len() {
+            let key = raw[i].0;
+            starts.clear();
+            while i < raw.len() && raw[i].0 == key {
+                starts.push(raw[i].1);
+                i += 1;
+            }
+            let rid = (key >> 1) as u32;
+            let flip = key & 1 != 0;
+            let (count, med, second) = if starts.len() == 1 {
+                (1usize, starts[0], 0usize)
+            } else {
+                cluster_stats_in_place(&mut starts, p.cluster_tol, &mut clusters)
+            };
             competitor = competitor.max(second);
             match best {
                 Some((_, _, bc, _)) if count <= bc => {
