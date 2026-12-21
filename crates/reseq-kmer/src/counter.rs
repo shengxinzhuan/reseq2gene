@@ -134,6 +134,20 @@ impl CompactCounter {
         }
     }
 
+    /// 批量查询前的软件预取：把 home 槽（keys/counts）拉进缓存。
+    #[inline]
+    pub fn prefetch(&self, key: u64) {
+        let i = self.home(key);
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            _mm_prefetch(self.keys.as_ptr().add(i) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(self.counts.as_ptr().add(i) as *const i8, _MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = i;
+    }
+
     /// 查找：返回 (槽位, 计数)。槽位供 unitig 构建标记 visited。
     #[inline]
     pub fn probe(&self, key: u64) -> Option<(usize, u16)> {

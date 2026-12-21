@@ -15,6 +15,7 @@
 //! 参考序列不会作为碱基填入（只提供坐标），避免把近缘种序列当成样本序列。
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -1154,6 +1155,18 @@ pub(crate) fn unpack_loc(v: u64) -> (u32, u32, bool) {
     )
 }
 
+#[derive(Default)]
+struct TargetScratch {
+    raw: Vec<(u64, i64)>,
+    starts: Vec<i64>,
+    clusters: Vec<(usize, usize, usize)>,
+}
+
+thread_local! {
+    static TARGET_SCRATCH: RefCell<TargetScratch> =
+        RefCell::new(TargetScratch::default());
+}
+
 struct TargetIndex {
     k: usize,
     locs: UniqueIndex,
@@ -1190,60 +1203,105 @@ impl TargetIndex {
         if l < k {
             return None;
         }
-        let mut groups: FxHashMap<(u32, bool), Vec<i64>> = FxHashMap::default();
-        kmer::for_each_kmer_pos(contig, k, |off, canon, read_rev| {
-            let Some(packed) = self.locs.get(canon) else {
-                return;
-            };
-            let (rid, pos, c_rev) = unpack_loc(packed);
-            let plus = read_rev == c_rev;
-            let start = if plus {
-                pos as i64 - off as i64
-            } else {
-                pos as i64 - (l - k - off) as i64
-            };
-            groups.entry((rid, plus)).or_default().push(start);
-        });
-        if groups.is_empty() {
-            return None;
-        }
-        // 每组按坐标间隙聚类；取最佳簇，并要求 ≥2× 次佳（组内或组间）
-        let mut best: Option<(u32, bool, usize, i64)> = None;
-        let mut competitor = 0usize;
-        // 固定按 (region, 朝向) 顺序评估：并列最佳时选 region 序号小的，
-        // 避免 FxHashMap 迭代顺序导致同一输入偶发不同放置。
-        let mut keys: Vec<(u32, bool)> = groups.keys().copied().collect();
-        keys.sort_unstable();
-        for key in keys {
-            let starts = &groups[&key];
-            let (rid, plus) = key;
-            let (count, med, second) = cluster_stats(starts, p.cluster_tol);
-            competitor = competitor.max(second);
-            match best {
-                Some((_, _, bc, _)) if count <= bc => {
-                    competitor = competitor.max(count);
+        TARGET_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let TargetScratch {
+                raw,
+                starts,
+                clusters,
+            } = &mut *sc;
+            raw.clear();
+            // 平表收集 (key=(region<<1)|plus, start)，按键排序后分组；每组用
+            // 可复用缓冲聚类。旧实现每个命中都做一次每 contig HashMap entry +
+            // Vec 分配（真批总锚点 1.757 亿）。
+            // 查询按 16 个 k-mer 一批：先对整批首选槽发硬件预取，再依次探测，
+            // 软件流水隐藏 4GB 索引随机访问的 DRAM 延迟；产物顺序不变。
+            const QBATCH: usize = 16;
+            let mut batch: [(u64, u64, u32, bool); QBATCH] = [(0, 0, 0, false); QBATCH];
+            let mut bn = 0usize;
+            let mut flush = |batch: &[(u64, u64, u32, bool); QBATCH], bn: usize| {
+                for &(_, h, _, _) in &batch[..bn] {
+                    self.locs.prefetch_hashed(h);
                 }
-                _ => {
-                    if let Some((_, _, bc, _)) = best {
-                        competitor = competitor.max(bc);
+                for &(canon, h, off, read_rev) in &batch[..bn] {
+                    let Some(packed) = self.locs.get_hashed(canon, h) else {
+                        continue;
+                    };
+                    let (rid, pos, c_rev) = unpack_loc(packed);
+                    let plus = read_rev == c_rev;
+                    let off = off as usize;
+                    let start = if plus {
+                        pos as i64 - off as i64
+                    } else {
+                        pos as i64 - (l - k - off) as i64
+                    };
+                    raw.push(((u64::from(rid) << 1) | u64::from(plus), start));
+                }
+            };
+            kmer::for_each_kmer_pos(contig, k, |off, canon, read_rev| {
+                let h = UniqueIndex::hash_key(canon);
+                batch[bn] = (canon, h, off as u32, read_rev);
+                bn += 1;
+                if bn == QBATCH {
+                    flush(&batch, bn);
+                    bn = 0;
+                }
+            });
+            if bn > 0 {
+                flush(&batch, bn);
+            }
+            if raw.is_empty() {
+                return None;
+            }
+            raw.sort_unstable_by_key(|h| h.0);
+
+            // 每组按坐标间隙聚类；取最佳簇，并要求 ≥2× 次佳（组内或组间）。
+            // 固定按 key 升序 = (region, plus) 顺序评估：并列最佳时选 region
+            // 序号小的，避免输入顺序导致不确定。
+            let mut best: Option<(u32, bool, usize, i64)> = None;
+            let mut competitor = 0usize;
+            let mut i = 0usize;
+            while i < raw.len() {
+                let key = raw[i].0;
+                starts.clear();
+                while i < raw.len() && raw[i].0 == key {
+                    starts.push(raw[i].1);
+                    i += 1;
+                }
+                let rid = (key >> 1) as u32;
+                let plus = key & 1 != 0;
+                let (count, med, second) = if starts.len() == 1 {
+                    (1usize, starts[0], 0usize)
+                } else {
+                    cluster_stats_in_place(starts, p.cluster_tol, clusters)
+                };
+                competitor = competitor.max(second);
+                match best {
+                    Some((_, _, bc, _)) if count <= bc => {
+                        competitor = competitor.max(count);
                     }
-                    best = Some((rid, plus, count, med));
+                    _ => {
+                        if let Some((_, _, bc, _)) = best {
+                            competitor = competitor.max(bc);
+                        }
+                        best = Some((rid, plus, count, med));
+                    }
                 }
             }
-        }
-        let (rid, plus, count, med) = best?;
-        if count < p.min_anchors || count < 2 * competitor {
-            return None;
-        }
-        if rid as usize >= regions.len() {
-            return None;
-        }
-        // 起点太离谱（contig 与 region 完全不相交）则丢弃
-        let rlen = regions[rid as usize].end - regions[rid as usize].start;
-        if med >= rlen || med + l as i64 <= 0 {
-            return None;
-        }
-        Some((rid as usize, med, !plus, count))
+            let (rid, plus, count, med) = best?;
+            if count < p.min_anchors || count < 2 * competitor {
+                return None;
+            }
+            if rid as usize >= regions.len() {
+                return None;
+            }
+            // 起点太离谱（contig 与 region 完全不相交）则丢弃
+            let rlen = regions[rid as usize].end - regions[rid as usize].start;
+            if med >= rlen || med + l as i64 <= 0 {
+                return None;
+            }
+            Some((rid as usize, med, !plus, count))
+        })
     }
 }
 

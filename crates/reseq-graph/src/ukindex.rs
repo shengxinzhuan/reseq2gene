@@ -13,16 +13,49 @@
 //! 查询按同一个 hash 路由到对应 shard，不需要把分片合回单表。
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 
 use reseq_kmer::counter::CompactCounter;
 use reseq_kmer::kmer;
 
 const NSHARD: usize = 64;
+const EMPTY: u64 = u64::MAX;
+
+#[derive(Clone, Copy)]
+struct Slot {
+    key: u64,
+    val: u64,
+}
+
+struct Shard {
+    slots: Vec<Slot>,
+}
+
+#[inline]
+fn key_hash(key: u64) -> u64 {
+    let mut x = key;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
 
 #[inline]
 fn shard_index(key: u64, shift: u32, mask: usize) -> usize {
     ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize) & mask
+}
+
+#[inline]
+fn shard_of_hash(h: u64, shift: u32, mask: usize) -> usize {
+    ((h >> shift) as usize) & mask
+}
+
+#[inline]
+fn fast_range(h: u64, len: usize) -> usize {
+    // top 6 bits of h 已用于选 shard；旋转后让桶位用独立的低位混合比特，
+    // 避免条件在固定 shard 前缀上产生大量同桶碰撞。
+    let hh = h.rotate_left(32);
+    ((hh as u128 * len as u128) >> 64) as usize
 }
 
 fn pow2_for(n: usize) -> u32 {
@@ -33,22 +66,110 @@ fn pow2_for(n: usize) -> u32 {
     p
 }
 
-/// 只读的唯一 k-mer 位置索引（hash 分片）。
+impl Shard {
+    #[inline]
+    fn get(&self, key: u64, h: u64) -> Option<u64> {
+        let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
+        let mut i = fast_range(h, len);
+        loop {
+            let s = unsafe { self.slots.get_unchecked(i) };
+            if s.key == key {
+                return Some(s.val);
+            }
+            if s.key == EMPTY {
+                return None;
+            }
+            i += 1;
+            if i == len {
+                i = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, val: u64, h: u64) {
+        let len = self.slots.len();
+        if len == 0 {
+            return;
+        }
+        let mut i = fast_range(h, len);
+        loop {
+            let s = unsafe { self.slots.get_unchecked_mut(i) };
+            if s.key == EMPTY {
+                *s = Slot { key, val };
+                return;
+            }
+            if s.key == key {
+                s.val = val;
+                return;
+            }
+            i += 1;
+            if i == len {
+                i = 0;
+            }
+        }
+    }
+}
+
+/// 只读的唯一 k-mer 位置索引（hash 分片 + 紧凑线性探测表）。
 pub struct UniqueIndex {
-    shards: Vec<FxHashMap<u64, u64>>,
+    shards: Vec<Shard>,
     shift: u32,
+    mask: usize,
 }
 
 impl UniqueIndex {
     #[inline]
     pub fn get(&self, canon: u64) -> Option<u64> {
-        self.shards[shard_index(canon, self.shift, self.shards.len() - 1)]
-            .get(&canon)
-            .copied()
+        let h = key_hash(canon);
+        let si = shard_of_hash(h, self.shift, self.mask);
+        self.shards[si].get(canon, h)
+    }
+
+    /// 批量查询前预取首选槽（软件流水隐藏随机 DRAM 延迟）。
+    #[inline]
+    pub fn prefetch(&self, canon: u64) {
+        self.prefetch_hashed(key_hash(canon));
+    }
+
+    #[inline]
+    pub fn prefetch_hashed(&self, h: u64) {
+        let si = shard_of_hash(h, self.shift, self.mask);
+        let len = self.shards[si].slots.len();
+        if len == 0 {
+            return;
+        }
+        let i = fast_range(h, len);
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                self.shards[si].slots.as_ptr().add(i) as *const i8,
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = i;
+    }
+
+    #[inline]
+    pub fn get_hashed(&self, canon: u64, h: u64) -> Option<u64> {
+        let si = shard_of_hash(h, self.shift, self.mask);
+        self.shards[si].get(canon, h)
+    }
+
+    #[inline]
+    pub fn hash_key(canon: u64) -> u64 {
+        key_hash(canon)
     }
 
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.len()).sum()
+        self.shards
+            .iter()
+            .map(|s| s.slots.iter().filter(|x| x.key != EMPTY).count())
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -64,8 +185,9 @@ impl UniqueIndex {
         let mask = NSHARD - 1;
         if seqs.is_empty() {
             return Self {
-                shards: (0..NSHARD).map(|_| FxHashMap::default()).collect(),
+                shards: (0..NSHARD).map(|_| Shard { slots: Vec::new() }).collect(),
                 shift,
+                mask,
             };
         }
         let nthreads = rayon::current_num_threads().max(1);
@@ -76,10 +198,17 @@ impl UniqueIndex {
             .sum();
 
         // ---- 1. 分块并行计数 ----
+        // 按 chunk 的 k-mer 窗口数预分配最终容量：避免计数中多次 2× grow
+        // 重哈希（每 chunk 上千万键）；唯一键数 ≤ 窗口数，容量只多不少。
         let counts: Vec<CompactCounter> = seqs
             .par_chunks(chunk)
             .map(|chunk_seqs| {
-                let mut c = CompactCounter::new();
+                let windows: usize = chunk_seqs
+                    .iter()
+                    .map(|s| if s.len() >= k { s.len() - k + 1 } else { 0 })
+                    .sum();
+                let pow2 = if windows == 0 { 20 } else { pow2_for(windows) };
+                let mut c = CompactCounter::with_capacity_pow2(pow2);
                 for s in chunk_seqs {
                     kmer::for_each_kmer(s, k, |x| c.add(x));
                 }
@@ -91,7 +220,10 @@ impl UniqueIndex {
         let split: Vec<Vec<Vec<(u64, u16)>>> = counts
             .par_iter()
             .map(|c| {
-                let mut v: Vec<Vec<(u64, u16)>> = (0..NSHARD).map(|_| Vec::new()).collect();
+                let cap = c.len() / NSHARD + 16;
+                let mut v: Vec<Vec<(u64, u16)>> = (0..NSHARD)
+                    .map(|_| Vec::with_capacity(cap))
+                    .collect();
                 for (key, cnt) in c.iter() {
                     v[shard_index(key, shift, mask)].push((key, cnt));
                 }
@@ -116,22 +248,55 @@ impl UniqueIndex {
             .collect();
         drop(split);
 
-        // ---- 3. 并行扫描：只收全局唯一的 k-mer ----
+        // ---- 3. 并行扫描：只收全局唯一 k-mer，直接按 shard 分桶（免二次拆分）----
         let counter_get =
             |canon: u64| -> Option<u16> { counters[shard_index(canon, shift, mask)].get(canon) };
-        let pairs: Vec<Vec<(u64, u64)>> = seqs
-            .par_chunks(chunk)
+        let scan_chunk = chunk.min(seqs.len().div_ceil(nthreads * 4).max(1));
+        let pairs_by_shard: Vec<Vec<Vec<(u64, u64)>>> = seqs
+            .par_chunks(scan_chunk)
             .enumerate()
             .map(|(ci, chunk_seqs)| {
-                let base = ci * chunk;
-                let mut out: Vec<(u64, u64)> = Vec::new();
+                let base = ci * scan_chunk;
+                let windows: usize = chunk_seqs
+                    .iter()
+                    .map(|s| if s.len() >= k { s.len() - k + 1 } else { 0 })
+                    .sum();
+                let cap = windows / NSHARD + 64;
+                let mut out: Vec<Vec<(u64, u64)>> =
+                    (0..NSHARD).map(|_| Vec::with_capacity(cap)).collect();
+                const QBATCH: usize = 16;
+                let mut bcanon = [0u64; QBATCH];
+                let mut bpos = [0u32; QBATCH];
+                let mut brev = [false; QBATCH];
+                let mut bn = 0usize;
                 for (si, s) in chunk_seqs.iter().enumerate() {
                     let idx = base + si;
+                    let mut flush = |idx: usize, cs: &[u64], ps: &[u32], rs: &[bool]| {
+                        for &c in cs {
+                            counters[shard_index(c, shift, mask)].prefetch(c);
+                        }
+                        for j in 0..cs.len() {
+                            let c = cs[j];
+                            if counter_get(c) == Some(1) {
+                                let loc = pack(idx, ps[j] as usize, rs[j]);
+                                out[shard_of_hash(key_hash(c), shift, mask)].push((c, loc));
+                            }
+                        }
+                    };
                     kmer::for_each_kmer_pos(s, k, |pos, canon, rev| {
-                        if counter_get(canon) == Some(1) {
-                            out.push((canon, pack(idx, pos, rev)));
+                        bcanon[bn] = canon;
+                        bpos[bn] = pos as u32;
+                        brev[bn] = rev;
+                        bn += 1;
+                        if bn == QBATCH {
+                            flush(idx, &bcanon[..bn], &bpos[..bn], &brev[..bn]);
+                            bn = 0;
                         }
                     });
+                    if bn > 0 {
+                        flush(idx, &bcanon[..bn], &bpos[..bn], &brev[..bn]);
+                        bn = 0;
+                    }
                 }
                 out
             })
@@ -139,33 +304,24 @@ impl UniqueIndex {
         drop(counters);
 
         // ---- 4. 按 shard 建表（唯一性保证无重复键） ----
-        let split: Vec<Vec<Vec<(u64, u64)>>> = pairs
-            .par_iter()
-            .map(|p| {
-                let mut v: Vec<Vec<(u64, u64)>> = (0..NSHARD).map(|_| Vec::new()).collect();
-                for &(key, loc) in p {
-                    v[shard_index(key, shift, mask)].push((key, loc));
-                }
-                v
-            })
-            .collect();
-        drop(pairs);
-
-        let shards: Vec<FxHashMap<u64, u64>> = (0..NSHARD)
+        let shards: Vec<Shard> = (0..NSHARD)
             .into_par_iter()
             .map(|s| {
-                let n: usize = split.iter().map(|p| p[s].len()).sum();
-                let mut m = FxHashMap::with_capacity_and_hasher(n, Default::default());
-                for part in &split {
+                let n: usize = pairs_by_shard.iter().map(|p| p[s].len()).sum();
+                let cap = if n == 0 { 0 } else { n + n / 3 + 1 };
+                let mut sh = Shard {
+                    slots: vec![Slot { key: EMPTY, val: 0 }; cap],
+                };
+                for part in &pairs_by_shard {
                     for &(key, loc) in &part[s] {
-                        m.insert(key, loc);
+                        sh.insert(key, loc, key_hash(key));
                     }
                 }
-                m
+                sh
             })
             .collect();
 
-        Self { shards, shift }
+        Self { shards, shift, mask }
     }
 }
 
@@ -200,6 +356,49 @@ mod tests {
             }
         }
         assert_eq!(idx.len(), unique);
+    }
+
+    #[test]
+    fn empty_index_lookups_and_large_unique_roundtrip() {
+        let empty: UniqueIndex = UniqueIndex::build::<fn(usize, usize, bool) -> u64>(&[], 5, |_, p, _| p as u64);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.get(123), None);
+        empty.prefetch(123);
+
+        // 随机 DNA 序列上按 naive 计数筛选唯一 k-mer，与索引全量对拍。
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let seq: Vec<u8> = (0..6000)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[((x >> 33) as usize) & 3]
+            })
+            .collect();
+        let k = 9usize;
+        let mut cnt: HashMap<u64, usize> = HashMap::new();
+        for i in 0..=seq.len() - k {
+            let f = kmer::encode(&seq[i..i + k]).unwrap();
+            *cnt.entry(kmer::canonical(f, k)).or_insert(0) += 1;
+        }
+        let idx = UniqueIndex::build(&[seq.as_slice()], k, |_, pos, rev| {
+            ((pos as u64) << 1) | u64::from(rev)
+        });
+        let mut uniq = 0usize;
+        for i in 0..=seq.len() - k {
+            let f = kmer::encode(&seq[i..i + k]).unwrap();
+            let c = kmer::canonical(f, k);
+            let want = cnt[&c] == 1;
+            let got = idx.get(c);
+            assert_eq!(got.is_some(), want);
+            if want {
+                uniq += 1;
+                assert_eq!(got.unwrap(), ((i as u64) << 1) | u64::from(f > kmer::revcomp(f, k)));
+                let h = UniqueIndex::hash_key(c);
+                assert_eq!(idx.get_hashed(c, h), got);
+                idx.prefetch_hashed(h);
+            }
+        }
+        assert_eq!(idx.len(), uniq);
     }
 
     #[test]
