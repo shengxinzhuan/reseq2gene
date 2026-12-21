@@ -9,7 +9,6 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use reseq_common::fasta::FastaReader;
 use reseq_common::io_util::open_maybe_gz;
 use reseq_common::timer::vm_field_kb;
 use reseq_graph::builder::{build_unitigs, SolidView};
@@ -63,64 +62,149 @@ fn log_stage(t: &mut Instant, name: &str) {
     *t = Instant::now();
 }
 
+fn parse_contig_header(h: &[u8]) -> (f64, u16) {
+    let mut cov_mean = 0.0f64;
+    let mut cov_min = 0u16;
+    for tok in h.split(|b| b.is_ascii_whitespace()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix(b"cov=") {
+            cov_mean = std::str::from_utf8(v)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+        } else if let Some(v) = tok.strip_prefix(b"min_cov=") {
+            cov_min = std::str::from_utf8(v)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    (cov_mean, cov_min)
+}
+
+#[inline]
+fn push_loaded_unitig(out: &mut Vec<Unitig>, seq: Vec<u8>, cov_mean: f64, cov_min: u16, k: usize) {
+    let n_kmers = if seq.len() >= k { seq.len() - k + 1 } else { 0 };
+    out.push(Unitig {
+        seq,
+        cov_min,
+        cov_mean,
+        cov_max: 0,
+        n_kmers,
+        lonely_left: false,
+        lonely_right: false,
+        bucket: 0,
+    });
+}
+
 /// 载入已有 contigs.fa：记录顺序必须与 target_placements 中的 NODE 序号一致
 /// （即组装时 sort_by_length_desc 后写出的顺序），因此这里不再重新排序。
+/// 与 `FastaReader` 逐字节同语义（header 首个空白前 token 无关；序列去 ASCII
+/// 空白转大写；记录前空白行跳过；非 '>' 开头报错），但复用行缓冲 + 1MB IO
+/// 缓冲，避免 62M 级 contig 每行 String/header 分配。
 fn load_contigs(path: &Path, k: usize) -> Result<Vec<Unitig>, Box<dyn Error>> {
-    let mut r = FastaReader::new(open_maybe_gz(path)?);
-    let mut out = Vec::new();
-    while let Some(rec) = r.next_record()? {
-        let seq = rec.sequence.into_bytes();
-        let n_kmers = if seq.len() >= k { seq.len() - k + 1 } else { 0 };
-        // 保留组装时的覆盖度（等位清理用 cov 区分单倍型/重复）
-        let mut cov_mean = 0.0f64;
-        let mut cov_min = 0u16;
-        for tok in rec.header.split_whitespace() {
-            if let Some(v) = tok.strip_prefix("cov=") {
-                cov_mean = v.parse().unwrap_or(0.0);
-            } else if let Some(v) = tok.strip_prefix("min_cov=") {
-                cov_min = v.parse().unwrap_or(0);
+    let raw = open_maybe_gz(path)?;
+    let mut r = BufReader::with_capacity(1 << 20, raw);
+    let mut out: Vec<Unitig> = Vec::new();
+    let mut line: Vec<u8> = Vec::with_capacity(256);
+    let mut seq: Vec<u8> = Vec::new();
+    let mut cur: Option<(f64, u16)> = None;
+    loop {
+        line.clear();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        while matches!(line.last(), Some(b'\n') | Some(b'\r')) {
+            line.pop();
+        }
+        if cur.is_none() {
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            if line.first() != Some(&b'>') {
+                return Err(reseq_common::error::CommonError::FastaFormat(format!(
+                    "记录未以 '>' 开始: {}",
+                    String::from_utf8_lossy(&line)
+                ))
+                .into());
+            }
+            cur = Some(parse_contig_header(&line[1..]));
+            seq = Vec::new();
+            continue;
+        }
+        if line.first() == Some(&b'>') {
+            let (cov_mean, cov_min) = cur.take().unwrap();
+            push_loaded_unitig(&mut out, std::mem::take(&mut seq), cov_mean, cov_min, k);
+            cur = Some(parse_contig_header(&line[1..]));
+            continue;
+        }
+        for &b in &line {
+            if !b.is_ascii_whitespace() {
+                seq.push(b.to_ascii_uppercase());
             }
         }
-        out.push(Unitig {
-            seq,
-            cov_min,
-            cov_mean,
-            cov_max: 0,
-            n_kmers,
-            lonely_left: false,
-            lonely_right: false,
-            bucket: 0,
-        });
+    }
+    if let Some((cov_mean, cov_min)) = cur {
+        push_loaded_unitig(&mut out, seq, cov_mean, cov_min, k);
     }
     Ok(out)
 }
 
 /// 从 scaffold_placements.tsv 重建相邻片段间的 PE 链接（support 未持久化，填 0）。
+/// 大表（真批 62M 行 / 2.5GB）用复用字节行缓冲 + 直接字段切片解析，避免每行
+/// 一次 String 分配与 `Vec<&str>` 收集；校验语义与报错行号保持不变。
 fn read_scaffold_links(path: &Path) -> Result<Vec<ScaffoldLink>, Box<dyn Error>> {
-    let mut r = BufReader::new(File::open(path)?);
-    let mut line = String::new();
+    let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut line: Vec<u8> = Vec::with_capacity(256);
     let mut out = Vec::new();
     let mut prev: Option<(usize, bool)> = None;
     let mut cur_scaf: Option<String> = None;
     let mut lineno = 0usize;
     loop {
         line.clear();
-        if r.read_line(&mut line)? == 0 {
+        if r.read_until(b'\n', &mut line)? == 0 {
             break;
         }
         lineno += 1;
-        let t = line.trim_end();
-        if t.is_empty() {
+        while line
+            .last()
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            line.pop();
+        }
+        if line.is_empty() {
             continue;
         }
-        let f: Vec<&str> = t.split('\t').collect();
-        if f.len() < 7 {
-            return Err(format!("links 第{}行字段不足 7 列", lineno).into());
-        }
-        if f[0] == "scaffold" {
+        let t = std::str::from_utf8(&line)
+            .map_err(|_| format!("links 第{}行非 UTF-8", lineno))?;
+        let mut it = t.split('\t');
+        let f0 = it
+            .next()
+            .ok_or_else(|| format!("links 第{}行字段不足 7 列", lineno))?;
+        let _f1 = it
+            .next()
+            .ok_or_else(|| format!("links 第{}行字段不足 7 列", lineno))?;
+        let f2 = it
+            .next()
+            .ok_or_else(|| format!("links 第{}行字段不足 7 列", lineno))?;
+        let _f3 = it
+            .next()
+            .ok_or_else(|| format!("links 第{}行字段不足 7 列", lineno))?;
+        let _f4 = it
+            .next()
+            .ok_or_else(|| format!("links 第{}行字段不足 7 列", lineno))?;
+        let f5 = it
+            .next()
+            .ok_or_else(|| format!("links 第{}行字段不足 7 列", lineno))?;
+        let f6 = it
+            .next()
+            .ok_or_else(|| format!("links 第{}行字段不足 7 列", lineno))?;
+        if f0 == "scaffold" {
             continue;
         }
-        let contig: usize = f[2]
+        let contig: usize = f2
             .strip_prefix("NODE_")
             .ok_or_else(|| format!("links 第{}行 contig 名不是 NODE_*", lineno))?
             .parse()
@@ -129,18 +213,18 @@ fn read_scaffold_links(path: &Path) -> Result<Vec<ScaffoldLink>, Box<dyn Error>>
             return Err(format!("links 第{}行 NODE_0 无效", lineno).into());
         }
         let c = contig - 1;
-        let flip = match f[5] {
+        let flip = match f5 {
             "+" => false,
             "-" => true,
             other => return Err(format!("links 第{}行 strand 非 +/-: {}", lineno, other).into()),
         };
-        let gap: i64 = f[6]
+        let gap: i64 = f6
             .parse()
-            .map_err(|_| format!("links 第{}行 gap 非整数: {}", lineno, f[6]))?;
-        let new_scaf = cur_scaf.as_deref() != Some(f[0]);
+            .map_err(|_| format!("links 第{}行 gap 非整数: {}", lineno, f6))?;
+        let new_scaf = cur_scaf.as_deref() != Some(f0);
         if new_scaf {
             prev = Some((c, flip));
-            cur_scaf = Some(f[0].to_string());
+            cur_scaf = Some(f0.to_string());
             continue;
         }
         if let Some((pc, pf)) = prev.replace((c, flip)) {
@@ -1579,25 +1663,123 @@ fn write_target_artifacts(
     refs: &[target::RefRecord],
     unitigs: &[Unitig],
 ) -> Result<(), Box<dyn Error>> {
-    target::write_region_fasta(&art.target_regions, res, refs)?;
-    target::write_gene_fasta(&art.target_genes, res, refs)?;
-    target::write_placements(&art.target_placements, res, refs)?;
-    target::write_purged_fasta(&art.target_purged, res, refs, unitigs)?;
-    target::write_alleles_tsv(&art.target_alleles, res, refs, unitigs)?;
-    target::write_het_tsv(&art.target_het, res, refs)?;
-    target::write_novel_fasta(&art.target_novel, res, refs, unitigs, cfg.pseudo_pad)?;
-    target::write_novel_gff3(&art.target_novel_gff, res, refs, unitigs, cfg.pseudo_pad)?;
-    target::write_novel_alt_fasta(&art.target_novel_alt, res, refs, unitigs, cfg.pseudo_pad)?;
-    target::write_novel_alt_gff3(
-        &art.target_novel_alt_gff,
-        res,
-        refs,
-        unitigs,
-        cfg.pseudo_pad,
-    )?;
-    target::write_novel_alleles_tsv(&art.target_novel_alleles, res, unitigs)?;
-    target::write_gene_manifest(&art.target_gene_manifest, res, refs)?;
-    std::fs::write(&art.target_summary, target::summary_json(res, tp))?;
+    // 各产物写不同文件、只读共享 res/refs/unitigs：并行走 rayon pool（--cpu
+    // 有界），避免单线程顺序写 3GB 级产物（pan 每画布 20-37s）。
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, std::io::Result<()>)>();
+    let (plain_results, ps_res, alt_res) = {
+        let ps_holder: std::sync::Mutex<Option<std::io::Result<target::PseudoStats>>> =
+            std::sync::Mutex::new(None);
+        let alt_holder: std::sync::Mutex<Option<std::io::Result<target::PseudoStats>>> =
+            std::sync::Mutex::new(None);
+        let ps_ref = &ps_holder;
+        let alt_ref = &alt_holder;
+        rayon::scope(|s| {
+            macro_rules! spawn_w {
+                ($i:expr, $call:expr) => {{
+                    let tx = tx.clone();
+                    s.spawn(move |_| {
+                        let r: std::io::Result<()> = $call;
+                        let _ = tx.send(($i, r));
+                    });
+                }};
+            }
+            spawn_w!(0, target::write_region_fasta(&art.target_regions, res, refs));
+            spawn_w!(1, target::write_gene_fasta(&art.target_genes, res, refs));
+            spawn_w!(2, target::write_placements(&art.target_placements, res, refs));
+            spawn_w!(
+                3,
+                target::write_purged_fasta(&art.target_purged, res, refs, unitigs)
+            );
+            spawn_w!(
+                4,
+                target::write_alleles_tsv(&art.target_alleles, res, refs, unitigs)
+            );
+            spawn_w!(5, target::write_het_tsv(&art.target_het, res, refs));
+            spawn_w!(
+                6,
+                target::write_novel_fasta(&art.target_novel, res, refs, unitigs, cfg.pseudo_pad)
+            );
+            spawn_w!(
+                7,
+                target::write_novel_gff3(&art.target_novel_gff, res, refs, unitigs, cfg.pseudo_pad)
+            );
+            spawn_w!(
+                8,
+                target::write_novel_alt_fasta(
+                    &art.target_novel_alt,
+                    res,
+                    refs,
+                    unitigs,
+                    cfg.pseudo_pad
+                )
+            );
+            spawn_w!(
+                9,
+                target::write_novel_alt_gff3(
+                    &art.target_novel_alt_gff,
+                    res,
+                    refs,
+                    unitigs,
+                    cfg.pseudo_pad
+                )
+            );
+            spawn_w!(
+                10,
+                target::write_novel_alleles_tsv(&art.target_novel_alleles, res, unitigs)
+            );
+            spawn_w!(
+                11,
+                target::write_gene_manifest(&art.target_gene_manifest, res, refs)
+            );
+            spawn_w!(
+                12,
+                std::fs::write(&art.target_summary, target::summary_json(res, tp))
+            );
+            s.spawn(move |_| {
+                let r = target::write_pseudo(
+                    &art.target_pseudo,
+                    &art.target_pseudo_gff,
+                    res,
+                    refs,
+                    unitigs,
+                    cfg.pseudo_mode,
+                    cfg.pseudo_pad,
+                );
+                *ps_ref.lock().unwrap() = Some(r);
+            });
+            if cfg.alt_pseudo {
+                s.spawn(move |_| {
+                    let r = target::write_pseudo_alt(
+                        &art.target_pseudo_alt,
+                        &art.target_pseudo_alt_gff,
+                        res,
+                        refs,
+                        unitigs,
+                        cfg.pseudo_mode,
+                        cfg.pseudo_pad,
+                    );
+                    *alt_ref.lock().unwrap() = Some(r);
+                });
+            }
+        });
+        let mut slots: Vec<Option<std::io::Result<()>>> = (0..13).map(|_| None).collect();
+        for _ in 0..13 {
+            let (i, r) = rx.recv()?;
+            slots[i] = Some(r);
+        }
+        let plain: Vec<std::io::Result<()>> = slots
+            .into_iter()
+            .map(|x| x.expect("每个写出任务恰回传一次"))
+            .collect();
+        (
+            plain,
+            ps_holder.into_inner().unwrap(),
+            alt_holder.into_inner().unwrap(),
+        )
+    };
+    for r in plain_results {
+        r?;
+    }
     eprintln!(
         "[reseq2gene] 等位清理: groups={} purged={} contig(s)={} bp={} 候选杂合位点={}",
         res.stats.allele_groups,
@@ -1625,15 +1807,7 @@ fn write_target_artifacts(
             res.stats.novel_alt_bp
         );
     }
-    let ps = target::write_pseudo(
-        &art.target_pseudo,
-        &art.target_pseudo_gff,
-        res,
-        refs,
-        unitigs,
-        cfg.pseudo_mode,
-        cfg.pseudo_pad,
-    )?;
+    let ps = ps_res.expect("write_pseudo 任务必回传")?;
     eprintln!(
         "[reseq2gene] 伪染色体: records={} total={} bp contig特征={} 基因={} (full={} partial={} missing={})",
         ps.records,
@@ -1660,15 +1834,7 @@ fn write_target_artifacts(
     eprintln!("[reseq2gene] → {}", art.target_pseudo.display());
     eprintln!("[reseq2gene] → {}", art.target_pseudo_gff.display());
     if cfg.alt_pseudo {
-        let ps = target::write_pseudo_alt(
-            &art.target_pseudo_alt,
-            &art.target_pseudo_alt_gff,
-            res,
-            refs,
-            unitigs,
-            cfg.pseudo_mode,
-            cfg.pseudo_pad,
-        )?;
+        let ps = alt_res.expect("alt-pseudo 任务必回传")?;
         eprintln!(
             "[reseq2gene] 第二套等位伪染色体: records={} total={} bp contig特征={}",
             ps.records, ps.total_bp, ps.contig_features
@@ -1693,6 +1859,22 @@ fn run_pan_assembly(
 ) -> Result<(), Box<dyn Error>> {
     use std::collections::HashMap;
     let names: Vec<String> = cfg.species.iter().map(|s| s.name.clone()).collect();
+    let pan_dbg = std::env::var_os("RESEQ_DEBUG_TIMINGS").is_some();
+    let pan_t0 = Instant::now();
+    let mut pan_t = Instant::now();
+    macro_rules! pan_mark {
+        ($label:expr) => {
+            if pan_dbg {
+                eprintln!(
+                    "[reseq2gene] pan计时: {}={:.1}s（累计 {:.1}s）",
+                    $label,
+                    pan_t.elapsed().as_secs_f64(),
+                    pan_t0.elapsed().as_secs_f64()
+                );
+            }
+            pan_t = Instant::now();
+        };
+    }
     let loci_path = cfg
         .pan_loci
         .as_deref()
@@ -1853,6 +2035,7 @@ fn run_pan_assembly(
         targets_opt[si] = Some(res);
         tps_opt[si] = Some(tp);
         local_evs[si] = local_ev;
+        pan_mark!(format!("初始画布[{}]", sp.name));
     }
     let mut targets: Vec<target::TargetResult> = targets_opt
         .into_iter()
@@ -1864,6 +2047,7 @@ fn run_pan_assembly(
         .collect();
     // ---- C：跨物种共识堆回（只填 N；借碱基带物种间分歧，xspecies 显式标注）----
     let xsts = target::xspecies_backfill(&mut targets, &xgroups);
+    pan_mark!("xspecies");
     if xsts.iter().any(|st| st.genes_filled > 0) {
         log_stage(t, "xspecies");
     }
@@ -1891,6 +2075,7 @@ fn run_pan_assembly(
         let stem = std::path::PathBuf::from(format!("{}.{}", cfg.output.display(), sp.name));
         let art_sp = artifact_paths(&stem)?;
         write_target_artifacts(cfg, &art_sp, &targets[si], &tps[si], &refs, unitigs)?;
+        pan_mark!(format!("产物切片[{}]", sp.name));
     }
     let pan_path = std::path::PathBuf::from(format!("{}.pan_locus.tsv", cfg.output.display()));
     reseq_graph::panloci::write_pan_locus_tsv(&pan_path, &names, &loci, &|si, m| {
@@ -1906,6 +2091,7 @@ fn run_pan_assembly(
             None => ("absent".to_string(), 0, None),
         }
     })?;
+    pan_mark!("pan_locus");
     eprintln!("[reseq2gene] → {}", pan_path.display());
     // 非多倍体 pan：输出 pan-locus 代表序列（每个 pan-locus 一条；覆盖比例最高，
     // 平手锚画布优先；序列已含 dup 堆回与 xspecies 回填；坐标=所选成员基因体）。
@@ -1920,6 +2106,7 @@ fn run_pan_assembly(
             &loci,
             cfg.pan_anchor.as_deref(),
         )?;
+        pan_mark!("pan_pseudo");
         eprintln!(
             "[reseq2gene] pan_pseudo: {}/{} 个 pan-locus 代表序列（覆盖比例最高；平手锚画布优先）→ {} / {}",
             nrec,
@@ -1940,6 +2127,7 @@ fn run_pan_assembly(
             .map(reseq_graph::phase::score_all_placements)
             .collect::<Vec<_>>();
         let (owners, owner_counts) = panploidy::canvas_owners(&per_sp, unitigs.len());
+        pan_mark!("ploidy-pan:owners");
         let p_pan = PloidyParams {
             ploidy: cfg.ploidy,
             min_dosage: cfg.ploidy_min_dosage,
@@ -1961,8 +2149,10 @@ fn run_pan_assembly(
             }
             depth_maps.push(m);
         }
+        pan_mark!("ploidy-pan:pass1");
         let (pan_lam, nz_loci) =
             panploidy::estimate_pan_lambda(&loci, &names, &depth_maps, cfg.ploidy, coverage_peak);
+        pan_mark!("ploidy-pan:lambda");
         // pass-2：逐画布按 pan λ 抽取等位簇（含同源池参考样簇），再跨画布合并裁决。
         let mut recalls_by_canvas: Vec<HashMap<String, ploidy::LocusRecall>> =
             Vec::with_capacity(targets.len());
@@ -1991,6 +2181,7 @@ fn run_pan_assembly(
                 m.insert(g.gene.clone(), r);
             }
             recalls_by_canvas.push(m);
+            pan_mark!(format!("ploidy-pan:pass2[{}]", sp.name));
         }
         let (calls, pstats) = panploidy::build_pan_calls(
             &loci,
@@ -2000,11 +2191,13 @@ fn run_pan_assembly(
             &depth_maps,
             pan_lam,
         );
+        pan_mark!("ploidy-pan:calls");
         let tsv = std::path::PathBuf::from(format!("{}.pan_ploidy.tsv", cfg.output.display()));
         let fa =
             std::path::PathBuf::from(format!("{}.pan_ploidy_alleles.fa", cfg.output.display()));
         panploidy::write_pan_ploidy_tsv(&tsv, &calls, cfg.ploidy, cfg.ploidy_min_dosage, &pstats)?;
         let nfa = panploidy::write_pan_ploidy_alleles_fa(&fa, &calls)?;
+        pan_mark!("ploidy-pan:write");
         let cnt = |v: Verdict| calls.iter().filter(|c| c.verdict == v).count();
         eprintln!(
             "[reseq2gene] ploidy-pan: P={} λ̂={:.2}（跨画布汇总非零位点 {}）｜eligible pan-locus {}（多成员跳过 {}）｜recalled {} collapsed {} single {} lowdepth {} absence {} ambig {}",
@@ -2232,6 +2425,7 @@ fn run_pan_assembly(
         use reseq_graph::phase::{self, PhaseAssign};
         let per_sp: Vec<_> = targets.iter().map(phase::score_placements).collect();
         let assigns = phase::classify(&per_sp, unitigs.len(), cfg.phase_margin);
+        pan_mark!("phase:score+classify");
         let c = phase::count(&assigns);
         let mut owners = vec![0usize; names.len()];
         for a in &assigns {
@@ -2337,6 +2531,7 @@ fn run_pan_assembly(
                 std::path::PathBuf::from(format!("{}.{}.phase", cfg.output.display(), sp.name));
             let art_ph = artifact_paths(&stem)?;
             write_target_artifacts(cfg, &art_ph, &res, &tp, &refs, &f_unitigs)?;
+            pan_mark!(format!("phase:重抽取[{}]", sp.name));
             ptargets.push(res);
         }
         let mut pgene_ri: Vec<HashMap<String, usize>> = Vec::with_capacity(ptargets.len());
@@ -2371,10 +2566,18 @@ fn run_pan_assembly(
         }
         let phase_tsv = std::path::PathBuf::from(format!("{}.phase.tsv", cfg.output.display()));
         phase::write_phase_tsv(&phase_tsv, &names, &per_sp, &assigns, cfg.phase_margin)?;
+        pan_mark!("phase:输出");
         eprintln!(
             "[reseq2gene] → {} / {}",
             phase_tsv.display(),
             phase_locus.display()
+        );
+    }
+    let _ = pan_t;
+    if pan_dbg {
+        eprintln!(
+            "[reseq2gene] pan总计时: {:.1}s",
+            pan_t0.elapsed().as_secs_f64()
         );
     }
     Ok(())
@@ -2531,6 +2734,54 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_loaders_match_contract() {
+        let dir = std::env::temp_dir().join(format!(
+            "reseq_fast_loaders_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("c.fa");
+        std::fs::write(
+            &fa,
+            "\n>NODE_1 length=10 cov=12.5 min_cov=3\nacgt AC\nGT\n\n>NODE_2 cov=2.0 min_cov=9\n\n>NODE_3\nTTA\n",
+        )
+        .unwrap();
+        let us = load_contigs(&fa, 3).unwrap();
+        assert_eq!(us.len(), 3);
+        assert_eq!(us[0].seq, b"ACGTACGT");
+        assert!((us[0].cov_mean - 12.5).abs() < 1e-12);
+        assert_eq!(us[0].cov_min, 3);
+        assert_eq!(us[0].n_kmers, 6);
+        assert_eq!(us[1].seq, b"");
+        assert_eq!(us[1].cov_min, 9);
+        assert_eq!(us[1].n_kmers, 0);
+        assert_eq!(us[2].seq, b"TTA");
+        assert_eq!(us[2].cov_mean, 0.0);
+        assert_eq!(us[2].cov_min, 0);
+        assert_eq!(us[2].n_kmers, 1);
+
+        let bad = dir.join("bad.fa");
+        std::fs::write(&bad, "ACGT\n").unwrap();
+        assert!(load_contigs(&bad, 3).is_err());
+
+        let links = dir.join("links.tsv");
+        std::fs::write(
+            &links,
+            "scaffold\tpiece\tcontig\tstart\tend\tstrand\tgap_before\n\
+SCAFFOLD_1\t1\tNODE_1\t0\t100\t+\t0\n\
+SCAFFOLD_1\t2\tNODE_3\t0\t100\t-\t-5\n\
+SCAFFOLD_2\t1\tNODE_2\t0\t50\t+\t10\n\
+SCAFFOLD_2\t2\tNODE_4\t0\t50\t+\t0\n",
+        )
+        .unwrap();
+        let ls = read_scaffold_links(&links).unwrap();
+        assert_eq!(ls.len(), 2);
+        assert_eq!((ls[0].c1, ls[0].flip1, ls[0].c2, ls[0].flip2, ls[0].gap), (0, false, 2, true, -5));
+        assert_eq!((ls[1].c1, ls[1].flip1, ls[1].c2, ls[1].flip2, ls[1].gap), (1, false, 3, false, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scaffold_links_reject_bad_rows() {

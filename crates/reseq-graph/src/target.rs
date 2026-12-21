@@ -1358,30 +1358,73 @@ fn base_idx(b: u8) -> Option<usize> {
 /// 投影仍然使用样本 contig 的碱基。
 struct RefineIndex {
     k: usize,
-    locs: FxHashMap<u64, Vec<(i64, bool)>>, // canonical → [(region 坐标, 是否反向)]
+    // canonical → ((start << 6) | len)；len==0 视为缺失（高重复被丢弃）
+    locs: FxHashMap<u64, u64>,
+    // 紧凑位置表：低 1 位 = 反向，高 31 位 = region 坐标（与 pack_loc 同限）
+    flat: Vec<u32>,
 }
 
 const MAX_OCC: usize = 64;
 
 impl RefineIndex {
     fn build(refseq: &[u8], k: usize) -> Self {
-        let mut locs: FxHashMap<u64, Vec<(i64, bool)>> = FxHashMap::default();
-        if refseq.len() >= k {
-            for i in 0..=refseq.len() - k {
-                let Some(f) = kmer::encode(&refseq[i..i + k]) else {
-                    continue;
-                };
-                let rc = kmer::revcomp(f, k);
-                let canon = f.min(rc);
-                let v = locs.entry(canon).or_default();
-                if v.len() < MAX_OCC {
-                    v.push((i as i64, f > rc));
+        if refseq.len() < k {
+            return RefineIndex {
+                k,
+                locs: FxHashMap::default(),
+                flat: Vec::new(),
+            };
+        }
+        let n = refseq.len() - k + 1;
+        // 每 k-mer 位置先串成链表（map 值：高 32 位计数，低 32 位链头），
+        // 再压成连续 flat 表。避免旧实现每 unique k-mer 一次 Vec 堆分配
+        // （48Mb 大 region 上百万级分配是 PE 25s 的主因）。
+        let mut locs: FxHashMap<u64, u64> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut next: Vec<u32> = Vec::with_capacity(n);
+        let mut flat_all: Vec<u32> = Vec::with_capacity(n);
+        for i in 0..n {
+            let Some(f) = kmer::encode(&refseq[i..i + k]) else {
+                continue;
+            };
+            let rc = kmer::revcomp(f, k);
+            let canon = f.min(rc);
+            let idx = flat_all.len() as u32;
+            let rev = u32::from(f > rc);
+            flat_all.push(((i as u32) << 1) | rev);
+            use std::collections::hash_map::Entry;
+            match locs.entry(canon) {
+                Entry::Vacant(v) => {
+                    next.push(u32::MAX);
+                    v.insert((1u64 << 32) | u64::from(idx));
+                }
+                Entry::Occupied(mut o) => {
+                    let old = *o.get();
+                    let cnt = ((old >> 32) as u32).saturating_add(1).min(MAX_OCC as u32 + 1);
+                    next.push(old as u32);
+                    *o.get_mut() = ((cnt as u64) << 32) | u64::from(idx);
                 }
             }
         }
+        let mut flat: Vec<u32> = Vec::with_capacity(flat_all.len());
+        for (_key, val) in locs.iter_mut() {
+            let cnt = (*val >> 32) as usize;
+            if cnt >= MAX_OCC {
+                *val = 0;
+                continue;
+            }
+            let mut node = *val as u32;
+            let start = flat.len() as u32;
+            while node != u32::MAX {
+                flat.push(flat_all[node as usize]);
+                node = next[node as usize];
+            }
+            let len = flat.len() as u32 - start;
+            *val = (u64::from(start) << 6) | u64::from(len);
+        }
         // 出现次数达到上限的 k-mer 过于重复，直接丢弃
-        locs.retain(|_, v| v.len() < MAX_OCC);
-        RefineIndex { k, locs }
+        locs.retain(|_, v| *v != 0);
+        RefineIndex { k, locs, flat }
     }
 
     /// 在 approx 附近找候选 contig 的真实起点；返回 (起点, 翻转, 命中数)。
@@ -1392,7 +1435,7 @@ impl RefineIndex {
     fn verify(&self, u: &Unitig, flip_hint: bool, approx: i64) -> Option<(i64, bool, usize)> {
         let l = u.seq.len();
         let k = self.k;
-        if l < k || self.locs.is_empty() {
+        if l < k || self.flat.is_empty() {
             return None;
         }
         const MAX_SHIFT: i64 = 1000;
@@ -1410,10 +1453,14 @@ impl RefineIndex {
                 continue;
             };
             let canon = f.min(kmer::revcomp(f, k));
-            let Some(list) = self.locs.get(&canon) else {
+            let Some(&enc) = self.locs.get(&canon) else {
                 continue;
             };
-            for &(pos, occ_rev) in list {
+            let start = (enc >> 6) as usize;
+            let len = (enc & 63) as usize;
+            for &packed in &self.flat[start..start + len] {
+                let pos = (packed >> 1) as i64;
+                let occ_rev = packed & 1 != 0;
                 // s 已按 flip_hint 摆成 region 正链；只有与参考正向一致时才接受
                 if (f > canon) != occ_rev {
                     continue;

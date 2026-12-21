@@ -200,6 +200,70 @@ pub fn dominant_member(slices: &[(i64, i64)], start: i64, len: usize) -> Option<
     Some(bi)
 }
 
+/// 大 gang 成员片的区间查询加速器：按 lo 排序 + 前缀最大 hi，查询与
+/// `dominant_member` 逐步等价（唯一最大覆盖/次大/阈值判定；并列正覆盖必
+/// 返回 None）。大 region（成员片成百上千 × 百万级摆放）避免每摆放全扫。
+struct SliceIndex {
+    ranges: Vec<(i64, i64, usize)>,
+    pref_max_hi: Vec<i64>,
+}
+
+impl SliceIndex {
+    fn new(slices: &[(i64, i64)]) -> Self {
+        let mut ranges: Vec<(i64, i64, usize)> = slices
+            .iter()
+            .enumerate()
+            .filter(|(_, &(lo, hi))| hi > lo)
+            .map(|(i, &(lo, hi))| (lo, hi, i))
+            .collect();
+        ranges.sort_unstable_by_key(|&(lo, hi, i)| (lo, hi, i));
+        let mut pref_max_hi = Vec::with_capacity(ranges.len());
+        let mut m = i64::MIN;
+        for &(_, hi, _) in &ranges {
+            m = m.max(hi);
+            pref_max_hi.push(m);
+        }
+        SliceIndex {
+            ranges,
+            pref_max_hi,
+        }
+    }
+
+    fn dominant_member(&self, start: i64, len: usize) -> Option<usize> {
+        let end = start + len as i64;
+        let r = self.ranges.partition_point(|&(lo, _, _)| lo < end);
+        let mut best: Option<(usize, i64, i64)> = None; // (orig_idx, ov, body)
+        let mut second = 0i64;
+        for j in (0..r).rev() {
+            if self.pref_max_hi[j] <= start {
+                break;
+            }
+            let (lo, hi, orig) = self.ranges[j];
+            if hi <= start {
+                continue;
+            }
+            let ov = (end.min(hi) - start.max(lo)).max(0);
+            let body = hi - lo;
+            match best {
+                None => best = Some((orig, ov, body)),
+                Some((_, bo, _)) => {
+                    if ov > bo {
+                        second = second.max(bo);
+                        best = Some((orig, ov, body));
+                    } else {
+                        second = second.max(ov);
+                    }
+                }
+            }
+        }
+        let (bi, bo, body) = best?;
+        if (bo as f64) < DOM_FRAC * body as f64 || bo < 2 * second {
+            return None;
+        }
+        Some(bi)
+    }
+}
+
 /// 等位对必须是"互为替代"的两条 contig，而不是一条长 contig 上的碎片：
 /// 非包含关系时要求长度接近；同时覆盖度应处于同一量级（排除多拷贝重复）。
 fn comparable_pair(
@@ -628,11 +692,31 @@ pub fn purge_alleles(
             }
             // 预计算每个摆放的优势成员（gang region 才有意义）。
             let slices: &[(i64, i64)] = gang_slices.map_or(&[][..], |g| &g[ri]);
+            // 短于 min_overlap_bp 的摆放在 pair 扫描的 comparable_pair 即被拒，
+            // 永不会走到 cross_member → 其 dom 无消费者（None 即可）；大成员
+            // 片用区间索引查询，避免 1.6M 摆放 × 数千成员片的全扫描。
             let doms: Vec<Option<usize>> = if slices.is_empty() {
                 Vec::new()
+            } else if slices.len() > 8 {
+                let idx = SliceIndex::new(slices);
+                slot.iter()
+                    .map(|pl| {
+                        if pl.len < p.min_overlap_bp {
+                            None
+                        } else {
+                            idx.dominant_member(pl.start, pl.len)
+                        }
+                    })
+                    .collect()
             } else {
                 slot.iter()
-                    .map(|pl| dominant_member(slices, pl.start, pl.len))
+                    .map(|pl| {
+                        if pl.len < p.min_overlap_bp {
+                            None
+                        } else {
+                            dominant_member(slices, pl.start, pl.len)
+                        }
+                    })
                     .collect()
             };
             let cross_member = |i: usize, j: usize| -> bool {
@@ -645,84 +729,191 @@ pub fn purge_alleles(
         // 避免大量 protein/PE/spliced 行把 active撑大并触发 pair_budget 熔断。
         let mut order: Vec<usize> = (0..n).filter(|&i| exact_anchor(&slot[i])).collect();
         order.sort_unstable_by_key(|&i| slot[i].start);
-        let mut active: Vec<usize> = Vec::new();
         // G6 熔断：本 region 可扫描的 pair 数（retain 扫 + 内层扫都算，以
         // retain 前的 active 长为保守上界）。order 与 active 均确定性演化，
         // 断点可复现；0 = 不限（旧行为）。
         let mut work_left = p.pair_budget;
         let mut aborted = false;
+        let mut done_parallel = false;
 
-        for &i in &order {
-            let (si, ei) = {
-                let pl = &slot[i];
-                (pl.start, pl.start + pl.len as i64)
-            };
-            if p.pair_budget > 0 {
-                let cost = 2 * active.len() as u64 + 1;
-                if work_left < cost {
-                    aborted = true;
-                    break;
-                }
-                work_left -= cost;
-            }
-            active.retain(|&j| {
-                let pj = &slot[j];
-                pj.start + pj.len as i64 > si
-            });
-            for &j in &active {
-                let (sj, ej) = {
+        // 超大 region（如 pan 合并出的 48Mb 域，1.6M 摆放）外层 region 并行度
+        // 只剩 1 线程：pair 关系是纯函数，先把候选对按原顺序收集（廉价重叠
+        // 过滤），再并行判 comparable/identity，最后按原顺序并查集 union。
+        // union 序列与原串行逐对一致 → 连通分量/根/primary/输出逐字节不变。
+        // 仅 pair_budget==0 走此路（预算熔断依赖确定性扫描计数，保持串行）。
+        const PAR_MIN_N: usize = 100_000;
+        const PAR_MAX_PAIRS: usize = 20_000_000;
+        if p.pair_budget == 0 && n >= PAR_MIN_N {
+            let mut pairs: Vec<(u32, u32)> = Vec::new();
+            let mut active: Vec<usize> = Vec::new();
+            let mut overflow = false;
+            for &i in &order {
+                let (si, ei) = {
+                    let pl = &slot[i];
+                    (pl.start, pl.start + pl.len as i64)
+                };
+                active.retain(|&j| {
                     let pj = &slot[j];
-                    (pj.start, pj.start + pj.len as i64)
-                };
-                // active 按 start 升序；start 已超过 ei+max_shift 时，
-                // 即使允许最大 shift 也不可能再有足够重叠，可直接 break。
-                if sj > ei + p.max_shift {
-                    break;
-                }
-                let ov = (ei.min(ej) - si.max(sj)).max(0);
-                let min_len = slot[i].len.min(slot[j].len) as i64;
-                let need =
-                    ((min_len as f64 * p.min_overlap).ceil() as i64).max(p.min_overlap_bp as i64);
-                // shift 最多会改变 2*max_shift 的重叠量，先做廉价拒绝
-                if ov + 2 * p.max_shift < need {
-                    continue;
-                }
-                let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
-                let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
-                if !comparable_pair(contigs, pa, pb, p) {
-                    continue;
-                }
-                if cross_member(i, j) {
-                    // 各自归属同组不同拷贝：宁留两条真拷贝，不做等位删除。
-                    exempt += 1;
-                    continue;
-                }
-                if find(&mut uf, i) == find(&mut uf, j) {
-                    // 传递闭包已在同一分量：pair_identity 不改变连通性，跳过
-                    // （豁免计数在其之前完成、分量归属不变 → 逐字节等价）。
-                    continue;
-                }
-                let Some((ident, _, _)) = pair_identity(
-                    a,
-                    pa,
-                    b,
-                    pb,
-                    p.min_overlap,
-                    p.min_overlap_bp,
-                    p.min_complexity,
-                    p.max_shift,
-                ) else {
-                    continue;
-                };
-                if ident >= p.min_identity {
-                    let ra = find(&mut uf, i);
-                    let rb = find(&mut uf, j);
-                    if ra != rb {
-                        uf[ra] = rb;
+                    pj.start + pj.len as i64 > si
+                });
+                for &j in &active {
+                    let (sj, ej) = {
+                        let pj = &slot[j];
+                        (pj.start, pj.start + pj.len as i64)
+                    };
+                    if sj > ei + p.max_shift {
+                        break;
+                    }
+                    // comparable_pair 先拒短 contig；提前做可避免无谓存对。
+                    if slot[i].len < p.min_overlap_bp || slot[j].len < p.min_overlap_bp {
+                        continue;
+                    }
+                    let ov = (ei.min(ej) - si.max(sj)).max(0);
+                    let min_len = slot[i].len.min(slot[j].len) as i64;
+                    let need = ((min_len as f64 * p.min_overlap).ceil() as i64)
+                        .max(p.min_overlap_bp as i64);
+                    if ov + 2 * p.max_shift < need {
+                        continue;
+                    }
+                    pairs.push((i as u32, j as u32));
+                    if pairs.len() >= PAR_MAX_PAIRS {
+                        overflow = true;
+                        break;
                     }
                 }
+                if overflow {
+                    break;
+                }
+                active.push(i);
             }
-            active.push(i);
+            if !overflow {
+                type PairEval = (usize, Vec<(u32, u32)>);
+                let evals: Vec<PairEval> = pairs
+                    .par_chunks(4096)
+                    .map(|chunk| {
+                        let mut ex = 0usize;
+                        let mut es: Vec<(u32, u32)> = Vec::new();
+                        for &(iu, ju) in chunk {
+                            let i = iu as usize;
+                            let j = ju as usize;
+                            let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
+                            let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
+                            if !comparable_pair(contigs, pa, pb, p) {
+                                continue;
+                            }
+                            if cross_member(i, j) {
+                                ex += 1;
+                                continue;
+                            }
+                            let Some((ident, _, _)) = pair_identity(
+                                a,
+                                pa,
+                                b,
+                                pb,
+                                p.min_overlap,
+                                p.min_overlap_bp,
+                                p.min_complexity,
+                                p.max_shift,
+                            ) else {
+                                continue;
+                            };
+                            if ident >= p.min_identity {
+                                es.push((iu, ju));
+                            }
+                        }
+                        (ex, es)
+                    })
+                    .collect();
+                for (ex, es) in evals {
+                    exempt += ex;
+                    for (iu, ju) in es {
+                        let i = iu as usize;
+                        let j = ju as usize;
+                        let ra = find(&mut uf, i);
+                        let rb = find(&mut uf, j);
+                        if ra != rb {
+                            uf[ra] = rb;
+                        }
+                    }
+                }
+                done_parallel = true;
+            }
+        }
+
+        if !done_parallel {
+            let mut active: Vec<usize> = Vec::new();
+            for &i in &order {
+                let (si, ei) = {
+                    let pl = &slot[i];
+                    (pl.start, pl.start + pl.len as i64)
+                };
+                if p.pair_budget > 0 {
+                    let cost = 2 * active.len() as u64 + 1;
+                    if work_left < cost {
+                        aborted = true;
+                        break;
+                    }
+                    work_left -= cost;
+                }
+                active.retain(|&j| {
+                    let pj = &slot[j];
+                    pj.start + pj.len as i64 > si
+                });
+                for &j in &active {
+                    let (sj, ej) = {
+                        let pj = &slot[j];
+                        (pj.start, pj.start + pj.len as i64)
+                    };
+                    // active 按 start 升序；start 已超过 ei+max_shift 时，
+                    // 即使允许最大 shift 也不可能再有足够重叠，可直接 break。
+                    if sj > ei + p.max_shift {
+                        break;
+                    }
+                    let ov = (ei.min(ej) - si.max(sj)).max(0);
+                    let min_len = slot[i].len.min(slot[j].len) as i64;
+                    let need = ((min_len as f64 * p.min_overlap).ceil() as i64)
+                        .max(p.min_overlap_bp as i64);
+                    // shift 最多会改变 2*max_shift 的重叠量，先做廉价拒绝
+                    if ov + 2 * p.max_shift < need {
+                        continue;
+                    }
+                    let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
+                    let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
+                    if !comparable_pair(contigs, pa, pb, p) {
+                        continue;
+                    }
+                    if cross_member(i, j) {
+                        // 各自归属同组不同拷贝：宁留两条真拷贝，不做等位删除。
+                        exempt += 1;
+                        continue;
+                    }
+                    if find(&mut uf, i) == find(&mut uf, j) {
+                        // 传递闭包已在同一分量：pair_identity 不改变连通性，跳过
+                        // （豁免计数在其之前完成、分量归属不变 → 逐字节等价）。
+                        continue;
+                    }
+                    let Some((ident, _, _)) = pair_identity(
+                        a,
+                        pa,
+                        b,
+                        pb,
+                        p.min_overlap,
+                        p.min_overlap_bp,
+                        p.min_complexity,
+                        p.max_shift,
+                    ) else {
+                        continue;
+                    };
+                    if ident >= p.min_identity {
+                        let ra = find(&mut uf, i);
+                        let rb = find(&mut uf, j);
+                        if ra != rb {
+                            uf[ra] = rb;
+                        }
+                    }
+                }
+                active.push(i);
+            }
         }
         if aborted {
             // 熔断：该 region 放弃等位判定。摆放原样保留（kept=None 即不动），
@@ -1420,6 +1611,61 @@ mod tests {
         assert_eq!(res.purged[0].placement.contig, 2);
         assert_eq!(pls[0].len(), 2, "两条拷贝 contig 都保住");
         assert_eq!(res.het.len(), 2, "骑缝 vs primary 的真等位位点照常上报");
+    }
+
+    #[test]
+    fn slice_index_matches_dominant_member_when_large() {
+        let mut x = 0x1357_9bdf_2468_ace0u64;
+        let mut rnd = |m: i64| -> i64 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((x >> 33) as i64) % m).abs()
+        };
+        for trial in 0..20 {
+            let n = 9 + trial * 3;
+            let mut slices: Vec<(i64, i64)> = Vec::new();
+            let mut cur = 0i64;
+            for _ in 0..n {
+                let lo = cur + rnd(5000);
+                let body = 1 + rnd(5000);
+                let hi = lo + body;
+                slices.push((lo, hi));
+                cur = lo + rnd(3000);
+            }
+            // 混入空/反身体与重叠片
+            slices.push((1000, 1000));
+            slices.push((8000, 7000));
+            slices.push((slices[0].0 + 100, slices[0].1 + 500));
+            let idx = SliceIndex::new(&slices);
+            for _ in 0..2000 {
+                let start = rnd(40_000) - 1000;
+                let len = 1 + rnd(3000) as usize;
+                assert_eq!(
+                    idx.dominant_member(start, len),
+                    dominant_member(&slices, start, len),
+                    "trial={trial} start={start} len={len} slices={slices:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_region_parallel_pair_path_matches_serial_result() {
+        // n≥100k 触发大 region 并行 pair 路径：50k 个互不重叠位置各一对相同
+        // 等位（80bp≥min_overlap_bp=60）；每个分量应恰保留 1 条 primary、
+        // 清理 1 条 alt，与串行语义一致。
+        let seq = rand_seq(80, 71);
+        let contigs = vec![unitig(seq)];
+        let mut region: Vec<TargetPlacement> = Vec::with_capacity(100_000);
+        for k in 0..50_000i64 {
+            region.push(dna(0, k * 1000, 80));
+            region.push(dna(0, k * 1000, 80));
+        }
+        let mut pls = vec![region];
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        assert_eq!(res.groups.len(), 50_000);
+        assert_eq!(res.purged.len(), 50_000);
+        assert_eq!(pls[0].len(), 50_000);
+        assert_eq!(res.het.len(), 0);
     }
 
     #[test]
