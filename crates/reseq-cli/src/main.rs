@@ -12,7 +12,7 @@ use std::time::Instant;
 use reseq_common::io_util::open_maybe_gz;
 use reseq_common::timer::vm_field_kb;
 use reseq_graph::builder::{build_unitigs, SolidView};
-use reseq_graph::cleanup::{cleanup, CleanupParams};
+use reseq_graph::cleanup::{cleanup, cleanup_with_ledger, CleanupParams, Graveyard};
 use reseq_graph::output;
 use reseq_graph::protein;
 use reseq_graph::scaffold::{
@@ -265,6 +265,8 @@ struct Assembly {
     scaf_links: Vec<ScaffoldLink>,
     /// PE FASTQ 在计数阶段已解码的 reads；保留给 scaffolding 与 P0/P1 复用。
     reads: Option<ReadCache>,
+    /// `--pan-graph-assist` 坟场账本（cleanup 败者；其余路径恒 None）。
+    graveyard: Option<Graveyard>,
 }
 
 /// 产物路径：OUT 若为目录（存在为目录或以 '/' 结尾）→ 目录内固定名；否则作为前缀。
@@ -429,6 +431,7 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
             scaf_lens,
             scaf_links: links,
             reads: None,
+            graveyard: None,
         });
     }
 
@@ -619,6 +622,7 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
     drop(counter);
 
     // ---- 5. 清理 ----
+    let mut graveyard: Option<Graveyard> = None;
     if !cfg.no_cleanup {
         let mut p = CleanupParams::defaults(cfg.k);
         if let Some(v) = cfg.min_tip_len {
@@ -627,7 +631,21 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
         if let Some(v) = cfg.bubble_len {
             p.bubble_len = v;
         }
-        unitigs = cleanup(unitigs, &p);
+        if cfg.pan_graph_assist && cfg.species.len() >= 2 {
+            // 延迟裁决（--pan-graph-assist）：cleanup 败者带判因入坟场账本，
+            // Phase B 后按 pan 期望存在性裁决是否复活（判决同 cleanup，幸存序
+            // 逐元素一致 → 关闭时默认路径逐字节不变）。
+            let (kept, gy) = cleanup_with_ledger(unitigs, &p);
+            unitigs = kept;
+            eprintln!(
+                "[reseq2gene] pan-graph-assist: 坟场账本 {} 条（cleanup 败者延迟裁决，min_len={}）",
+                gy.entries.len(),
+                cfg.pan_graph_assist_min_len
+            );
+            graveyard = Some(gy);
+        } else {
+            unitigs = cleanup(unitigs, &p);
+        }
         log_stage(t, "cleanup");
     }
 
@@ -706,6 +724,7 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
         scaf_lens,
         scaf_links,
         reads: cached_reads,
+        graveyard,
     })
 }
 
@@ -920,6 +939,21 @@ enum Grouping<'a> {
     Inline(&'a [reseq_graph::dupscan::DupGroup]),
 }
 
+/// `--phase` 分相复用的 gapfill/local-assembly 候选缓存（每画布一份）。
+/// 共识 Phase B 收集时填 passage；分相重抽取按 region defs 校验后直接套用。
+#[derive(Default)]
+struct SpeciesFillCache {
+    defs: Vec<(usize, i64, i64)>,
+    gapfill: Option<reseq_graph::gapfill::GapFillCache>,
+    localasm: Option<reseq_graph::localasm::LocalAsmCache>,
+}
+
+enum FillCacheMode<'a> {
+    Off,
+    Populate(&'a mut SpeciesFillCache),
+    Reuse(Option<&'a SpeciesFillCache>),
+}
+
 /// 基因区提取·B 段：参考/基因装载 → region 构建 → 摆放 → gapfill/局部组装 → dup 堆回。
 /// 不产出任何产物文件（writer 在 `write_target_artifacts`），便于多参考（pangenome）按物种循环。
 #[allow(clippy::too_many_arguments)]
@@ -935,6 +969,11 @@ fn run_target_phase(
     grouping: Grouping<'_>,
     canvas_tag: Option<&str>,
     gene_drop: Option<&std::collections::BTreeSet<String>>,
+    // --pan-graph-assist：pan loci + 画布物种名（只用于 P1 剂量门供给；
+    // None = 现状，expect_copies 不设 → purge 逐字节不变）。
+    pan_assist: Option<(&[reseq_graph::panloci::PanLocus], &[String])>,
+    // --phase：共识 pass Populate 缓存；分相重抽取 Reuse 直接套用。
+    fill_cache: FillCacheMode<'_>,
 ) -> Result<
     (
         target::TargetResult,
@@ -1131,6 +1170,19 @@ fn run_target_phase(
         sp.out_paf = PathBuf::from(format!("{base}.spliced.paf"));
         tp.spliced = Some(sp);
     }
+    // --pan-graph-assist P1 剂量门：pan 期望拷贝数（跨画布最大成员数）按
+    // region 供给等位 purge（N≥2 的 region 覆盖上限 ÷N，串联拷贝不再被误判
+    // 为等位而合并，paralog 宁留勿删；N≤1 逐字节等于现行为）。
+    // assist 关闭 / 非 pan 路径 = None。
+    if let (Some((loci, names)), Some(tag)) = (pan_assist, canvas_tag) {
+        let rg: Vec<Vec<&str>> = regions
+            .iter()
+            .map(|r| r.genes.iter().map(|g| g.name.as_str()).collect())
+            .collect();
+        tp.expect_copies = Some(reseq_graph::panloci::expect_copies_for_regions(
+            loci, names, tag, &rg,
+        ));
+    }
     let mut res = target::extract_targets_with_links(
         unitigs,
         refs,
@@ -1185,6 +1237,24 @@ fn run_target_phase(
         } else {
             (cfg.single.as_slice(), &[])
         };
+    // --phase 缓存解析：Populate 记录 region defs 并收集；Reuse 先校验 defs 一致。
+    let fill_defs: Vec<(usize, i64, i64)> = res
+        .regions
+        .iter()
+        .map(|r| (r.def.seqid_idx, r.def.start, r.def.end))
+        .collect();
+    let (mut pop_cache, reuse_cache): (Option<&mut SpeciesFillCache>, Option<&SpeciesFillCache>) =
+        match fill_cache {
+            FillCacheMode::Off => (None, None),
+            FillCacheMode::Populate(c) => {
+                c.defs = fill_defs;
+                c.gapfill = None;
+                c.localasm = None;
+                (Some(c), None)
+            }
+            FillCacheMode::Reuse(Some(c)) if c.defs == fill_defs => (None, Some(c)),
+            FillCacheMode::Reuse(_) => (None, None),
+        };
     let mut read_cols_ev: Option<reseq_graph::gapfill::ReadColumnCounts> = None;
     if cfg.fill_gaps {
         if read_left.is_empty() {
@@ -1200,7 +1270,12 @@ fn run_target_phase(
                 min_frac: cfg.fill_min_frac,
                 ..Default::default()
             };
-            let (gs, cols) = if cfg.ploidy_read_ref {
+            let mut cols_opt: Option<reseq_graph::gapfill::ReadColumnCounts> = None;
+            let gs = if let Some(gc) = reuse_cache.and_then(|c| c.gapfill.as_ref()) {
+                // --phase 分相重抽取：直接套用共识 pass 的 read 候选缓存
+                eprintln!("[reseq2gene] gapfill: 复用共识 pass 候选缓存");
+                gc.apply(&mut res.regions)
+            } else if cfg.ploidy_read_ref {
                 let (gs, cols) = if let Some(cache) = &cached_reads {
                     reseq_graph::gapfill::fill_region_gaps_cached_with_columns(
                         &mut res.regions,
@@ -1218,9 +1293,31 @@ fn run_target_phase(
                         &gp,
                     )?
                 };
-                (gs, Some(cols))
+                cols_opt = Some(cols);
+                gs
+            } else if let Some(c) = pop_cache.as_mut() {
+                let (gs, gc) = if let Some(cache) = &cached_reads {
+                    reseq_graph::gapfill::fill_region_gaps_cached_collect(
+                        &mut res.regions,
+                        refs,
+                        cache,
+                        &gp,
+                    )?
+                } else {
+                    reseq_graph::gapfill::fill_region_gaps_collect(
+                        &mut res.regions,
+                        refs,
+                        read_left,
+                        read_right,
+                        cfg.seq_type,
+                        &gp,
+                    )?
+                };
+                c.gapfill = Some(gc);
+                eprintln!("[reseq2gene] gapfill: 已收集候选缓存（供 --phase 重抽取复用）");
+                gs
             } else {
-                let gs = if let Some(cache) = &cached_reads {
+                if let Some(cache) = &cached_reads {
                     reseq_graph::gapfill::fill_region_gaps_cached(
                         &mut res.regions,
                         refs,
@@ -1236,10 +1333,9 @@ fn run_target_phase(
                         cfg.seq_type,
                         &gp,
                     )?
-                };
-                (gs, None)
+                }
             };
-            if let Some(c) = cols {
+            if let Some(c) = cols_opt {
                 read_cols_ev = Some(c);
             }
             res.stats.gap_fill = true;
@@ -1272,30 +1368,90 @@ fn run_target_phase(
                 ..Default::default()
             };
             let tmp = std::path::PathBuf::from(format!("{}.local_asm", cfg.output.display()));
-            let (ls, lev) = if let Some(cache) = &cached_reads {
-                reseq_graph::localasm::local_assemble_regions_cached_with_evidence(
-                    &mut res.regions,
-                    refs,
-                    cache,
-                    &tmp,
-                    &lp,
-                    unitigs,
-                )?
+            let ls = if let Some(lc) = reuse_cache.and_then(|c| c.localasm.as_ref()) {
+                // --phase 分相重抽取：直接套用共识 pass 的 local-assembly 候选缓存
+                eprintln!("[reseq2gene] local-asm: 复用共识 pass 候选缓存");
+                lc.apply(&mut res.regions, &lp)
+            } else if let Some(c) = pop_cache.as_mut() {
+                if !lp.collect_evidence && !lp.collect_phase {
+                    let (ls, lc) = if let Some(cache) = &cached_reads {
+                        reseq_graph::localasm::local_assemble_regions_cached_collect(
+                            &mut res.regions,
+                            refs,
+                            cache,
+                            &tmp,
+                            &lp,
+                            unitigs,
+                        )?
+                    } else {
+                        reseq_graph::localasm::local_assemble_regions_collect(
+                            &mut res.regions,
+                            refs,
+                            read_left,
+                            read_right,
+                            cfg.seq_type,
+                            &tmp,
+                            &lp,
+                            unitigs,
+                        )?
+                    };
+                    c.localasm = Some(lc);
+                    eprintln!("[reseq2gene] local-asm: 已收集候选缓存（供 --phase 重抽取复用）");
+                    ls
+                } else {
+                    let (ls, lev) = if let Some(cache) = &cached_reads {
+                        reseq_graph::localasm::local_assemble_regions_cached_with_evidence(
+                            &mut res.regions,
+                            refs,
+                            cache,
+                            &tmp,
+                            &lp,
+                            unitigs,
+                        )?
+                    } else {
+                        reseq_graph::localasm::local_assemble_regions_with_evidence(
+                            &mut res.regions,
+                            refs,
+                            read_left,
+                            read_right,
+                            cfg.seq_type,
+                            &tmp,
+                            &lp,
+                            unitigs,
+                        )?
+                    };
+                    if lp.collect_evidence {
+                        local_ev = Some(lev);
+                    }
+                    ls
+                }
             } else {
-                reseq_graph::localasm::local_assemble_regions_with_evidence(
-                    &mut res.regions,
-                    refs,
-                    read_left,
-                    read_right,
-                    cfg.seq_type,
-                    &tmp,
-                    &lp,
-                    unitigs,
-                )?
+                let (ls, lev) = if let Some(cache) = &cached_reads {
+                    reseq_graph::localasm::local_assemble_regions_cached_with_evidence(
+                        &mut res.regions,
+                        refs,
+                        cache,
+                        &tmp,
+                        &lp,
+                        unitigs,
+                    )?
+                } else {
+                    reseq_graph::localasm::local_assemble_regions_with_evidence(
+                        &mut res.regions,
+                        refs,
+                        read_left,
+                        read_right,
+                        cfg.seq_type,
+                        &tmp,
+                        &lp,
+                        unitigs,
+                    )?
+                };
+                if lp.collect_evidence {
+                    local_ev = Some(lev);
+                }
+                ls
             };
-            if lp.collect_evidence {
-                local_ev = Some(lev);
-            }
             res.stats.local_asm = true;
             res.stats.local_asm_reads = ls.reads_binned;
             res.stats.local_asm_contigs = ls.contigs;
@@ -1855,8 +2011,9 @@ fn run_pan_assembly(
     scaf_links: &[ScaffoldLink],
     cached_reads: Option<&ReadCache>,
     coverage_peak: f64,
+    graveyard: Option<Graveyard>,
     t: &mut Instant,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Option<reseq_graph::panassist::AssistSummary>, Box<dyn Error>> {
     use std::collections::HashMap;
     let names: Vec<String> = cfg.species.iter().map(|s| s.name.clone()).collect();
     let pan_dbg = std::env::var_os("RESEQ_DEBUG_TIMINGS").is_some();
@@ -1901,6 +2058,22 @@ fn run_pan_assembly(
         "[reseq2gene] xspecies: 候选跨物种 locus {} 个",
         xgroups.len()
     );
+    // xspecies 逐外显子投影 + ORF 门：解析各物种注释块（每基因 exon/CDS）。
+    let mut gene_parts: Vec<std::collections::HashMap<String, target::GeneParts>> =
+        Vec::with_capacity(cfg.species.len());
+    for sp in &cfg.species {
+        let parts = target::parse_gene_parts(&sp.gff)?;
+        if pan_dbg {
+            eprintln!(
+                "[reseq2gene] pan计时[{}]: 注释块 genes={} 有CDS={}",
+                sp.name,
+                parts.len(),
+                parts.values().filter(|p| !p.cds.is_empty()).count()
+            );
+        }
+        gene_parts.push(parts);
+    }
+    pan_mark!("gene_parts");
     // ---- B：逐画布顺序执行（任一时刻只驻留一个参考基因组）。
     // G4 --pan-prune：锚画布先行（拿逐位点覆盖证据）→ 其余画布按
     // pident≥τ 分箱后只真跑差异子集；不开裁剪时本循环退化为声明序全量
@@ -1922,6 +2095,9 @@ fn run_pan_assembly(
     };
     let mut plan: Option<reseq_graph::panloci::PrunePlan> = None;
     let mut targets_opt: Vec<Option<target::TargetResult>> =
+        (0..cfg.species.len()).map(|_| None).collect();
+    // --phase 的 gapfill/local-assembly 候选缓存（共识 pass 填，分相重抽取复用）。
+    let mut fill_caches: Vec<Option<SpeciesFillCache>> =
         (0..cfg.species.len()).map(|_| None).collect();
     let mut tps_opt: Vec<Option<TargetParams>> = (0..cfg.species.len()).map(|_| None).collect();
     let mut local_evs: Vec<Option<reseq_graph::localasm::LocalAsmEvidence>> =
@@ -1945,15 +2121,27 @@ fn run_pan_assembly(
                 tm_ref0.elapsed().as_secs_f64()
             );
         }
-        let groups = if cfg.no_dup_groups {
+        // pan 画布的种内 dup 分组默认与单参考同源：auto dupscan（后端由
+        // --dup-backend 选，--no-dup-groups 关闭）。pan-loci 仍驱动 Phase C
+        // xspecies 回填、pan 总表与 P1 expect_copies，但不用于画布内 gang
+        // （pan-loci gang 与单参考 dupscan 的分组差异会影响结构投影）。逃生口
+        // RESEQ_PAN_DUP_LOCI=1 回到旧行为（pan-loci 同物种成员 Inline gang）。
+        let pan_dup_loci = std::env::var_os("RESEQ_PAN_DUP_LOCI").is_some();
+        let groups = if cfg.no_dup_groups || !pan_dup_loci {
             Vec::new()
         } else {
             reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name)
         };
-        let grouping = if groups.is_empty() {
+        let grouping = if cfg.no_dup_groups {
             Grouping::None
+        } else if pan_dup_loci {
+            if groups.is_empty() {
+                Grouping::None
+            } else {
+                Grouping::Inline(&groups)
+            }
         } else {
-            Grouping::Inline(&groups)
+            Grouping::Auto
         };
         // 空集=该画布无可裁对象：必须传 None，让钩子（CDS 过滤）整体不触发，
         // ON 轨上空裁剪画布与 OFF 轨严格同路径。
@@ -1961,26 +2149,64 @@ fn run_pan_assembly(
             .as_ref()
             .filter(|p| !p.per_species[si].is_empty())
             .map(|p| &p.per_species[si]);
-        let (mut res, tp, local_ev) = run_target_phase(
-            cfg,
-            unitigs,
-            scaf_links,
-            cached_reads,
-            coverage_peak,
-            t,
-            &refs,
-            &sp.gff,
-            grouping,
-            Some(&sp.name),
-            drop,
-        )?;
-        if let Some(ann) = res.dup.as_mut() {
-            // merge 内部标号 g{id} 的 id 即 locus 数字号（构造保证）→ 直接改 L{id}，
-            // manifest dup_group 列可溯源到 pan 总表
-            for v in ann.gang_of_region.iter_mut() {
-                for lab in v.iter_mut() {
-                    if let Some(n) = lab.strip_prefix('g').and_then(|x| x.parse::<usize>().ok()) {
-                        *lab = format!("L{n}");
+        let (mut res, tp, local_ev) = if cfg.phase
+            && std::env::var_os("RESEQ_PHASE_NO_FILL_CACHE").is_none()
+            && (cfg.fill_gaps || cfg.local_assemble)
+            && (!cfg.left.is_empty() || !cfg.single.is_empty())
+        {
+            let mut fc = SpeciesFillCache::default();
+            let out = run_target_phase(
+                cfg,
+                unitigs,
+                scaf_links,
+                cached_reads,
+                coverage_peak,
+                t,
+                &refs,
+                &sp.gff,
+                grouping,
+                Some(&sp.name),
+                drop,
+                if cfg.pan_graph_assist {
+                    Some((&loci, &names))
+                } else {
+                    None
+                },
+                FillCacheMode::Populate(&mut fc),
+            )?;
+            fill_caches[si] = Some(fc);
+            out
+        } else {
+            run_target_phase(
+                cfg,
+                unitigs,
+                scaf_links,
+                cached_reads,
+                coverage_peak,
+                t,
+                &refs,
+                &sp.gff,
+                grouping,
+                Some(&sp.name),
+                drop,
+                if cfg.pan_graph_assist {
+                    Some((&loci, &names))
+                } else {
+                    None
+                },
+                FillCacheMode::Off,
+            )?
+        };
+        if pan_dup_loci && !cfg.no_dup_groups {
+            if let Some(ann) = res.dup.as_mut() {
+                // merge 内部标号 g{id} 的 id 即 locus 数字号（构造保证）→ 改 L{id}，
+                // manifest dup_group 列可溯源到 pan 总表（仅 Inline pan-loci gang）。
+                for v in ann.gang_of_region.iter_mut() {
+                    for lab in v.iter_mut() {
+                        if let Some(n) = lab.strip_prefix('g').and_then(|x| x.parse::<usize>().ok())
+                        {
+                            *lab = format!("L{n}");
+                        }
                     }
                 }
             }
@@ -2045,8 +2271,173 @@ fn run_pan_assembly(
         .into_iter()
         .map(|x| x.expect("Phase B 每画布恰执行一次"))
         .collect();
+    // ---- C0：pan-graph-assist 延迟裁决（坟场 → 问题位点复活，只填 N）----
+    // 放在 Phase C 之前：复活碱基可再被 xspecies 视作已有直接证据；manifest /
+    // pseudo / placements 全在 Phase D 写时现算，天然自洽。assist 关闭时本块
+    // 不执行、assist_ext 为空 → 后续 Phase C/D 与旧路径逐字节一致。
+    let mut assist_ext: Vec<Unitig> = Vec::new();
+    let mut assist_summary: Option<reseq_graph::panassist::AssistSummary> = None;
+    if cfg.pan_graph_assist {
+        use reseq_graph::panassist::{self, AssistParams, GraveRow, Verdict};
+        let min_len = cfg.pan_graph_assist_min_len;
+        let entries: Vec<reseq_graph::cleanup::GraveEntry> =
+            graveyard.map(|g| g.entries).unwrap_or_default();
+        let verdicts = panassist::readmit_verdict(&entries, &AssistParams { min_len });
+        // 扩展 contig 表：原 contig 序 + 账本序（ledger i → contig = unitigs.len() + i）
+        assist_ext.reserve(unitigs.len() + entries.len());
+        assist_ext.extend_from_slice(unitigs);
+        assist_ext.extend(entries.iter().map(|e| e.unitig.clone()));
+        let mut sum = panassist::AssistSummary {
+            graveyard: entries.len(),
+            rejects_short: verdicts
+                .iter()
+                .filter(|v| **v == Verdict::RejectShort)
+                .count(),
+            candidates: verdicts
+                .iter()
+                .filter(|v| **v == Verdict::Candidate)
+                .count(),
+            ..Default::default()
+        };
+        let cand_items: Vec<target::RescueItem> = verdicts
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v == Verdict::Candidate)
+            .map(|(i, _)| target::RescueItem {
+                ledger_idx: i,
+                contig: unitigs.len() + i,
+            })
+            .collect();
+        let mut readmit_rows: Vec<GraveRow> = Vec::new();
+        let mut anchored_any = vec![false; entries.len()];
+        for (si, sp) in cfg.species.iter().enumerate() {
+            let refs = target::read_reference(&sp.genome)?;
+            // 每 region 逐基因覆盖（与 target::write_gene_manifest 同口径）
+            let regions_cover: Vec<Vec<panassist::GeneCover>> = targets[si]
+                .regions
+                .iter()
+                .map(|r| {
+                    r.def
+                        .genes
+                        .iter()
+                        .map(|g| {
+                            let a = (g.start - r.def.start).max(0).min(r.seq.len() as i64) as usize;
+                            let b = (g.end - r.def.start).max(0).min(r.seq.len() as i64) as usize;
+                            let cov = if b > a {
+                                r.seq[a..b].iter().filter(|&&c| c != b'N').count() as u64
+                            } else {
+                                0
+                            };
+                            (g.name.clone(), cov, (b - a).max(1) as u64)
+                        })
+                        .collect()
+                })
+                .collect();
+            let probs = panassist::problem_regions(&loci, &names, &sp.name, &regions_cover);
+            let prob_regions: Vec<usize> = probs.iter().map(|p| p.region).collect();
+            let merge = target::panassist_merge(
+                &mut targets[si],
+                &refs,
+                &prob_regions,
+                &cand_items,
+                &assist_ext,
+                &tps[si],
+            );
+            targets[si].stats.pan_problem_regions = probs.len();
+            let mut hits = merge.hits.clone();
+            hits.sort_by_key(|h| (h.region, h.ledger_idx));
+            for h in &hits {
+                anchored_any[h.ledger_idx] = true;
+                let p = &probs[prob_regions.binary_search(&h.region).unwrap()];
+                let locus = if p.loci.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.loci
+                        .iter()
+                        .map(|id| format!("L{id}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let e = &entries[h.ledger_idx];
+                readmit_rows.push(GraveRow {
+                    ledger_idx: h.ledger_idx,
+                    reason: e.reason.as_str(),
+                    len: e.unitig.seq.len(),
+                    cov_mean: e.unitig.cov_mean,
+                    species: sp.name.clone(),
+                    region: Some(h.region),
+                    locus,
+                    verdict: "readmitted",
+                    basis: format!("{}:{}", p.scope, h.status_before),
+                });
+            }
+            let sa = panassist::SpeciesAssist {
+                species: sp.name.clone(),
+                problem_regions: probs.len(),
+                anchored: merge.anchored,
+                readmitted: hits.len(),
+                painted_bp: merge.painted_bp,
+            };
+            sum.anchored += sa.anchored;
+            sum.readmitted += sa.readmitted;
+            sum.painted_bp += sa.painted_bp;
+            eprintln!(
+                "[reseq2gene] pan-graph-assist {}",
+                panassist::species_banner(&sa)
+            );
+            sum.per_species.push(sa);
+        }
+        // 未在任何画布复活的条目：短拒 / 候选未锚定（按账本序，排在复活行后）
+        let mut rows_tail: Vec<GraveRow> = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            match verdicts[i] {
+                Verdict::RejectShort => rows_tail.push(GraveRow {
+                    ledger_idx: i,
+                    reason: e.reason.as_str(),
+                    len: e.unitig.seq.len(),
+                    cov_mean: e.unitig.cov_mean,
+                    species: "-".into(),
+                    region: None,
+                    locus: "-".into(),
+                    verdict: "reject_short",
+                    basis: format!("len<{min_len}"),
+                }),
+                Verdict::Candidate => {
+                    if !anchored_any[i] {
+                        rows_tail.push(GraveRow {
+                            ledger_idx: i,
+                            reason: e.reason.as_str(),
+                            len: e.unitig.seq.len(),
+                            cov_mean: e.unitig.cov_mean,
+                            species: "-".into(),
+                            region: None,
+                            locus: "-".into(),
+                            verdict: "candidate",
+                            basis: "unanchored".into(),
+                        });
+                    }
+                }
+            }
+        }
+        let mut rows = readmit_rows;
+        rows.extend(rows_tail);
+        let gy_path =
+            std::path::PathBuf::from(format!("{}.pan_graveyard.tsv", cfg.output.display()));
+        panassist::write_graveyard_tsv(&gy_path, &rows)?;
+        eprintln!("[reseq2gene] pan-graph-assist: {}", sum.totals());
+        eprintln!("[reseq2gene] → {}", gy_path.display());
+        assist_summary = Some(sum);
+        pan_mark!("pan-assist");
+    }
+    // Phase D 写产物用的 contig 表：assist ON 时带扩展段（PanRescue 摆放的
+    // contig 下标落在 unitigs.len()..）；否则就是原表。
+    let all_unitigs: &[Unitig] = if cfg.pan_graph_assist {
+        &assist_ext
+    } else {
+        unitigs
+    };
     // ---- C：跨物种共识堆回（只填 N；借碱基带物种间分歧，xspecies 显式标注）----
-    let xsts = target::xspecies_backfill(&mut targets, &xgroups);
+    let xsts = target::xspecies_backfill_with_parts(&mut targets, &xgroups, &gene_parts);
     pan_mark!("xspecies");
     if xsts.iter().any(|st| st.genes_filled > 0) {
         log_stage(t, "xspecies");
@@ -2074,7 +2465,7 @@ fn run_pan_assembly(
         let refs = target::read_reference(&sp.genome)?;
         let stem = std::path::PathBuf::from(format!("{}.{}", cfg.output.display(), sp.name));
         let art_sp = artifact_paths(&stem)?;
-        write_target_artifacts(cfg, &art_sp, &targets[si], &tps[si], &refs, unitigs)?;
+        write_target_artifacts(cfg, &art_sp, &targets[si], &tps[si], &refs, all_unitigs)?;
         pan_mark!(format!("产物切片[{}]", sp.name));
     }
     let pan_path = std::path::PathBuf::from(format!("{}.pan_locus.tsv", cfg.output.display()));
@@ -2424,7 +2815,24 @@ fn run_pan_assembly(
     if cfg.phase {
         use reseq_graph::phase::{self, PhaseAssign};
         let per_sp: Vec<_> = targets.iter().map(phase::score_placements).collect();
-        let assigns = phase::classify(&per_sp, unitigs.len(), cfg.phase_margin);
+        let lin_idx: Vec<(String, Vec<usize>)> = cfg
+            .phase_lineages
+            .iter()
+            .map(|(ln, members)| {
+                (
+                    ln.clone(),
+                    members
+                        .iter()
+                        .filter_map(|m| names.iter().position(|n| n == m))
+                        .collect(),
+                )
+            })
+            .collect();
+        let assigns = if lin_idx.is_empty() {
+            phase::classify(&per_sp, unitigs.len(), cfg.phase_margin)
+        } else {
+            phase::classify_with_lineages(&per_sp, unitigs.len(), cfg.phase_margin, &lin_idx)
+        };
         pan_mark!("phase:score+classify");
         let c = phase::count(&assigns);
         let mut owners = vec![0usize; names.len()];
@@ -2446,19 +2854,6 @@ fn run_pan_assembly(
         // pan 视图已落盘，共识 targets 让位给分相 targets（同刻仍是一参考一画布）
         drop(std::mem::take(&mut targets));
         drop(std::mem::take(&mut tps));
-        let lin_idx: Vec<(String, Vec<usize>)> = cfg
-            .phase_lineages
-            .iter()
-            .map(|(ln, members)| {
-                (
-                    ln.clone(),
-                    members
-                        .iter()
-                        .map(|m| names.iter().position(|n| n == m).unwrap_or(usize::MAX))
-                        .collect(),
-                )
-            })
-            .collect();
         let mut ptargets: Vec<target::TargetResult> = Vec::with_capacity(cfg.species.len());
         for (si, sp) in cfg.species.iter().enumerate() {
             // 归属本物种的 contig + 全部未摆放（零归属证据 = 零污染风险，且
@@ -2493,15 +2888,24 @@ fn run_pan_assembly(
                 unitigs.len()
             );
             let refs = target::read_reference(&sp.genome)?;
-            let groups = if cfg.no_dup_groups {
+            // 分相画布内 dup 分组与共识/单参考同源：默认 auto dupscan；
+            // RESEQ_PAN_DUP_LOCI=1 可回到旧 pan-loci 同物种 Inline gang。
+            let pan_dup_loci = std::env::var_os("RESEQ_PAN_DUP_LOCI").is_some();
+            let groups = if cfg.no_dup_groups || !pan_dup_loci {
                 Vec::new()
             } else {
                 reseq_graph::panloci::dup_groups_for_species(&loci, &sp.name)
             };
-            let grouping = if groups.is_empty() {
+            let grouping = if cfg.no_dup_groups {
                 Grouping::None
+            } else if pan_dup_loci {
+                if groups.is_empty() {
+                    Grouping::None
+                } else {
+                    Grouping::Inline(&groups)
+                }
             } else {
-                Grouping::Inline(&groups)
+                Grouping::Auto
             };
             let (mut res, tp, _local_ev) = run_target_phase(
                 cfg,
@@ -2516,13 +2920,19 @@ fn run_pan_assembly(
                 Some(&sp.name),
                 // phase 分相重提取永远全量（与 --pan-prune 组合已在 CLI 互斥）
                 None,
+                // --pan-graph-assist 与 --phase 互斥（args 校验）
+                None,
+                FillCacheMode::Reuse(fill_caches[si].as_ref()),
             )?;
-            if let Some(ann) = res.dup.as_mut() {
-                for v in ann.gang_of_region.iter_mut() {
-                    for lab in v.iter_mut() {
-                        if let Some(n) = lab.strip_prefix('g').and_then(|x| x.parse::<usize>().ok())
-                        {
-                            *lab = format!("L{n}");
+            if pan_dup_loci && !cfg.no_dup_groups {
+                if let Some(ann) = res.dup.as_mut() {
+                    for v in ann.gang_of_region.iter_mut() {
+                        for lab in v.iter_mut() {
+                            if let Some(n) =
+                                lab.strip_prefix('g').and_then(|x| x.parse::<usize>().ok())
+                            {
+                                *lab = format!("L{n}");
+                            }
                         }
                     }
                 }
@@ -2580,7 +2990,7 @@ fn run_pan_assembly(
             pan_t0.elapsed().as_secs_f64()
         );
     }
-    Ok(())
+    Ok(assist_summary)
 }
 
 fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
@@ -2620,6 +3030,7 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         scaf_lens,
         scaf_links,
         reads: cached_reads,
+        graveyard,
     } = assemble(&cfg, &art, &mut t)?;
 
     // 先落 contigs：即使后续基因区提取耗时很长或失败，组装结果也不会丢。
@@ -2627,13 +3038,15 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
 
     // ---- 7. 参考引导的基因区提取 ----
     // ---- 7. 参考引导的基因区提取 ----
+    let mut pan_assist_summary: Option<reseq_graph::panassist::AssistSummary> = None;
     if !cfg.species.is_empty() {
-        run_pan_assembly(
+        pan_assist_summary = run_pan_assembly(
             &cfg,
             &unitigs,
             &scaf_links,
             cached_reads.as_ref(),
             coverage_peak,
+            graveyard,
             &mut t,
         )?;
     } else if let (Some(ref_path), Some(gff_path)) = (&cfg.reference, &cfg.gff) {
@@ -2656,6 +3069,9 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
             None,
             // 单参考路径永远全量（--pan-prune 只在多画布生效）
             None,
+            // 单参考无 pan（--pan-graph-assist 需 ≥2 画布）
+            None,
+            FillCacheMode::Off,
         )?;
         write_target_artifacts(&cfg, &art, &res, &tp, &refs, &unitigs)?;
         if cfg.ploidy > 0 {
@@ -2703,6 +3119,16 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
         st.insert_samples = s.insert_samples;
     }
     std::fs::write(&art.json, stats::to_json(&st))?;
+    // --pan-graph-assist：把全局延迟裁决记账注入 pan 级 assembly_stats.json
+    // （assist 关闭时 pan_assist_summary=None → JSON 逐字节不变）。
+    if let Some(s) = &pan_assist_summary {
+        let js = std::fs::read_to_string(&art.json)?;
+        if let Some(close) = js.rfind("}\n") {
+            let mut js = js;
+            js.insert_str(close, &reseq_graph::panassist::summary_json_block(s));
+            std::fs::write(&art.json, js)?;
+        }
+    }
 
     eprintln!(
         "[reseq2gene] 完成: contigs={} total={} bp N50={} L50={} max={} bp GC={:.2}%",

@@ -161,7 +161,7 @@ reseq2gene predict out --ref-gff near_species.gff3
 | 安装 | conda 固定全部依赖版本，产物为单个可执行文件 | — | [docs/install.md](docs/install.md) |
 | assembly 主流程 | 从 reads 组装 contig，再定位到参考基因区，输出基因区序列与伪基因组 | 主线；三通道默认全开 | [docs/assembly.md](docs/assembly.md) |
 | 重复基因分组（dupscan） | 注释内串联/邻近重复基因分组，避免重复拷贝在定位时相互干扰 | 默认自动开启（internal）；`--dup-backend jcvi` 换后端，`--no-dup-groups` 关闭 | [docs/dup.md](docs/dup.md) |
-| 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布；非多倍体输出 pan 代表序列 `pan_pseudo.fa` | 可选 | [docs/pan.md](docs/pan.md) |
+| 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布与 pan 辅助解图（`--pan-graph-assist`：坟场败者延迟裁决 + 期望拷贝数剂量门）；非多倍体输出 pan 代表序列 `pan_pseudo.fa` | 可选 | [docs/pan.md](docs/pan.md) |
 | F1 亚基因组分相 | `--phase` 在候选亲本画布间为每条 contig 做互斥归属，按谱系输出各套序列；与 `--ploidy` 互斥 | 可选 | [docs/phase.md](docs/phase.md) |
 | 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量；默认基因级（每个基因一个 locus，`--ploidy-regions` 回旧区域级）+ 默认参考同源池考据（`--no-ploidy-ref-allele` 关闭），默认输出每对差异最大的一对（sub1/sub2），`--ploidy-all` 写全量等位序列；多画布另有 opt-in `--ploidy-pan` 跨画布联合诊断 | 可选 | [docs/ploidy.md](docs/ploidy.md) |
 | 拼接收纳引擎 | miniprot 剪接比对通道；属内高分歧、多外显子基因的主要收纳来源 | 默认开启，`--no-spliced` 关闭 | [docs/spliced.md](docs/spliced.md) |

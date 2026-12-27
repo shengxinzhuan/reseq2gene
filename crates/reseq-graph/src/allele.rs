@@ -593,6 +593,111 @@ pub(crate) fn pair_identity(
     Some((ident, valid, d))
 }
 
+/// 等位连通性用的快速门：语义等价于
+/// `pair_identity(..).is_some_and(|(ident, _, _)| ident >= min_identity)`，
+/// 但（a）逐 shift 扫描时用保守上界提前终止不可能达阈值的 shift；
+/// （b）只对通过 min_identity 的最佳 shift 计算复杂度门（identity 不过时
+/// 原实现的复杂度结果必被调用方丢弃）；（c）shift 顺序与比较规则保持不变
+/// （并列时取先见 shift，复杂度门使用的 shift 与原实现一致）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pair_passes_allele_gate(
+    a: &Unitig,
+    pa: &TargetPlacement,
+    b: &Unitig,
+    pb: &TargetPlacement,
+    min_overlap: f64,
+    min_overlap_bp: usize,
+    min_complexity: f64,
+    max_shift: i64,
+    min_identity: f64,
+) -> bool {
+    let min_len = pa.len.min(pb.len) as i64;
+    let need = ((min_len as f64 * min_overlap).ceil() as i64).max(min_overlap_bp as i64);
+    if need <= 0 {
+        return false;
+    }
+    let a_seq: Cow<'_, [u8]> = if pa.flip {
+        Cow::Owned(revcomp_seq(&a.seq))
+    } else {
+        Cow::Borrowed(&a.seq[..])
+    };
+    let b_seq: Cow<'_, [u8]> = if pb.flip {
+        Cow::Owned(revcomp_seq(&b.seq))
+    } else {
+        Cow::Borrowed(&b.seq[..])
+    };
+    let mut best: Option<(usize, usize, i64)> = None;
+    for d in -max_shift..=max_shift {
+        let bstart = pb.start + d;
+        let lo = pa.start.max(bstart);
+        let hi = (pa.start + pa.len as i64).min(bstart + pb.len as i64);
+        let ov = hi - lo;
+        if ov < need {
+            continue;
+        }
+        let end = hi
+            .min(pa.start + a_seq.len() as i64)
+            .min(bstart + b_seq.len() as i64);
+        if end <= lo {
+            continue;
+        }
+        let n = (end - lo) as usize;
+        let ia0 = (lo - pa.start) as usize;
+        let ib0 = (lo - bstart) as usize;
+        let sa = &a_seq[ia0..ia0 + n];
+        let sb = &b_seq[ib0..ib0 + n];
+        let mut valid = 0usize;
+        let mut matches = 0usize;
+        let mut cut = false;
+        for (k, (&x, &y)) in sa.iter().zip(sb.iter()).enumerate() {
+            let ok = is_acgt(x) & is_acgt(y);
+            valid += ok as usize;
+            matches += (ok & (x == y)) as usize;
+            // 保守上界：当前前缀 (matches+remaining)/(valid+remaining) 是最终
+            // identity 的上界（剩余全为匹配），低于阈值即可安全放弃该 shift。
+            if (k & 31) == 31 {
+                let r = n - k - 1;
+                let ub = (matches + r) as f64 / (valid + r).max(1) as f64;
+                if ub < min_identity - 1e-9 {
+                    cut = true;
+                    break;
+                }
+            }
+        }
+        if cut || valid == 0 {
+            continue;
+        }
+        if (matches as f64 / valid as f64) < min_identity {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((bm, bv, _)) => {
+                let lhs = (matches as u128) * (bv as u128);
+                let rhs = (bm as u128) * (valid as u128);
+                lhs > rhs || (lhs == rhs && (valid > bv || matches > bm))
+            }
+        };
+        if better {
+            best = Some((matches, valid, d));
+        }
+    }
+    let Some((_, _, d)) = best else {
+        return false;
+    };
+    if min_complexity > 0.0 {
+        let bstart = pb.start + d;
+        let lo = pa.start.max(bstart);
+        let hi = (pa.start + pa.len as i64).min(bstart + pb.len as i64);
+        let ca = complexity(a, pa.flip, lo - pa.start, hi - pa.start);
+        let cb = complexity(b, pb.flip, lo - bstart, hi - bstart);
+        if ca.min(cb) < min_complexity {
+            return false;
+        }
+    }
+    true
+}
+
 /// 收集 primary 与 alt 在同一坐标上的差异位点（使用 pair_identity 选出的 shift）。
 fn collect_het(
     a: &Unitig,
@@ -637,6 +742,7 @@ fn source_rank(s: PlacementSource) -> u8 {
         PlacementSource::Pe => 3,
         PlacementSource::PeNovel => 4,
         PlacementSource::Orf => 5,
+        PlacementSource::PanRescue => 6,
     }
 }
 
@@ -649,6 +755,72 @@ fn find(uf: &mut [usize], mut x: usize) -> usize {
     x
 }
 
+/// 一批候选对（按收集序）并行判可比/豁免/等位门，再按原序并查集 union；
+/// 返回跨成员豁免计数。并查集 union 顺序与逐对串行完全一致 → 连通分量与
+/// 根编号逐字节等价。
+#[allow(clippy::too_many_arguments)]
+fn eval_pair_batch(
+    contigs: &[Unitig],
+    slot: &[TargetPlacement],
+    p: &AlleleParams,
+    doms: &[Option<usize>],
+    pairs: &[(u32, u32)],
+    uf: &mut [usize],
+) -> usize {
+    type PairEval = (usize, Vec<(u32, u32)>);
+    let evals: Vec<PairEval> = pairs
+        .par_chunks(4096)
+        .map(|chunk| {
+            let mut ex = 0usize;
+            let mut es: Vec<(u32, u32)> = Vec::new();
+            for &(iu, ju) in chunk {
+                let i = iu as usize;
+                let j = ju as usize;
+                let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
+                let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
+                if !comparable_pair(contigs, pa, pb, p) {
+                    continue;
+                }
+                if matches!(
+                    (doms.get(i), doms.get(j)),
+                    (Some(Some(x)), Some(Some(y))) if x != y
+                ) {
+                    ex += 1;
+                    continue;
+                }
+                if pair_passes_allele_gate(
+                    a,
+                    pa,
+                    b,
+                    pb,
+                    p.min_overlap,
+                    p.min_overlap_bp,
+                    p.min_complexity,
+                    p.max_shift,
+                    p.min_identity,
+                ) {
+                    es.push((iu, ju));
+                }
+            }
+            (ex, es)
+        })
+        .collect();
+    let mut exempt = 0usize;
+    for (ex, es) in evals {
+        exempt += ex;
+        for (iu, ju) in es {
+            let i = iu as usize;
+            let j = ju as usize;
+            let ra = find(uf, i);
+            let rb = find(uf, j);
+            if ra != rb {
+                uf[ra] = rb;
+            }
+        }
+    }
+    exempt
+}
+
 /// 在每个 region 内识别等位组，移除 alt placements 并返回被清理的等位信息。
 ///
 /// `placements` 会被原地过滤：只保留每个 locus 的 primary 及无法判定为等位的
@@ -658,11 +830,19 @@ fn find(uf: &mut [usize], mut x: usize) -> usize {
 /// （region 局部坐标，长度必须与 `placements` 一致；无 gang 的 region 给空
 /// Vec）。两个摆放各自主导**不同**成员时跳过等位判定：在合并域里这更可能
 /// 是相邻拷贝而非同一位点的两条等位，purge 会把真实拷贝当 alt 丢掉。
+///
+/// `expect_copies`：`--pan-graph-assist` 供给的每 region 跨画布期望拷贝数
+/// （pan loci 成员数，长度必须与 `placements` 一致）。值 N ≥2 的 region 把
+/// 等位覆盖上限按 N 份拷贝平摊（`max_cov_frac ÷ N`，复用 comparable_pair
+/// 同一处覆盖门）：半/低深度下的串联拷贝对不再被二倍体先验误判为等位而
+/// 合并（paralog 宁留勿删，只收紧不放松）。N≤1 或未提供时逐字节等于现行为
+/// （默认路径 `None` 完全不变）。
 pub fn purge_alleles(
     contigs: &[Unitig],
     placements: &mut [Vec<TargetPlacement>],
     p: &AlleleParams,
     gang_slices: Option<&[Vec<(i64, i64)>]>,
+    expect_copies: Option<&[u32]>,
 ) -> PurgeResult {
     let mut res = PurgeResult::default();
     if !p.enabled || p.min_identity <= 0.0 || p.min_overlap <= 0.0 {
@@ -690,6 +870,21 @@ pub fn purge_alleles(
             if n < 2 {
                 return (None, purged, groups, het_out, exempt, 0);
             }
+            // P1 剂量门（--pan-graph-assist expect_copies，paralog 宁留勿删）：
+            // 跨画布期望 N 份拷贝的 region，单份拷贝的覆盖上限按 N 份平摊
+            // （cov_frac ÷ max(1, N)），复用 comparable_pair 同一处覆盖门：
+            // 半/低深度下会被二倍体先验误判为等位的拷贝对不再合并。N≤1 或
+            // None 时 rp 与 p 按位相同 → 默认路径逐字节不变。
+            let copies = expect_copies.map_or(1usize, |ec| (ec[ri] as usize).max(1));
+            let rp = if copies > 1 {
+                AlleleParams {
+                    max_cov_frac: p.max_cov_frac / copies as f64,
+                    ..*p
+                }
+            } else {
+                *p
+            };
+            let p = &rp;
             // 预计算每个摆放的优势成员（gang region 才有意义）。
             let slices: &[(i64, i64)] = gang_slices.map_or(&[][..], |g| &g[ri]);
             // 短于 min_overlap_bp 的摆放在 pair 扫描的 comparable_pair 即被拒，
@@ -736,190 +931,149 @@ pub fn purge_alleles(
         let mut aborted = false;
         let mut done_parallel = false;
 
-        // 超大 region（如 pan 合并出的 48Mb 域，1.6M 摆放）外层 region 并行度
-        // 只剩 1 线程：pair 关系是纯函数，先把候选对按原顺序收集（廉价重叠
-        // 过滤），再并行判 comparable/identity，最后按原顺序并查集 union。
-        // union 序列与原串行逐对一致 → 连通分量/根/primary/输出逐字节不变。
-        // 仅 pair_budget==0 走此路（预算熔断依赖确定性扫描计数，保持串行）。
-        const PAR_MIN_N: usize = 100_000;
-        const PAR_MAX_PAIRS: usize = 20_000_000;
-        if p.pair_budget == 0 && n >= PAR_MIN_N {
-            let mut pairs: Vec<(u32, u32)> = Vec::new();
-            let mut active: Vec<usize> = Vec::new();
-            let mut overflow = false;
-            for &i in &order {
-                let (si, ei) = {
-                    let pl = &slot[i];
-                    (pl.start, pl.start + pl.len as i64)
-                };
-                active.retain(|&j| {
-                    let pj = &slot[j];
-                    pj.start + pj.len as i64 > si
-                });
-                for &j in &active {
-                    let (sj, ej) = {
-                        let pj = &slot[j];
-                        (pj.start, pj.start + pj.len as i64)
+            // 超大 region（如 pan 合并出的 48Mb 域，1.6M 摆放）外层 region 并行度
+            // 只剩 1 线程：pair 关系是纯函数，先把候选对按原顺序收集（廉价重叠
+            // 过滤），再并行判 comparable/identity，最后按原顺序并查集 union。
+            // union 序列与原串行逐对一致 → 连通分量/根/primary/输出逐字节不变。
+            // 仅 pair_budget==0 走此路（预算熔断依赖确定性扫描计数，保持串行）。
+            const PAR_MIN_N: usize = 100_000;
+            const PAR_BATCH: usize = 1_000_000;
+            if p.pair_budget == 0 && n >= PAR_MIN_N {
+                // 流式分批：超过一批即并行评估并按原序 union，再继续收集——内存
+                // 有上界且不再因 >20M 候选对回退单线程；union 序列与全量收集一致。
+                let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(1 << 20);
+                let mut active: Vec<usize> = Vec::new();
+                for &i in &order {
+                    let (si, ei) = {
+                        let pl = &slot[i];
+                        (pl.start, pl.start + pl.len as i64)
                     };
-                    if sj > ei + p.max_shift {
-                        break;
-                    }
-                    // comparable_pair 先拒短 contig；提前做可避免无谓存对。
-                    if slot[i].len < p.min_overlap_bp || slot[j].len < p.min_overlap_bp {
-                        continue;
-                    }
-                    let ov = (ei.min(ej) - si.max(sj)).max(0);
-                    let min_len = slot[i].len.min(slot[j].len) as i64;
-                    let need = ((min_len as f64 * p.min_overlap).ceil() as i64)
-                        .max(p.min_overlap_bp as i64);
-                    if ov + 2 * p.max_shift < need {
-                        continue;
-                    }
-                    pairs.push((i as u32, j as u32));
-                    if pairs.len() >= PAR_MAX_PAIRS {
-                        overflow = true;
-                        break;
-                    }
-                }
-                if overflow {
-                    break;
-                }
-                active.push(i);
-            }
-            if !overflow {
-                type PairEval = (usize, Vec<(u32, u32)>);
-                let evals: Vec<PairEval> = pairs
-                    .par_chunks(4096)
-                    .map(|chunk| {
-                        let mut ex = 0usize;
-                        let mut es: Vec<(u32, u32)> = Vec::new();
-                        for &(iu, ju) in chunk {
-                            let i = iu as usize;
-                            let j = ju as usize;
-                            let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
-                            let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
-                            if !comparable_pair(contigs, pa, pb, p) {
-                                continue;
-                            }
-                            if cross_member(i, j) {
-                                ex += 1;
-                                continue;
-                            }
-                            let Some((ident, _, _)) = pair_identity(
-                                a,
-                                pa,
-                                b,
-                                pb,
-                                p.min_overlap,
-                                p.min_overlap_bp,
-                                p.min_complexity,
-                                p.max_shift,
-                            ) else {
-                                continue;
-                            };
-                            if ident >= p.min_identity {
-                                es.push((iu, ju));
-                            }
+                    active.retain(|&j| {
+                        let pj = &slot[j];
+                        pj.start + pj.len as i64 > si
+                    });
+                    for &j in &active {
+                        let (sj, ej) = {
+                            let pj = &slot[j];
+                            (pj.start, pj.start + pj.len as i64)
+                        };
+                        if sj > ei + p.max_shift {
+                            break;
                         }
-                        (ex, es)
-                    })
-                    .collect();
-                for (ex, es) in evals {
-                    exempt += ex;
-                    for (iu, ju) in es {
-                        let i = iu as usize;
-                        let j = ju as usize;
-                        let ra = find(&mut uf, i);
-                        let rb = find(&mut uf, j);
-                        if ra != rb {
-                            uf[ra] = rb;
+                        // comparable_pair 先拒短 contig；提前做可避免无谓存对。
+                        if slot[i].len < p.min_overlap_bp || slot[j].len < p.min_overlap_bp {
+                            continue;
+                        }
+                        let ov = (ei.min(ej) - si.max(sj)).max(0);
+                        let min_len = slot[i].len.min(slot[j].len) as i64;
+                        let need = ((min_len as f64 * p.min_overlap).ceil() as i64)
+                            .max(p.min_overlap_bp as i64);
+                        if ov + 2 * p.max_shift < need {
+                            continue;
+                        }
+                        // 已同分量且非跨成员：block 之前的批次已合并，后续无需再
+                        // 送入 pair 评估（union 序与豁免计数不变）。
+                        if find(&mut uf, i) == find(&mut uf, j) && !cross_member(i, j) {
+                            continue;
+                        }
+                        pairs.push((i as u32, j as u32));
+                        if pairs.len() >= PAR_BATCH {
+                            exempt += eval_pair_batch(contigs, slot, p, &doms, &pairs, &mut uf);
+                            pairs.clear();
                         }
                     }
+                    active.push(i);
+                }
+                if !pairs.is_empty() {
+                    exempt += eval_pair_batch(contigs, slot, p, &doms, &pairs, &mut uf);
                 }
                 done_parallel = true;
             }
-        }
 
-        if !done_parallel {
-            let mut active: Vec<usize> = Vec::new();
-            for &i in &order {
-                let (si, ei) = {
-                    let pl = &slot[i];
-                    (pl.start, pl.start + pl.len as i64)
-                };
-                if p.pair_budget > 0 {
-                    let cost = 2 * active.len() as u64 + 1;
-                    if work_left < cost {
-                        aborted = true;
-                        break;
+            if !done_parallel {
+                let mut active: Vec<usize> = Vec::new();
+                for &i in &order {
+                    let (si, ei) = {
+                        let pl = &slot[i];
+                        (pl.start, pl.start + pl.len as i64)
+                    };
+                    if p.pair_budget > 0 {
+                        let cost = 2 * active.len() as u64 + 1;
+                        if work_left < cost {
+                            aborted = true;
+                            break;
+                        }
+                        work_left -= cost;
                     }
-                    work_left -= cost;
-                }
-                active.retain(|&j| {
-                    let pj = &slot[j];
-                    pj.start + pj.len as i64 > si
-                });
-                for &j in &active {
-                    let (sj, ej) = {
+                    active.retain(|&j| {
                         let pj = &slot[j];
-                        (pj.start, pj.start + pj.len as i64)
-                    };
-                    // active 按 start 升序；start 已超过 ei+max_shift 时，
-                    // 即使允许最大 shift 也不可能再有足够重叠，可直接 break。
-                    if sj > ei + p.max_shift {
-                        break;
-                    }
-                    let ov = (ei.min(ej) - si.max(sj)).max(0);
-                    let min_len = slot[i].len.min(slot[j].len) as i64;
-                    let need = ((min_len as f64 * p.min_overlap).ceil() as i64)
-                        .max(p.min_overlap_bp as i64);
-                    // shift 最多会改变 2*max_shift 的重叠量，先做廉价拒绝
-                    if ov + 2 * p.max_shift < need {
-                        continue;
-                    }
-                    let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
-                    let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
-                    if !comparable_pair(contigs, pa, pb, p) {
-                        continue;
-                    }
-                    if cross_member(i, j) {
-                        // 各自归属同组不同拷贝：宁留两条真拷贝，不做等位删除。
-                        exempt += 1;
-                        continue;
-                    }
-                    if find(&mut uf, i) == find(&mut uf, j) {
-                        // 传递闭包已在同一分量：pair_identity 不改变连通性，跳过
-                        // （豁免计数在其之前完成、分量归属不变 → 逐字节等价）。
-                        continue;
-                    }
-                    let Some((ident, _, _)) = pair_identity(
-                        a,
-                        pa,
-                        b,
-                        pb,
-                        p.min_overlap,
-                        p.min_overlap_bp,
-                        p.min_complexity,
-                        p.max_shift,
-                    ) else {
-                        continue;
-                    };
-                    if ident >= p.min_identity {
-                        let ra = find(&mut uf, i);
-                        let rb = find(&mut uf, j);
-                        if ra != rb {
-                            uf[ra] = rb;
+                        pj.start + pj.len as i64 > si
+                    });
+                    for &j in &active {
+                        let (sj, ej) = {
+                            let pj = &slot[j];
+                            (pj.start, pj.start + pj.len as i64)
+                        };
+                        // active 按 start 升序；start 已超过 ei+max_shift 时，
+                        // 即使允许最大 shift 也不可能再有足够重叠，可直接 break。
+                        if sj > ei + p.max_shift {
+                            break;
+                        }
+                        let ov = (ei.min(ej) - si.max(sj)).max(0);
+                        let min_len = slot[i].len.min(slot[j].len) as i64;
+                        let need = ((min_len as f64 * p.min_overlap).ceil() as i64)
+                            .max(p.min_overlap_bp as i64);
+                        // shift 最多会改变 2*max_shift 的重叠量，先做廉价拒绝
+                        if ov + 2 * p.max_shift < need {
+                            continue;
+                        }
+                        // 传递闭包已在同一分量且非跨成员：comparable_pair / pair_identity
+                        // 都不改变连通性与豁免计数，提前跳过（逐字节等价；巨型重复
+                        // 阵列里多数 pair 在同分量后不再做无谓覆盖/比对）。
+                        let same_comp = find(&mut uf, i) == find(&mut uf, j);
+                        if same_comp && !cross_member(i, j) {
+                            continue;
+                        }
+                        let (a, pa) = (&contigs[slot[i].contig], &slot[i]);
+                        let (b, pb) = (&contigs[slot[j].contig], &slot[j]);
+                        if !comparable_pair(contigs, pa, pb, p) {
+                            continue;
+                        }
+                        if cross_member(i, j) {
+                            // 各自归属同组不同拷贝：宁留两条真拷贝，不做等位删除。
+                            exempt += 1;
+                            continue;
+                        }
+                        if same_comp {
+                            continue;
+                        }
+                        if pair_passes_allele_gate(
+                            a,
+                            pa,
+                            b,
+                            pb,
+                            p.min_overlap,
+                            p.min_overlap_bp,
+                            p.min_complexity,
+                            p.max_shift,
+                            p.min_identity,
+                        ) {
+                            let ra = find(&mut uf, i);
+                            let rb = find(&mut uf, j);
+                            if ra != rb {
+                                uf[ra] = rb;
+                            }
                         }
                     }
+                    active.push(i);
                 }
-                active.push(i);
             }
-        }
-        if aborted {
-            // 熔断：该 region 放弃等位判定。摆放原样保留（kept=None 即不动），
-            // 半途 union 与豁免计数一并作废——要么整段可信，要么整段弃用。
-            return (None, Vec::new(), Vec::new(), Vec::new(), 0, n);
-        }
+            if aborted {
+                // 熔断：该 region 放弃等位判定。摆放原样保留（kept=None 即不动），
+                // 半途 union 与豁免计数一并作废——要么整段可信，要么整段弃用。
+                return (None, Vec::new(), Vec::new(), Vec::new(), 0, n);
+            }
+
 
         // ---- 2. 连通分量 → 选 primary，逐成员复验后清理 ----
         let mut comps: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
@@ -1240,6 +1394,83 @@ mod tests {
     }
 
     #[test]
+    fn pair_passes_allele_gate_matches_pair_identity_threshold() {
+        let mut seed = 99u64;
+        let mut rng = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let bases = b"ACGT";
+        for case in 0..300 {
+            let len = 30 + (rng() % 120);
+            let a: Vec<u8> = (0..len).map(|_| bases[rng() % 4]).collect();
+            let mut b = a.clone();
+            // 随机替换 0..25% 碱基，部分 case 加 N / 长度差异
+            let rate = rng() % 26;
+            for x in b.iter_mut() {
+                if rng() % 100 < rate {
+                    *x = bases[rng() % 4];
+                }
+            }
+            if case % 11 == 0 && len > 10 {
+                b.insert(5, b'N');
+            }
+            let start_a = (rng() % 10) as i64;
+            let start_b = (rng() % 10) as i64;
+            let contigs = [unitig(a.clone()), unitig(b.clone())];
+            let pa = TargetPlacement {
+                qstart: 0,
+                contig: 0,
+                start: start_a,
+                len: a.len(),
+                flip: case % 2 == 0,
+                anchors: 5,
+                source: PlacementSource::Dna,
+            };
+            let pb = TargetPlacement {
+                qstart: 0,
+                contig: 1,
+                start: start_b,
+                len: b.len(),
+                flip: case % 3 == 0,
+                anchors: 5,
+                source: PlacementSource::Dna,
+            };
+            let min_identity = 0.80 + (rng() % 15) as f64 / 100.0;
+            let min_complexity = if case % 4 == 0 { 0.0 } else { 0.5 };
+            let max_shift = (rng() % 5) as i64;
+            let got = pair_passes_allele_gate(
+                &contigs[0],
+                &pa,
+                &contigs[1],
+                &pb,
+                0.5,
+                10,
+                min_complexity,
+                max_shift,
+                min_identity,
+            );
+            let want = pair_identity(
+                &contigs[0],
+                &pa,
+                &contigs[1],
+                &pb,
+                0.5,
+                10,
+                min_complexity,
+                max_shift,
+            )
+            .is_some_and(|(ident, _, _)| ident >= min_identity);
+            assert_eq!(
+                got, want,
+                "case={case} len={len} min_id={min_identity} mc={min_complexity}"
+            );
+        }
+    }
+
+    #[test]
     fn pair_identity_prefers_higher_identity_shift() {
         // d=0：3/5 匹配（identity 0.6）；d=1：3/3 匹配（identity 1.0）。
         // 旧实现按 matches 单独比较会保留 d=0，修复后应选 d=1。
@@ -1262,7 +1493,7 @@ mod tests {
         let contigs = vec![unitig(a), unitig(b)];
         let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
 
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None, None);
         assert_eq!(res.purged.len(), 1, "{:?}", res.stats);
         assert_eq!(res.groups.len(), 1);
         assert_eq!(res.het.len(), 2);
@@ -1293,7 +1524,7 @@ mod tests {
             pair_budget: 5,
             ..AlleleParams::default()
         };
-        let res = purge_alleles(&contigs, &mut pls, &params, None);
+        let res = purge_alleles(&contigs, &mut pls, &params, None, None);
         assert_eq!(res.stats.aborted_regions, 0, "{:?}", res.stats);
         assert_eq!(res.purged.len(), 1, "{:?}", res.stats);
     }
@@ -1305,7 +1536,7 @@ mod tests {
         let contigs = vec![unitig(a), unitig(b)];
         let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 650, 600)]];
 
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None, None);
         assert_eq!(res.purged.len(), 1);
         assert_eq!(res.purged[0].class, PurgeClass::Contained);
         assert_eq!(res.purged[0].het_sites, 0);
@@ -1336,6 +1567,7 @@ mod tests {
                     pair_budget: budget,
                     ..AlleleParams::default()
                 },
+                None,
                 None,
             );
             (
@@ -1369,6 +1601,7 @@ mod tests {
                 pair_budget: 1,
                 ..AlleleParams::default()
             },
+            None,
             None,
         );
         assert!(res.purged.is_empty() && res.groups.is_empty() && res.het.is_empty());
@@ -1404,6 +1637,7 @@ mod tests {
                     ..AlleleParams::default()
                 },
                 None,
+                None,
             );
             (
                 format!("{:?}", res.purged),
@@ -1437,7 +1671,7 @@ mod tests {
             dna(1, 250, 1500),
             dna(2, 250, 1500),
         ]];
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None, None);
         assert_eq!(res.groups.len(), 1, "三条近同拷贝须归一个分量");
         assert_eq!(res.purged.len(), 2);
         assert_eq!(res.het.len(), 4, "primary 对两 alt 各复验出 2 个位点");
@@ -1461,7 +1695,7 @@ mod tests {
                 }
             })
             .collect();
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None, None);
         assert_eq!(res.purged.len(), 1000, "region 顺序不得错位");
         assert!(res.purged.iter().map(|p| p.region).eq(0..1000), "purged 按 region 升序");
         assert!(res.groups.iter().map(|g| g.region).eq(0..1000));
@@ -1485,7 +1719,7 @@ mod tests {
         let contigs = vec![unitig(a), unitig(b)];
         let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
 
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None, None);
         assert!(res.purged.is_empty(), "divergent paralog must be kept");
         assert_eq!(pls[0].len(), 2);
     }
@@ -1499,7 +1733,7 @@ mod tests {
         flipped.flip = true;
         let mut pls = vec![vec![dna(0, 300, 1200), flipped]];
 
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None, None);
         assert_eq!(res.purged.len(), 1);
         assert!(res.purged[0].identity > 0.999);
         assert_eq!(res.het.len(), 0);
@@ -1521,7 +1755,7 @@ mod tests {
             coverage_peak: 15.0,
             ..AlleleParams::default()
         };
-        let res = purge_alleles(&[ca, cb], &mut pls, &p, None);
+        let res = purge_alleles(&[ca, cb], &mut pls, &p, None, None);
         assert_eq!(res.groups.len(), 1, "{:?}", res.stats);
 
         // 同序列但覆盖度 ≈λ：纯合/重复，不应被当作等位
@@ -1530,7 +1764,7 @@ mod tests {
         let mut cb = unitig(b);
         cb.cov_mean = 14.0;
         let mut pls = vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
-        let res = purge_alleles(&[ca, cb], &mut pls, &p, None);
+        let res = purge_alleles(&[ca, cb], &mut pls, &p, None, None);
         assert!(res.groups.is_empty(), "{:?}", res.stats);
         assert_eq!(pls[0].len(), 2, "full-depth pair must be kept");
     }
@@ -1556,7 +1790,7 @@ mod tests {
             ..AlleleParams::default()
         };
         let mut pls = vec![vec![dna(0, 1000, 5000), dna(1, 3500, 5000)]];
-        let res = purge_alleles(&contigs, &mut pls, &p, Some(&slices));
+        let res = purge_alleles(&contigs, &mut pls, &p, Some(&slices), None);
         assert_eq!(res.purged.len(), 0, "distinct copies must survive");
         assert_eq!(res.stats.gang_exempt_pairs, 1);
         assert_eq!(pls[0].len(), 2);
@@ -1564,7 +1798,7 @@ mod tests {
 
         // 对照：同数据不给 slices → 照常 purge（默认路径行为不变）。
         let mut pls2 = vec![vec![dna(0, 1000, 5000), dna(1, 3500, 5000)]];
-        let res2 = purge_alleles(&contigs, &mut pls2, &p, None);
+        let res2 = purge_alleles(&contigs, &mut pls2, &p, None, None);
         assert_eq!(res2.purged.len(), 1);
         assert_eq!(res2.purged[0].class, PurgeClass::Allelic);
     }
@@ -1605,7 +1839,7 @@ mod tests {
             dna(1, 3500, 5000),
             dna(2, 2250, 5000),
         ]];
-        let res = purge_alleles(&contigs, &mut pls, &p, Some(&slices));
+        let res = purge_alleles(&contigs, &mut pls, &p, Some(&slices), None);
         assert_eq!(res.stats.gang_exempt_pairs, 2, "建图 1 + 复验 1");
         assert_eq!(res.purged.len(), 1, "只剩骑缝 contig 被 purge");
         assert_eq!(res.purged[0].placement.contig, 2);
@@ -1661,7 +1895,7 @@ mod tests {
             region.push(dna(0, k * 1000, 80));
         }
         let mut pls = vec![region];
-        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None);
+        let res = purge_alleles(&contigs, &mut pls, &AlleleParams::default(), None, None);
         assert_eq!(res.groups.len(), 50_000);
         assert_eq!(res.purged.len(), 50_000);
         assert_eq!(pls[0].len(), 50_000);
@@ -1678,8 +1912,69 @@ mod tests {
             enabled: false,
             ..AlleleParams::default()
         };
-        let res = purge_alleles(&contigs, &mut pls, &p, None);
+        let res = purge_alleles(&contigs, &mut pls, &p, None, None);
         assert!(res.purged.is_empty());
         assert_eq!(pls[0].len(), 2);
+    }
+
+    /// `--pan-graph-assist` P1 剂量门（paralog 宁留勿删）：expect_copies=N 的
+    /// region 覆盖上限 ÷N（每份拷贝剂量平摊）：二倍体门（lim=0.7λ=10.5）会
+    /// 把 7/8 深度的一对近同拷贝当等位合并，expect=2 时（lim=5.25）互不吞。
+    /// expect≤1 与 None 逐字节等于关闭态；只作用于声明 region。
+    #[test]
+    fn expect_copies_tightens_dosage_ceiling_per_region() {
+        let a = rand_seq(1500, 31);
+        let mut b = a.clone();
+        mutate(&mut b, 700);
+        let mut ca = unitig(a);
+        ca.cov_mean = 7.0;
+        let mut cb = unitig(b);
+        cb.cov_mean = 8.0;
+        let p = AlleleParams {
+            coverage_peak: 15.0,
+            ..AlleleParams::default()
+        };
+        let mk = || vec![vec![dna(0, 250, 1500), dna(1, 250, 1500)]];
+
+        // 基线：二倍体门（lim=10.5）下 7/8 低于上限 → 判等位组并合并
+        let mut pls_off = mk();
+        let off = purge_alleles(&[ca.clone(), cb.clone()], &mut pls_off, &p, None, None);
+        assert_eq!(off.groups.len(), 1, "{:?}", off.stats);
+        assert_eq!(pls_off[0].len(), 1);
+
+        // expect=1 → 与基线一致
+        let mut pls_1 = mk();
+        let one = purge_alleles(
+            &[ca.clone(), cb.clone()],
+            &mut pls_1,
+            &p,
+            None,
+            Some(&[1u32]),
+        );
+        assert_eq!(one.groups.len(), 1, "{:?}", one.stats);
+        assert_eq!(pls_1[0].len(), 1);
+
+        // expect=2 → 上限 ÷2 = 5.25 < 7/8 → 不再合并（两拷贝互不吞，摆放全保）
+        let mut pls_2 = mk();
+        let two = purge_alleles(
+            &[ca.clone(), cb.clone()],
+            &mut pls_2,
+            &p,
+            None,
+            Some(&[2u32]),
+        );
+        assert!(two.groups.is_empty(), "{:?}", two.stats);
+        assert_eq!(pls_2[0].len(), 2);
+
+        // 两个 region：只声明 region 0 期望 2 份 → 仅 region 0 不合并
+        let mut pls = vec![
+            vec![dna(0, 250, 1500), dna(1, 250, 1500)],
+            vec![dna(0, 250, 1500), dna(1, 250, 1500)],
+        ];
+        let mix = purge_alleles(&[ca, cb], &mut pls, &p, None, Some(&[2u32, 1u32][..]));
+        assert_eq!(mix.groups.len(), 1, "{:?}", mix.stats);
+        assert_eq!(mix.purged[0].region, 1);
+        assert_eq!(pls[0].len(), 2, "期望 2 份的 region 不合并");
+        assert_eq!(pls[1].len(), 1, "expect=1 的 region 照旧合并");
     }
 }

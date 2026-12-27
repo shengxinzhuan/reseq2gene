@@ -113,6 +113,21 @@ fn best_two(scores: &[u64]) -> (usize, u64, u64) {
     (best_i, best, second)
 }
 
+fn classify_scores(scores: &[u64], margin: f64) -> PhaseAssign {
+    let (bi, best, second) = best_two(scores);
+    if best == 0 {
+        PhaseAssign::Unplaced
+    } else if second == 0 {
+        PhaseAssign::Owner(bi)
+    } else if best == second {
+        PhaseAssign::Ambig(AmbigReason::Tie)
+    } else if (best as f64) < margin * (second as f64) {
+        PhaseAssign::Ambig(AmbigReason::BelowMargin)
+    } else {
+        PhaseAssign::Owner(bi)
+    }
+}
+
 /// 对每条 contig 依跨画布 anchors 做互斥归属。`per_sp[si]` = 物种 si 的
 /// [`score_placements`] 结果；`n_unitigs` = 全局 unitigs 数。
 pub fn classify(
@@ -126,17 +141,77 @@ pub fn classify(
                 .iter()
                 .map(|m| m.get(&ci).map_or(0, |s| s.0))
                 .collect();
-            let (bi, best, second) = best_two(&scores);
+            classify_scores(&scores, margin)
+        })
+        .collect()
+}
+
+/// 带系谱的**单调复活**归属：先照旧做逐画布竞争；旧判 `Owner`/`Unplaced`
+/// 原样保留，只有旧判 `ambig` 时才用 lineage 做两级复活——先按系汇总
+/// anchors 做系间竞争（系间需 margin），再在获胜系内按画布竞争（系内也需
+/// margin），两级都过才升级为 `Owner`，否则保持旧 `ambig`（并保留旧原因）。
+/// 因此绝不降级旧 owner；未覆盖物种各自视为单元素系；`lineages` 为空时等价
+/// [`classify`]。
+pub fn classify_with_lineages(
+    per_sp: &[FxHashMap<usize, ContigScore>],
+    n_unitigs: usize,
+    margin: f64,
+    lineages: &[(String, Vec<usize>)],
+) -> Vec<PhaseAssign> {
+    if lineages.is_empty() {
+        return classify(per_sp, n_unitigs, margin);
+    }
+    let mut covered = vec![false; per_sp.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (_, members) in lineages {
+        let mut g: Vec<usize> = Vec::new();
+        for &si in members {
+            if si < per_sp.len() && !covered[si] {
+                covered[si] = true;
+                g.push(si);
+            }
+        }
+        if !g.is_empty() {
+            groups.push(g);
+        }
+    }
+    for (si, cov) in covered.iter().enumerate() {
+        if !cov {
+            groups.push(vec![si]);
+        }
+    }
+    (0..n_unitigs)
+        .map(|ci| {
+            let scores: Vec<u64> = per_sp
+                .iter()
+                .map(|m| m.get(&ci).map_or(0, |s| s.0))
+                .collect();
+            let base = classify_scores(&scores, margin);
+            if matches!(base, PhaseAssign::Owner(_) | PhaseAssign::Unplaced) {
+                return base;
+            }
+            // 仅 ambig 尝试 lineage 两级复活
+            let lin_scores: Vec<u64> = groups
+                .iter()
+                .map(|g| g.iter().map(|&si| scores[si]).sum())
+                .collect();
+            let (li, lbest, lsecond) = best_two(&lin_scores);
+            if lbest == 0 {
+                return base;
+            }
+            if lsecond > 0 && (lbest == lsecond || (lbest as f64) < margin * (lsecond as f64)) {
+                return base;
+            }
+            let members = &groups[li];
+            let vals: Vec<u64> = members.iter().map(|&si| scores[si]).collect();
+            let (bi, best, second) = best_two(&vals);
             if best == 0 {
-                PhaseAssign::Unplaced
-            } else if second == 0 {
-                PhaseAssign::Owner(bi)
-            } else if best == second {
-                PhaseAssign::Ambig(AmbigReason::Tie)
-            } else if (best as f64) < margin * (second as f64) {
-                PhaseAssign::Ambig(AmbigReason::BelowMargin)
+                return base;
+            }
+            if second == 0 || (best > second && (best as f64) >= margin * (second as f64)) {
+                PhaseAssign::Owner(members[bi])
             } else {
-                PhaseAssign::Owner(bi)
+                base
             }
         })
         .collect()
@@ -314,6 +389,84 @@ mod tests {
 
     fn m(pairs: &[(usize, ContigScore)]) -> FxHashMap<usize, ContigScore> {
         pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn classify_with_lineages_resolves_cross_lineage_second() {
+        // 画布 A,B 同系；C 单独一系。原 classify 看第二高 C=55 → 100/55<2
+        // margin 二义；系间汇总 {A,B}=120 vs {C}=55 ≥2，系内 100/20=5 → owner A。
+        let mut per = vec![FxHashMap::default(); 3];
+        for (si, val) in [(0usize, 100u64), (1, 20), (2, 55)] {
+            per[si].insert(0usize, (val, 100, 1));
+        }
+        let lin = vec![
+            ("L1".to_string(), vec![0usize, 1]),
+            ("L2".to_string(), vec![2usize]),
+        ];
+        assert_eq!(
+            classify(&per, 1, 2.0)[0],
+            PhaseAssign::Ambig(AmbigReason::BelowMargin)
+        );
+        assert_eq!(
+            classify_with_lineages(&per, 1, 2.0, &lin)[0],
+            PhaseAssign::Owner(0)
+        );
+    }
+
+    #[test]
+    fn classify_with_lineages_enforces_within_lineage_margin() {
+        // 系间 {A,B}=155 vs 0 无竞争；系内 A=100/B=55 仍不足 margin → ambig。
+        let mut per = vec![FxHashMap::default(); 3];
+        for (si, val) in [(0usize, 100u64), (1, 55), (2, 0)] {
+            if val > 0 {
+                per[si].insert(0usize, (val, 100, 1));
+            }
+        }
+        let lin = vec![
+            ("L1".to_string(), vec![0usize, 1]),
+            ("L2".to_string(), vec![2usize]),
+        ];
+        assert_eq!(
+            classify_with_lineages(&per, 1, 2.0, &lin)[0],
+            PhaseAssign::Ambig(AmbigReason::BelowMargin)
+        );
+    }
+
+    #[test]
+    fn classify_with_lineages_never_demotes_old_owner() {
+        // 旧逐画布 owner A (100 vs 第二 40 = 2.5 ≥2)；系汇总 {A,B}=110 vs {C,D}=80
+        // 不足 2×，但复活规则只救不降 → 仍 Owner A。
+        let mut per = vec![FxHashMap::default(); 4];
+        for (si, val) in [(0usize, 100u64), (1, 10), (2, 40), (3, 40)] {
+            per[si].insert(0usize, (val, 100, 1));
+        }
+        let lin = vec![
+            ("L1".to_string(), vec![0usize, 1]),
+            ("L2".to_string(), vec![2usize, 3]),
+        ];
+        assert_eq!(classify(&per, 1, 2.0)[0], PhaseAssign::Owner(0));
+        assert_eq!(
+            classify_with_lineages(&per, 1, 2.0, &lin)[0],
+            PhaseAssign::Owner(0)
+        );
+    }
+
+    #[test]
+    fn classify_with_lineages_keeps_base_ambig_reason_when_rescue_fails() {
+        // contig0: 旧判 BelowMargin（C100 vs A60）；系汇总 {A,B}=100 vs {C}=100 打平
+        // → 复活失败，保留旧原因/旧分类。
+        // contig1: 旧判 Tie（A=B=100）；系内画布 A/B 仍打平 → 复活失败，保留 Tie。
+        let mut per = vec![FxHashMap::default(); 3];
+        for (si, val) in [(0usize, 60u64), (1, 40), (2, 100)] {
+            per[si].insert(0usize, (val, 100, 1));
+        }
+        for slot in per.iter_mut().take(2) {
+            slot.insert(1usize, (100, 100, 1));
+        }
+        let lin = vec![("L1".to_string(), vec![0usize, 1])];
+        let a = classify_with_lineages(&per, 2, 2.0, &lin);
+        assert_eq!(a[0], PhaseAssign::Ambig(AmbigReason::BelowMargin));
+        assert_eq!(a[1], PhaseAssign::Ambig(AmbigReason::Tie));
     }
 
     #[test]

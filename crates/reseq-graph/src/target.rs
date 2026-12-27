@@ -88,6 +88,12 @@ pub struct TargetParams {
     /// 拼接受体蛋白通道；G3 起 CLI 默认 Some（关 = `--no-spliced`，产物逐字节
     /// 等于 G3 前默认路径）。None = 关闭：无 spliced_* JSON 键、无 .spliced.paf。
     pub spliced: Option<crate::spliced::SplicedParams>,
+    /// `--pan-graph-assist` 的 P1 剂量门输入：每 region 的跨画布期望拷贝数
+    /// （pan loci 跨画布最大成员数，长度 = region 数）。≥2 的 region 在等位
+    /// purge 里把覆盖上限 ÷N（每份拷贝剂量平摊；串联拷贝不再被二倍体先验
+    /// 误判为等位而合并，paralog 宁留勿删，详见 [`allele::purge_alleles`]）。
+    /// None = 现状（默认路径逐字节不变）。
+    pub expect_copies: Option<Vec<u32>>,
 }
 
 impl TargetParams {
@@ -115,6 +121,7 @@ impl TargetParams {
             polyploid: 0,
             allele_pair_budget: 0,
             spliced: None,
+            expect_copies: None,
         }
     }
 }
@@ -156,6 +163,9 @@ pub enum PlacementSource {
     PeNovel,
     /// 无参考同源：未放置但具有足够长的 ORF（全局候选）。
     Orf,
+    /// 坟场复活（`--pan-graph-assist`）：cleanup 败者经 pan 期望存在性锚回，
+    /// 只填 N、绝不覆盖直接证据（语义同 xspecies 的诚实标注家族）。
+    PanRescue,
 }
 
 impl PlacementSource {
@@ -167,6 +177,7 @@ impl PlacementSource {
             PlacementSource::Pe => "pe",
             PlacementSource::PeNovel => "pe_novel",
             PlacementSource::Orf => "orf",
+            PlacementSource::PanRescue => "panrescue",
         }
     }
 }
@@ -279,6 +290,15 @@ pub struct TargetStats {
     pub local_asm_contig_bp: u64,
     pub local_asm_positions: u64,
     pub local_asm_regions: usize,
+    // ---- pan 辅助解图（--pan-graph-assist；关闭时全 0、JSON 无痕迹）----
+    /// 本画布 pan 期望存在但 manifest 覆盖不足的问题位点数（panassist::problem_regions）
+    pub pan_problem_regions: usize,
+    /// 坟场复活写回的 PanRescue 摆放数
+    pub pan_rescue_placements: usize,
+    /// 复活实际填上的 N 碱基数
+    pub pan_rescue_bp: u64,
+    /// 被复活触及的 region 数
+    pub pan_rescue_regions: usize,
 }
 
 /// target 段内部分阶段耗时（秒）。计时常采集（开销 ns 级），但 banner 由
@@ -427,6 +447,155 @@ pub fn parse_gff(path: &Path) -> Result<Vec<Gene>, CommonError> {
     ))
 }
 
+/// 每个基因的注释块（外显子 / CDS，绝对参考坐标，升序）。
+/// `exons` 无 exon 行时存 CDS 块；`cds` 供 xspecies 的 ORF 门使用（可空）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GeneParts {
+    pub exons: Vec<(i64, i64)>,
+    pub cds: Vec<(i64, i64)>,
+}
+
+/// 解析 GFF3/GTF 的每基因外显子/CDS 块（xspecies 逐外显子投影 + ORF 门用）。
+/// 多转录本按 (CDS 总长, 外显子总长) 取最长者；同分按转录本 ID 稳定选取。
+pub fn parse_gene_parts(path: &Path) -> Result<HashMap<String, GeneParts>, CommonError> {
+    use std::io::Read;
+    let mut text = String::new();
+    open_maybe_gz(path)?.read_to_string(&mut text)?;
+    let name_of = |attrs: &HashMap<String, String>| -> Option<String> {
+        attrs
+            .get("Name")
+            .or_else(|| attrs.get("gene_name"))
+            .or_else(|| attrs.get("gene"))
+            .or_else(|| attrs.get("ID"))
+            .or_else(|| attrs.get("gene_id"))
+            .cloned()
+            .map(|s| s.replace(char::is_whitespace, "_"))
+    };
+    // 第一遍：gene 行（ID/gene_id → 解析后的基因名）与 mRNA/transcript 行（tx → 父基因 ID）
+    let mut gene_name: HashMap<String, String> = HashMap::new();
+    let mut tx_parent: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 9 {
+            continue;
+        }
+        let ty = f[2];
+        if ty != "gene" && ty != "mRNA" && ty != "transcript" {
+            continue;
+        }
+        let attrs = parse_attrs(f[8]);
+        if ty == "gene" {
+            let id = attrs
+                .get("ID")
+                .or_else(|| attrs.get("gene_id"))
+                .cloned()
+                .unwrap_or_default();
+            if !id.is_empty() {
+                let nm = name_of(&attrs).unwrap_or_else(|| id.clone());
+                gene_name.insert(id.clone(), nm.clone());
+                if let Some(gid) = attrs.get("gene_id") {
+                    gene_name.entry(gid.clone()).or_insert(nm);
+                }
+            }
+        } else {
+            let tid = attrs
+                .get("ID")
+                .or_else(|| attrs.get("transcript_id"))
+                .cloned();
+            let par = attrs
+                .get("Parent")
+                .or_else(|| attrs.get("gene_id"))
+                .cloned();
+            if let (Some(t), Some(p)) = (tid, par) {
+                tx_parent.push((t, p));
+            }
+        }
+    }
+    let mut tx_gene: HashMap<String, String> = HashMap::new();
+    for (t, p) in tx_parent {
+        let g = gene_name.get(&p).cloned().unwrap_or(p);
+        tx_gene.insert(t, g);
+    }
+    #[derive(Default)]
+    struct Tmp {
+        exons: Vec<(i64, i64)>,
+        cds: Vec<(i64, i64)>,
+    }
+    // 第二遍：exon / CDS 行 → 归属到 (基因名, 转录本 ID)
+    let mut by_tx: HashMap<(String, String), Tmp> = HashMap::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 9 || (f[2] != "exon" && f[2] != "CDS") {
+            continue;
+        }
+        let start1: i64 = f[3].parse().unwrap_or(0);
+        let end: i64 = f[4].parse().unwrap_or(0);
+        if start1 <= 0 || end < start1 {
+            continue;
+        }
+        let (start, end) = (start1 - 1, end.max(start1));
+        let attrs = parse_attrs(f[8]);
+        let tid = attrs
+            .get("Parent")
+            .or_else(|| attrs.get("transcript_id"))
+            .cloned()
+            .unwrap_or_default();
+        let gene = if let Some(g) = tx_gene.get(&tid) {
+            g.clone()
+        } else if let Some(gid) = attrs.get("gene_id") {
+            gene_name.get(gid).cloned().unwrap_or_else(|| gid.clone())
+        } else if let Some(par) = attrs.get("Parent") {
+            gene_name.get(par).cloned().unwrap_or_else(|| par.clone())
+        } else {
+            continue;
+        };
+        let e = by_tx.entry((gene, tid)).or_default();
+        if f[2] == "exon" {
+            e.exons.push((start, end));
+        } else {
+            e.cds.push((start, end));
+        }
+    }
+    let mut grouped: HashMap<String, Vec<(String, Tmp)>> = HashMap::new();
+    for ((gene, tid), tp) in by_tx {
+        grouped.entry(gene).or_default().push((tid, tp));
+    }
+    let mut out: HashMap<String, GeneParts> = HashMap::new();
+    for (gene, mut list) in grouped {
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut best = 0usize;
+        let mut best_key = (0u64, 0u64);
+        for (i, (_, tp)) in list.iter().enumerate() {
+            let cds_len: u64 = tp.cds.iter().map(|&(s, e)| (e - s).max(0) as u64).sum();
+            let ex_len: u64 = tp.exons.iter().map(|&(s, e)| (e - s).max(0) as u64).sum();
+            if i == 0 || (cds_len, ex_len) > best_key {
+                best = i;
+                best_key = (cds_len, ex_len);
+            }
+        }
+        let tp = &list[best].1;
+        let mut exons = tp.exons.clone();
+        exons.sort_unstable();
+        exons.dedup();
+        let mut cds = tp.cds.clone();
+        cds.sort_unstable();
+        cds.dedup();
+        if exons.is_empty() {
+            exons = cds.clone();
+        }
+        if !exons.is_empty() {
+            out.insert(gene, GeneParts { exons, cds });
+        }
+    }
+    Ok(out)
+}
+
 /// GFF 基因 → 扩展 flank 并合并重叠区间。
 pub fn build_regions(genes: &[Gene], refs: &[RefRecord], flank: i64) -> (Vec<RegionDef>, usize) {
     let mut idx_of: HashMap<&str, usize> = HashMap::new();
@@ -535,6 +704,11 @@ pub struct DupAnnotation {
     /// 从同 pan-locus **其它物种**成员画布借来的碱基数。跨物种借来的碱基带分歧，
     /// manifest `dup_share=xspecies` 如实标注；种内堆回（`copied`）永远优先。
     pub xfilled: FxHashMap<(usize, String), u64>,
+    /// `xspecies_backfill` 填过的 region 内坐标（region idx → 坐标表，写入序）。
+    /// 供伪染色体写出（`write_pseudo`）把 xspecies 借来的碱基同步进 pseudo：
+    /// 无 `--fill-gaps` / `--local-assemble` 时这是 `r.seq` 与 pseudo 的唯一
+    /// 同步点；非 pan 跑法该表为空 → 伪染色体输出逐字节不变。
+    pub xfill_pos: FxHashMap<usize, Vec<usize>>,
     pub merge: DupMergeStats,
     /// 组内成员在注释/参考里定位不到 region 的个数（名称不符或 seqid 不符）
     pub unresolved_members: usize,
@@ -919,11 +1093,218 @@ pub fn gang_backfill(res: &mut TargetResult) -> DupBackfillStats {
     st
 }
 
+/// xspecies 供体→受体的位点映射（区域局部坐标）：只取受体为 N、供体非 N 的位点。
+/// 供受体注释同链且外显子块数相同 → 按转录 5'→3' 配对、**每块独立 5' 锚定**
+/// 平移（块间重置，避免不同参考注释内含子长度差累计错位）；否则退回旧版整
+/// 基因体 5' 线性平移。返回 (受体 region 内坐标, 供体碱基)。
+#[allow(clippy::too_many_arguments)]
+fn xspecies_map_gene(
+    dseq: &[u8],
+    d_org: i64,
+    dg: &Gene,
+    dblocks: Option<&[(i64, i64)]>,
+    tseq: &[u8],
+    t_org: i64,
+    rg: &Gene,
+    tblocks: Option<&[(i64, i64)]>,
+) -> Vec<(usize, u8)> {
+    let (d_len, t_len) = (dseq.len(), tseq.len());
+    let coord = |five: i64, strand: char, k: i64| -> i64 {
+        if strand == '-' {
+            five - 1 - k
+        } else {
+            five + k
+        }
+    };
+    let mut out: Vec<(usize, u8)> = Vec::new();
+    let exon_aware = dg.strand == rg.strand
+        && dblocks.is_some_and(|b| !b.is_empty())
+        && tblocks.is_some_and(|b| !b.is_empty())
+        && dblocks.map(|b| b.len()) == tblocks.map(|b| b.len());
+    if exon_aware {
+        let db = dblocks.unwrap();
+        let tb = tblocks.unwrap();
+        // db/tb 均升序；'-' 链按转录 5'→3' 逆序配对
+        let mut order: Vec<usize> = (0..db.len()).collect();
+        if dg.strand == '-' {
+            order.reverse();
+        }
+        for &k in &order {
+            let (ds, de) = db[k];
+            let (ts, te) = tb[k];
+            let n = (de - ds).max(0).min((te - ts).max(0));
+            for j in 0..n {
+                let src = coord(if dg.strand == '-' { de } else { ds }, dg.strand, j) - d_org;
+                let dst = coord(if rg.strand == '-' { te } else { ts }, rg.strand, j) - t_org;
+                if src < 0 || dst < 0 || src as usize >= d_len || dst as usize >= t_len {
+                    continue;
+                }
+                let base = dseq[src as usize];
+                if base == b'N' || tseq[dst as usize] != b'N' {
+                    continue;
+                }
+                out.push((dst as usize, base));
+            }
+        }
+        // 内含子块：转录序相邻外显子对 → 基因组内含子区间；5' 半段按 5' 端
+        // 锚定、3' 半段按 3' 端锚定（两端 spliced dinucleotide 对齐；长度差
+        // 时中点切换，避免堆叠冲突），只填 N。
+        for w in 0..order.len().saturating_sub(1) {
+            let (a, b) = (order[w], order[w + 1]);
+            let dlo = db[a].1.min(db[b].1);
+            let dhi = db[a].0.max(db[b].0);
+            let tlo = tb[a].1.min(tb[b].1);
+            let thi = tb[a].0.max(tb[b].0);
+            let (dl, tl) = (dhi - dlo, thi - tlo);
+            if dl <= 0 || tl <= 0 {
+                continue;
+            }
+            for j in 0..tl {
+                let k_opt = if j < tl / 2 {
+                    (j < dl).then_some(j)
+                } else {
+                    let from_end = tl - 1 - j;
+                    (from_end < dl).then_some(dl - 1 - from_end)
+                };
+                let Some(k) = k_opt else { continue };
+                let src = coord(if dg.strand == '-' { dhi } else { dlo }, dg.strand, k) - d_org;
+                let dst = coord(if rg.strand == '-' { thi } else { tlo }, rg.strand, j) - t_org;
+                if src < 0 || dst < 0 || src as usize >= d_len || dst as usize >= t_len {
+                    continue;
+                }
+                let base = dseq[src as usize];
+                if base == b'N' || tseq[dst as usize] != b'N' {
+                    continue;
+                }
+                out.push((dst as usize, base));
+            }
+        }
+        return out;
+    }
+    let d5 = if dg.strand == '-' { dg.end } else { dg.start };
+    let t5 = if rg.strand == '-' { rg.end } else { rg.start };
+    let pbody = (dg.end - dg.start).max(1) as usize;
+    let blen = (rg.end - rg.start).max(0) as usize;
+    for k in 0..blen.min(pbody) {
+        let src = coord(d5, dg.strand, k as i64) - d_org;
+        let dst = coord(t5, rg.strand, k as i64) - t_org;
+        if src < 0 || dst < 0 || src as usize >= d_len || dst as usize >= t_len {
+            continue;
+        }
+        let base = dseq[src as usize];
+        if base == b'N' || tseq[dst as usize] != b'N' {
+            continue;
+        }
+        out.push((dst as usize, base));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrfClass {
+    Intact,
+    NoStop,
+    NoStart,
+    HasN,
+    Not3,
+    InternalStop,
+}
+
+fn is_stop_codon(c: &[u8]) -> bool {
+    if c.len() < 3 {
+        return false;
+    }
+    let b = [
+        c[0].to_ascii_uppercase(),
+        c[1].to_ascii_uppercase(),
+        c[2].to_ascii_uppercase(),
+    ];
+    matches!(&b, b"TAA" | b"TAG" | b"TGA")
+}
+
+fn orf_class(cds: &[u8]) -> (OrfClass, usize) {
+    let n = cds
+        .iter()
+        .filter(|&&b| !matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T'))
+        .count();
+    if n > 0 {
+        return (OrfClass::HasN, n);
+    }
+    if !cds.len().is_multiple_of(3) {
+        return (OrfClass::Not3, 0);
+    }
+    let mut internal = 0usize;
+    if cds.len() >= 6 {
+        for i in (3..cds.len() - 3).step_by(3) {
+            if is_stop_codon(&cds[i..i + 3]) {
+                internal += 1;
+            }
+        }
+    }
+    if internal > 0 {
+        return (OrfClass::InternalStop, internal);
+    }
+    let start = cds.len() >= 3 && cds[..3].eq_ignore_ascii_case(b"ATG");
+    let tail = cds.len() >= 3 && is_stop_codon(&cds[cds.len() - 3..]);
+    if !start {
+        return (OrfClass::NoStart, 0);
+    }
+    if !tail {
+        return (OrfClass::NoStop, 0);
+    }
+    (OrfClass::Intact, 0)
+}
+
+fn orf_rank(c: OrfClass) -> i32 {
+    match c {
+        OrfClass::Intact => 5,
+        OrfClass::NoStop => 4,
+        OrfClass::NoStart => 3,
+        OrfClass::HasN => 2,
+        OrfClass::Not3 => 1,
+        OrfClass::InternalStop => 0,
+    }
+}
+
+/// 从 region 共识 + 候选覆盖碱基按 CDS 块（升序基因组坐标）拼出转录方向 CDS。
+fn region_cds_seq(
+    r: &TargetRegion,
+    blocks: &[(i64, i64)],
+    strand: char,
+    overrides: Option<&FxHashMap<usize, u8>>,
+) -> Vec<u8> {
+    let origin = r.def.start;
+    let mut sorted: Vec<(i64, i64)> = blocks.to_vec();
+    sorted.sort_unstable();
+    let mut seq: Vec<u8> = Vec::new();
+    for (s, e) in sorted {
+        let a = (s - origin).max(0).min(r.seq.len() as i64) as usize;
+        let b = (e - origin).max(0).min(r.seq.len() as i64) as usize;
+        for idx in a..b {
+            let base = overrides
+                .and_then(|m| m.get(&idx).copied())
+                .unwrap_or(r.seq[idx]);
+            seq.push(base.to_ascii_uppercase());
+        }
+    }
+    if strand == '-' {
+        revcomp_seq(&seq)
+    } else {
+        seq
+    }
+}
+
 /// 跨物种堆回（pangenome 模式第三段回填，见 assembly --species）：某成员在本
 /// 物种画布上覆盖不足（< max(100, 体长/2)，即种内堆回也没能救回来）时，在同
-/// pan-locus 的**其它物种**成员里选覆盖最高者为 xproxy，按其 5' 锚定、
-/// strand-aware 地平移，把画布碱基 **只填 N** 地移植进本成员画布。借来的碱基
-/// 带物种间分歧——manifest `dup_share=xspecies` 显式标注，绝不冒充直接证据。
+/// pan-locus 的**其它物种**成员里选供体，按其 5' 锚定、strand-aware 地平移，
+/// 把画布碱基 **只填 N** 地移植进本成员画布。借来的碱基带物种间分歧——
+/// manifest `dup_share=xspecies` 显式标注，绝不冒充直接证据。
+///
+/// 供体选择不只看覆盖：若两端注释均有外显子/CDS 块，按**逐外显子**投影
+/// （块间独立重置，消除内含子长度差累计错位），内含子块按 5' / 3' 两端各
+/// 锚定一半（对齐 splice 位点）；并以受体 CDS 的 ORF 质量（`orf_class`）
+/// 择优，ORF 门拒绝「新引入内部终止」的供体（宁留 N）。无注释块信息或
+/// 外显子数不等时退回旧版整基因体 5' 线性平移。
 ///
 /// `loci` 为按 locus 数字序、成员按 (物种索引, 基因名) 全序的分组（用
 /// `panloci::group_for_backfill` 构造，保证确定性）；基因名在某物种定位不到
@@ -931,6 +1312,16 @@ pub fn gang_backfill(res: &mut TargetResult) -> DupBackfillStats {
 pub fn xspecies_backfill(
     targets: &mut [TargetResult],
     loci: &[(String, Vec<(usize, String)>)],
+) -> Vec<XBackfillStats> {
+    xspecies_backfill_with_parts(targets, loci, &[])
+}
+
+/// `xspecies_backfill` 的带注释块版本（`gene_parts[sp]` = 该画布的
+/// gene name → 外显子/CDS 块；空表/缺项 = 该基因退回旧线性映射）。
+pub fn xspecies_backfill_with_parts(
+    targets: &mut [TargetResult],
+    loci: &[(String, Vec<(usize, String)>)],
+    gene_parts: &[HashMap<String, GeneParts>],
 ) -> Vec<XBackfillStats> {
     let mut sts = vec![XBackfillStats::default(); targets.len()];
     let mut touched_sp = vec![false; targets.len()];
@@ -945,13 +1336,6 @@ pub fn xspecies_backfill(
         }
         idx.push(m);
     }
-    let coord = |five: i64, strand: char, k: i64| -> i64 {
-        if strand == '-' {
-            five - 1 - k
-        } else {
-            five + k
-        }
-    };
     let cov_of = |r: &TargetRegion, g: &Gene| -> usize {
         let len = r.seq.len();
         let a = (g.start - r.def.start).max(0).min(len as i64) as usize;
@@ -978,52 +1362,133 @@ pub fn xspecies_backfill(
             if cov >= 100.max(body / 2) {
                 continue; // 直接证据足够：不借
             }
-            let mut best: Option<(usize, usize, usize, usize)> = None; // (sp, ri, gi, cov)
+            // 受体基因的注释块与当前 ORF 状态（无 CDS 注释时退回旧行为）
+            let (rname, rstrand, rblocks, rcds, before_orf, rcds_rel) = {
+                let rt = &targets[sp].regions[ri];
+                let rg = &rt.def.genes[gi];
+                let rp = gene_parts.get(sp).and_then(|m| m.get(rg.name.as_str()));
+                let rblocks: Option<Vec<(i64, i64)>> = rp.and_then(|p| {
+                    let b = if p.exons.is_empty() { &p.cds } else { &p.exons };
+                    if b.is_empty() {
+                        None
+                    } else {
+                        Some(b.clone())
+                    }
+                });
+                let rcds: Option<Vec<(i64, i64)>> = rp.and_then(|p| {
+                    if p.cds.is_empty() {
+                        None
+                    } else {
+                        Some(p.cds.clone())
+                    }
+                });
+                let before = rcds.as_ref().map(|cds| {
+                    let seq = region_cds_seq(rt, cds, rg.strand, None);
+                    orf_class(&seq)
+                });
+                let rcds_rel: Vec<(usize, usize)> = rcds
+                    .as_ref()
+                    .map(|cds| {
+                        let org = rt.def.start;
+                        let len = rt.seq.len() as i64;
+                        let mut v: Vec<(usize, usize)> = cds
+                            .iter()
+                            .filter_map(|&(s, e)| {
+                                let a = (s - org).max(0).min(len) as usize;
+                                let b = (e - org).max(0).min(len) as usize;
+                                (a < b).then_some((a, b))
+                            })
+                            .collect();
+                        v.sort_unstable();
+                        v
+                    })
+                    .unwrap_or_default();
+                (rg.name.clone(), rg.strand, rblocks, rcds, before, rcds_rel)
+            };
+            // 供体候选评估：逐供体算填充结果 + ORF 质量；ORF 门拒绝新引入
+            // 内部终止的供体（宁留 N）；同质量取覆盖最高、再按成员序。
+            // 若全部供体被 ORF 门拒绝，回退为只填非 CDS 位点（UTR/内含子），
+            // 保持 CDS 原样（不引入终止），同时回收基因体覆盖增益。
+            type PickKey = (i32, i32, i64);
+            let mut best: Option<(PickKey, Vec<(usize, u8)>)> = None;
+            let mut fallback: Option<(i64, Vec<(usize, u8)>)> = None;
             for &(dsp, dri, dgi, dcov, dbody) in &es {
                 if dsp == sp || dcov < 100.max(dbody / 2) {
                     continue;
                 }
-                match best {
-                    None => best = Some((dsp, dri, dgi, dcov)),
-                    Some(b) if dcov > b.3 => best = Some((dsp, dri, dgi, dcov)),
-                    _ => {}
+                let dsts = {
+                    let dr = &targets[dsp].regions[dri];
+                    let rt = &targets[sp].regions[ri];
+                    let dg = &dr.def.genes[dgi];
+                    let rg = &rt.def.genes[gi];
+                    let dblocks = gene_parts
+                        .get(dsp)
+                        .and_then(|m| m.get(dg.name.as_str()))
+                        .and_then(|p| {
+                            let b = if p.exons.is_empty() { &p.cds } else { &p.exons };
+                            if b.is_empty() {
+                                None
+                            } else {
+                                Some(b.as_slice())
+                            }
+                        });
+                    xspecies_map_gene(
+                        dr.seq.as_slice(),
+                        dr.def.start,
+                        dg,
+                        dblocks,
+                        rt.seq.as_slice(),
+                        rt.def.start,
+                        rg,
+                        rblocks.as_deref(),
+                    )
+                };
+                if dsts.is_empty() {
+                    continue;
+                }
+                let key: (i32, i32, i64) = match (rcds.as_deref(), before_orf) {
+                    (Some(cds), Some((bcls, _))) => {
+                        let ov: FxHashMap<usize, u8> = dsts.iter().copied().collect();
+                        let rt = &targets[sp].regions[ri];
+                        let seq = region_cds_seq(rt, cds, rstrand, Some(&ov));
+                        let (acls, an) = orf_class(&seq);
+                        if acls == OrfClass::InternalStop && bcls != OrfClass::InternalStop {
+                            if fallback.as_ref().is_none_or(|(c, _)| dcov as i64 > *c) {
+                                fallback = Some((dcov as i64, dsts));
+                            }
+                            continue; // ORF 门：宁留 N 不引入内部终止
+                        }
+                        (1 + orf_rank(acls), -(an as i32), dcov as i64)
+                    }
+                    _ => (0, 0, dcov as i64),
+                };
+                let better = match &best {
+                    None => true,
+                    Some((bk, _)) => key > *bk,
+                };
+                if better {
+                    best = Some((key, dsts));
                 }
             }
-            let Some((d_sp, d_ri, d_gi, _)) = best else { continue };
-            // 读段：全部所需数据落为值，结束对画布的借用后再写
-            let (rname, dsts, copied) = {
-                let dr = &targets[d_sp].regions[d_ri];
-                let rt = &targets[sp].regions[ri];
-                let (dg, rg) = (&dr.def.genes[d_gi], &rt.def.genes[gi]);
-                let (d_org, d_len, t_org, t_len) =
-                    (dr.def.start, dr.seq.len(), rt.def.start, rt.seq.len());
-                let d5 = if dg.strand == '-' { dg.end } else { dg.start };
-                let t5 = if rg.strand == '-' { rg.end } else { rg.start };
-                let pbody = (dg.end - dg.start).max(1) as usize;
-                let blen = (rg.end - rg.start).max(0) as usize;
-                let mut dsts: Vec<(usize, u8)> = Vec::new();
-                for k in 0..blen.min(pbody) {
-                    let src = coord(d5, dg.strand, k as i64) - d_org;
-                    let dst = coord(t5, rg.strand, k as i64) - t_org;
-                    if src < 0 || dst < 0 || src as usize >= d_len || dst as usize >= t_len {
+            let dsts = match best {
+                Some((_, d)) => d,
+                None => {
+                    let Some((_, fb)) = fallback else { continue };
+                    let filtered: Vec<(usize, u8)> = fb
+                        .into_iter()
+                        .filter(|&(d, _)| !rcds_rel.iter().any(|&(a, b)| d >= a && d < b))
+                        .collect();
+                    if filtered.is_empty() {
                         continue;
                     }
-                    let base = dr.seq[src as usize];
-                    if base == b'N' || rt.seq[dst as usize] != b'N' {
-                        continue; // 无共识可借 / 该位已有直接证据
-                    }
-                    dsts.push((dst as usize, base));
+                    filtered
                 }
-                let copied = dsts.len() as u64;
-                (rg.name.clone(), dsts, copied)
             };
-            if copied == 0 {
-                continue;
-            }
-            // 写段
+            let copied = dsts.len() as u64;
+            let xpos: Vec<usize> = dsts.iter().map(|&(d, _)| d).collect();
             {
                 let rmut = &mut targets[sp].regions[ri];
-                for (d, base) in dsts {
+                for &(d, base) in &dsts {
                     rmut.seq[d] = base;
                 }
                 rmut.covered = rmut.seq.iter().filter(|&&b| b != b'N').count() as u64;
@@ -1034,13 +1499,12 @@ pub fn xspecies_backfill(
             st.regions_touched += 1;
             touched_sp[sp] = true;
             let nreg = targets[sp].regions.len();
-            let ann = targets[sp]
-                .dup
-                .get_or_insert_with(|| DupAnnotation {
-                    gang_of_region: vec![Vec::new(); nreg],
-                    ..DupAnnotation::default()
-                });
+            let ann = targets[sp].dup.get_or_insert_with(|| DupAnnotation {
+                gang_of_region: vec![Vec::new(); nreg],
+                ..DupAnnotation::default()
+            });
             ann.xfilled.insert((ri, rname.clone()), copied);
+            ann.xfill_pos.entry(ri).or_default().extend(xpos);
             ann.member.insert((ri, rname.clone()));
             let gangs = &mut ann.gang_of_region[ri];
             if !gangs.iter().any(|v| v == lid) {
@@ -1134,6 +1598,164 @@ pub fn dup_dosage(res: &mut TargetResult, contigs: &[Unitig]) {
             ann.dosage.insert(key, d);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// pan-graph-assist：坟场复活（延迟裁决执行层）
+// ---------------------------------------------------------------------------
+
+/// `--pan-graph-assist` 待复活候选：坟场账本下标 + 扩展 contig 下标。
+#[derive(Debug, Clone, Copy)]
+pub struct RescueItem {
+    pub ledger_idx: usize,
+    pub contig: usize,
+}
+
+/// 一条通过校验并回写的复活。
+#[derive(Debug, Clone)]
+pub struct RescueHit {
+    pub ledger_idx: usize,
+    pub contig: usize,
+    pub region: usize,
+    pub start: i64,
+    pub flip: bool,
+    pub anchors: usize,
+    /// 本摆放实际填补的 N 碱基数（region.seq 内）。
+    pub painted_bp: u64,
+    /// 首个被改善（此前非 full、covered 增加）的基因名及其此前 status。
+    pub gene: String,
+    pub status_before: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PanAssistMerge {
+    /// `place_contig` 锚定命中数（含未通过"改善非 full 基因"校验者）
+    pub anchored: usize,
+    pub hits: Vec<RescueHit>,
+    pub painted_bp: u64,
+}
+
+/// pan 辅助解图执行层（延迟裁决）：把坟场候选 contig 锚回**问题位点**。
+///
+/// 对 `problem_regions` 子集建 [`TargetIndex`]（与 DNA 主通道同一 `seed_k` /
+/// `min_anchors` / 2× 支配规则），每个 `items` 候选调用 `place_contig`：命中
+/// 即把 `TargetPlacement{source: PanRescue}` 追加进 `region.placements` 并用
+/// `paint_placement` 只填 region 共识序列（`r.seq`）的 N 位（与 xspecies
+/// 同"只填 N"语义；已有碱基不动）。回写前要求该摆放真实提高至少一个此前
+/// 非 full 基因体的 covered（否则回滚、不登记）：复活只为位点存在性，不为
+/// 填侧翼。`contigs` 必须对 `items[*].contig` 可达（调用方在扩展 contig
+/// 表：原 contig 序 + 坟场账本序）。
+pub fn panassist_merge(
+    res: &mut TargetResult,
+    refs: &[RefRecord],
+    problem_regions: &[usize],
+    items: &[RescueItem],
+    contigs: &[Unitig],
+    p: &TargetParams,
+) -> PanAssistMerge {
+    let mut out = PanAssistMerge::default();
+    if problem_regions.is_empty() || items.is_empty() {
+        return out;
+    }
+    let defs: Vec<RegionDef> = problem_regions
+        .iter()
+        .map(|&ri| res.regions[ri].def.clone())
+        .collect();
+    let idx = TargetIndex::build(refs, &defs, p.seed_k);
+    // 逐基因覆盖（与 write_gene_manifest 同口径：clamp 到 region 长度）
+    let gene_covers = |r: &TargetRegion| -> Vec<(u64, u64)> {
+        r.def
+            .genes
+            .iter()
+            .map(|g| {
+                let a = (g.start - r.def.start).max(0).min(r.seq.len() as i64) as usize;
+                let b = (g.end - r.def.start).max(0).min(r.seq.len() as i64) as usize;
+                let cov = if b > a {
+                    r.seq[a..b].iter().filter(|&&c| c != b'N').count() as u64
+                } else {
+                    0
+                };
+                (cov, (b - a).max(1) as u64)
+            })
+            .collect()
+    };
+    let mut newly_touched = 0usize;
+    let mut touched_regions: FxHashSet<usize> = FxHashSet::default();
+    for it in items {
+        let Some(u) = contigs.get(it.contig) else {
+            continue;
+        };
+        let Some((rl, start, flip, anchors)) = idx.place_contig(&u.seq, &defs, p) else {
+            continue;
+        };
+        out.anchored += 1;
+        let ri = problem_regions[rl];
+        let r = &mut res.regions[ri];
+        let before = gene_covers(r);
+        let saved = r.seq.clone();
+        let pl = TargetPlacement {
+            qstart: 0,
+            contig: it.contig,
+            start,
+            len: u.seq.len(),
+            flip,
+            anchors,
+            source: PlacementSource::PanRescue,
+        };
+        let rlen = r.seq.len() as i64;
+        paint_placement(&mut r.seq, 0, 0, rlen, &pl, u);
+        let after = gene_covers(r);
+        let mut improved: Option<(usize, &'static str)> = None;
+        for (gi, &(cov_b, len)) in before.iter().enumerate() {
+            let st = crate::panassist::manifest_status(cov_b, len);
+            if st != "full" && after[gi].0 > cov_b {
+                improved = Some((gi, st));
+                break;
+            }
+        }
+        let Some((gi, st)) = improved else {
+            // 没填上位点基因体的 N → 回滚（不追加摆放、不计数）
+            r.seq = saved;
+            continue;
+        };
+        let new_cov = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
+        let painted = new_cov.saturating_sub(r.covered);
+        let was_empty = r.placements.is_empty();
+        r.covered = new_cov;
+        let gene = r.def.genes[gi].name.clone();
+        r.placements.push(pl);
+        if was_empty {
+            newly_touched += 1;
+        }
+        touched_regions.insert(ri);
+        out.hits.push(RescueHit {
+            ledger_idx: it.ledger_idx,
+            contig: it.contig,
+            region: ri,
+            start,
+            flip,
+            anchors,
+            painted_bp: painted,
+            gene,
+            status_before: st,
+        });
+        out.painted_bp += painted;
+    }
+    if !out.hits.is_empty() {
+        res.stats.placements += out.hits.len();
+        res.stats.covered_bp = res.regions.iter().map(|r| r.covered).sum();
+        res.stats.regions_with_contigs += newly_touched;
+        res.stats.missing_regions = res
+            .stats
+            .num_regions
+            .saturating_sub(res.stats.regions_with_contigs);
+        let new_contigs: FxHashSet<usize> = out.hits.iter().map(|h| h.contig).collect();
+        res.stats.contigs_placed += new_contigs.len();
+        res.stats.pan_rescue_placements += out.hits.len();
+        res.stats.pan_rescue_bp += out.painted_bp;
+        res.stats.pan_rescue_regions += touched_regions.len();
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1874,6 +2496,11 @@ pub fn extract_targets_with_links(
             }
             None => (Vec::new(), Vec::new()),
         };
+    // P1 剂量门：仅在长度与 region 数一致时生效（防御性，误配=关闭）。
+    let expect_copies = p
+        .expect_copies
+        .as_deref()
+        .filter(|ec| ec.len() == placements.len());
     let purge = allele::purge_alleles(
         contigs,
         &mut placements,
@@ -1890,6 +2517,7 @@ pub fn extract_targets_with_links(
             pair_budget: p.allele_pair_budget,
         },
         dup.as_ref().map(|_| &gang_slices[..]),
+        expect_copies,
     );
     if let Some(ann) = dup.as_mut() {
         ann.purge_exempt = purge.stats.gang_exempt_pairs;
@@ -2727,6 +3355,7 @@ pub fn write_gene_manifest(
             let mut has_prot = false;
             let mut has_spliced = false;
             let mut has_pe = false;
+            let mut has_pr = false;
             for pl in &r.placements {
                 let ps = pl.start.max(a as i64);
                 let pe = (pl.start + pl.len as i64).min(b as i64);
@@ -2738,6 +3367,7 @@ pub fn write_gene_manifest(
                         PlacementSource::Spliced => has_spliced = true,
                         PlacementSource::Pe | PlacementSource::PeNovel => has_pe = true,
                         PlacementSource::Orf => {}
+                        PlacementSource::PanRescue => has_pr = true,
                     }
                 }
             }
@@ -2753,6 +3383,9 @@ pub fn write_gene_manifest(
             }
             if has_pe {
                 sources.push("pe");
+            }
+            if has_pr {
+                sources.push("panrescue");
             }
             let mut src = sources.join(",");
             if src.is_empty() {
@@ -2893,6 +3526,7 @@ fn source_rank(s: PlacementSource) -> u8 {
         PlacementSource::Pe => 3,
         PlacementSource::PeNovel => 4,
         PlacementSource::Orf => 5,
+        PlacementSource::PanRescue => 6,
     }
 }
 
@@ -2956,6 +3590,38 @@ fn fill_pseudo_from_region(seq: &mut [u8], origin: i64, lo: i64, hi: i64, r: &Ta
     }
 }
 
+/// 只把 xspecies 借来的碱基（`DupAnnotation::xfill_pos` 记录的坐标）同步进
+/// 伪染色体（只填 N）。未开 `--fill-gaps` / `--local-assemble` 时 region.seq
+/// 里的 xspecies 填充不会经过 `fill_pseudo_from_region`，此函数补上这一步；
+/// 非 pan 跑法坐标表为空，不改变任何输出（第二套等位 pseudo 不调用）。
+fn fill_pseudo_xspecies(
+    seq: &mut [u8],
+    origin: i64,
+    lo: i64,
+    hi: i64,
+    r: &TargetRegion,
+    dup: Option<&DupAnnotation>,
+    ri: usize,
+) {
+    let Some(ann) = dup else { return };
+    let Some(pos) = ann.xfill_pos.get(&ri) else {
+        return;
+    };
+    for &i in pos {
+        let b = r.seq[i];
+        if b == b'N' {
+            continue;
+        }
+        let p = origin + i as i64;
+        if p < lo || p >= hi {
+            continue;
+        }
+        if seq[p as usize] == b'N' {
+            seq[p as usize] = b;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_pseudo_features(
     w: &mut impl Write,
@@ -2968,6 +3634,7 @@ fn emit_pseudo_features(
     lo: i64,
     hi: i64,
     pls: &[&TargetPlacement],
+    dup: Option<&DupAnnotation>,
     used_ids: &mut FxHashMap<String, usize>,
     stats: &mut PseudoStats,
 ) -> std::io::Result<()> {
@@ -3051,9 +3718,18 @@ fn emit_pseudo_features(
         } else {
             format!("{}_{}", base_id, *cnt)
         };
+        let xsp_bp = dup
+            .and_then(|d| d.xfilled.get(&(region_idx, g.name.clone())))
+            .copied()
+            .unwrap_or(0);
+        let xsp_attr = if xsp_bp > 0 {
+            format!(";xspecies_bp={xsp_bp}")
+        } else {
+            String::new()
+        };
         writeln!(
             w,
-            "{}\treseq\tgene\t{}\t{}\t.\t{}\t.\tID={};Name={};ref={}:{}-{};region=TARGET_{};gene_len={};extracted={};covered_frac={:.3};ident={:.4};status={}",
+            "{}\treseq\tgene\t{}\t{}\t.\t{}\t.\tID={};Name={};ref={}:{}-{};region=TARGET_{};gene_len={};extracted={};covered_frac={:.3};ident={:.4};status={}{}",
             pseudo_name,
             a0 + 1,
             a1,
@@ -3072,7 +3748,8 @@ fn emit_pseudo_features(
             covered,
             frac,
             ident,
-            status
+            status,
+            xsp_attr
         )?;
         stats.genes += 1;
         match status {
@@ -3099,6 +3776,12 @@ pub fn write_pseudo(
         .iter()
         .map(|r| r.placements.iter().collect())
         .collect();
+    let fill_regions = res.stats.gap_fill || res.stats.local_asm;
+    // pan 模式：xspecies 借来的碱基只填 N，未开 fill-gaps/local-assemble 时
+    // 不经 fill_pseudo_from_region；这里显式同步进 pseudo，使 regions/genes/
+    // manifest/pseudo 四套输出一致。非 pan 或未发生 xspecies 填充时为空表，
+    // 输出与旧行为逐字节相同。
+    let fill_xspecies = !fill_regions && res.dup.as_ref().is_some_and(|d| !d.xfill_pos.is_empty());
     write_pseudo_plan(
         fa_path,
         gff_path,
@@ -3109,7 +3792,8 @@ pub fn write_pseudo(
         pad,
         &plan,
         "PSEUDO",
-        res.stats.gap_fill || res.stats.local_asm,
+        fill_regions,
+        fill_xspecies,
     )
 }
 
@@ -3142,6 +3826,7 @@ pub fn write_pseudo_alt(
         "PSEUDO_ALT",
         // 第二套等位只应包含被 purge 的另一条 contig，不能混入 region 共识。
         false,
+        false,
     )
 }
 
@@ -3157,6 +3842,7 @@ fn write_pseudo_plan(
     plan: &[Vec<&TargetPlacement>],
     name_prefix: &str,
     fill_regions: bool,
+    fill_xspecies: bool,
 ) -> std::io::Result<PseudoStats> {
     let mut fa = BufWriter::with_capacity(1 << 20, File::create(fa_path)?);
     let mut gff = BufWriter::with_capacity(1 << 20, File::create(gff_path)?);
@@ -3218,6 +3904,8 @@ fn write_pseudo_plan(
                     }
                     if fill_regions {
                         fill_pseudo_from_region(&mut seq, origin, lo, hi, r);
+                    } else if fill_xspecies {
+                        fill_pseudo_xspecies(&mut seq, origin, lo, hi, r, res.dup.as_ref(), ri);
                     }
                     (seq, pls)
                 })
@@ -3242,6 +3930,7 @@ fn write_pseudo_plan(
                     lo,
                     hi,
                     pls,
+                    res.dup.as_ref(),
                     &mut used_ids,
                     &mut stats,
                 )?;
@@ -3279,6 +3968,8 @@ fn write_pseudo_plan(
                         }
                         if fill_regions {
                             fill_pseudo_from_region(&mut seq, origin, lo, hi, r);
+                        } else if fill_xspecies {
+                            fill_pseudo_xspecies(&mut seq, origin, lo, hi, r, res.dup.as_ref(), ri);
                         }
                         inner.push((ri, pls));
                     }
@@ -3306,6 +3997,7 @@ fn write_pseudo_plan(
                         lo,
                         hi,
                         pls,
+                        res.dup.as_ref(),
                         &mut used_ids,
                         &mut stats,
                     )?;
@@ -3484,6 +4176,26 @@ pub fn summary_json(res: &TargetResult, p: &TargetParams) -> String {
             ",\n  \"purge_aborted_regions\": {r},\n  \"purge_aborted_placements\": {p}\n",
             r = s.purge_aborted_regions,
             p = s.purge_aborted_placements
+        );
+        if let Some(close) = text.rfind("}\n") {
+            text.insert_str(close, &block);
+        }
+    }
+    // --pan-graph-assist 延迟裁决逐画布记账（assist 关闭时 expect_copies=None
+    // → 零痕迹，默认轨 JSON 逐字节不变）
+    if p.expect_copies.is_some() {
+        let block = format!(
+            concat!(
+                ",\n",
+                "  \"pan_problem_regions\": {pr},\n",
+                "  \"pan_rescue_placements\": {pl},\n",
+                "  \"pan_rescue_bp\": {bp},\n",
+                "  \"pan_rescue_regions\": {rg}\n"
+            ),
+            pr = s.pan_problem_regions,
+            pl = s.pan_rescue_placements,
+            bp = s.pan_rescue_bp,
+            rg = s.pan_rescue_regions,
         );
         if let Some(close) = text.rfind("}\n") {
             text.insert_str(close, &block);
@@ -4416,6 +5128,346 @@ mod tests {
         assert_eq!(again[1].filled_bp, 0);
     }
 
+    /// xspecies 借来的碱基在未开 --fill-gaps / --local-assemble 时也同步进
+    /// primary pseudo（只填 N、只限记录坐标）；第二套等位 pseudo 不混入。
+    #[test]
+    fn write_pseudo_carries_xspecies_fills_without_gap_fill() {
+        let mut ts = [
+            TargetResult {
+                regions: vec![canvas_region(
+                    0,
+                    20_000,
+                    vec![gene("c", 1000, 3000, "dA", '+')],
+                    painted(20_000, 1000..3000, 1050..1060),
+                )],
+                stats: TargetStats::default(),
+                timings: Default::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+                pruned_genes: Vec::new(),
+            },
+            TargetResult {
+                regions: vec![canvas_region(
+                    500,
+                    20_500,
+                    vec![gene("c", 6000, 8000, "rB", '+')],
+                    vec![b'N'; 20_000],
+                )],
+                stats: TargetStats::default(),
+                timings: Default::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+                pruned_genes: Vec::new(),
+            },
+        ];
+        let sts = xspecies_backfill(&mut ts, &xsp_loci());
+        assert_eq!(sts[1].filled_bp, 1990);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: rand_seq(30_000, 91),
+        }];
+        let dir = std::env::temp_dir().join(format!("reseq_xsp_pseudo_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("p.fa");
+        let gff = dir.join("p.gff3");
+        write_pseudo(&fa, &gff, &ts[1], &refs, &[], PseudoMode::Region, 50).unwrap();
+        let text = std::fs::read_to_string(&fa).unwrap();
+        let seq: Vec<u8> = text
+            .lines()
+            .skip(1)
+            .flat_map(|l| l.trim().bytes())
+            .collect();
+        assert_eq!(seq.len(), 20_000 + 100);
+        // rB 在 region 内相对坐标 6000-500=5500；pseudo 内 pad+5500
+        for k in 0..2000u64 {
+            let got = seq[50 + 5500 + k as usize];
+            if (50..60).contains(&k) {
+                assert_eq!(got, b'N', "donor 的洞不传染 k={k}");
+            } else {
+                assert_eq!(got, b"ACGT"[(k % 4) as usize], "k={k}");
+            }
+        }
+        // 只同步 xspecies 记录的位置：region 其余位置仍为 N
+        assert!(seq[50..50 + 5500].iter().all(|&b| b == b'N'));
+        assert!(seq[50 + 7500..50 + 20_000].iter().all(|&b| b == b'N'));
+        let g = std::fs::read_to_string(&gff).unwrap();
+        assert!(g.contains("status=full"), "{g}");
+        assert!(g.contains("xspecies_bp=1990"), "{g}");
+        // 第二套等位 pseudo 不混入 xspecies 填充
+        let fa_alt = dir.join("alt.fa");
+        let gff_alt = dir.join("alt.gff3");
+        write_pseudo_alt(
+            &fa_alt,
+            &gff_alt,
+            &ts[1],
+            &refs,
+            &[],
+            PseudoMode::Region,
+            50,
+        )
+        .unwrap();
+        let ta = std::fs::read_to_string(&fa_alt).unwrap();
+        let sa: Vec<u8> = ta.lines().skip(1).flat_map(|l| l.trim().bytes()).collect();
+        assert!(
+            sa.iter().all(|&b| b == b'N'),
+            "alt pseudo 不应混入 xspecies 借来碱基"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_gene_parts_picks_longest_transcript() {
+        let p = std::env::temp_dir().join(format!("reseq_parts_{}.gff", std::process::id()));
+        std::fs::write(
+            &p,
+            "##gff-version 3\n\
+chr1\tx\tgene\t101\t500\t.\t+\t.\tID=g1\n\
+chr1\tx\tmRNA\t101\t500\t.\t+\t.\tID=g1.t1;Parent=g1\n\
+chr1\tx\texon\t101\t200\t.\t+\t.\tParent=g1.t1\n\
+chr1\tx\texon\t301\t500\t.\t+\t.\tParent=g1.t1\n\
+chr1\tx\tCDS\t101\t200\t.\t+\t0\tParent=g1.t1\n\
+chr1\tx\tCDS\t301\t450\t.\t+\t0\tParent=g1.t1\n\
+chr1\tx\tmRNA\t101\t300\t.\t+\t.\tID=g1.t2;Parent=g1\n\
+chr1\tx\texon\t101\t200\t.\t+\t.\tParent=g1.t2\n",
+        )
+        .unwrap();
+        let parts = parse_gene_parts(&p).unwrap();
+        std::fs::remove_file(&p).ok();
+        let gp = parts.get("g1").expect("g1");
+        assert_eq!(gp.exons, vec![(100, 200), (300, 500)]);
+        assert_eq!(gp.cds, vec![(100, 200), (300, 450)]);
+    }
+
+    /// 逐外显子投影：两注释内含子长度不同（300 vs 200）时，第二外显子仍
+    /// 对齐到受体自身外显子 5' 端（旧线性平移会整体错位 100 bp）。
+    #[test]
+    fn xspecies_exon_aware_resets_per_block() {
+        let mut dseq = vec![b'N'; 10_000];
+        for b in &mut dseq[100..300] {
+            *b = b'A';
+        }
+        for b in &mut dseq[600..800] {
+            *b = b'C';
+        }
+        dseq[300] = b'G'; // donor intron 5' 边界（300..600）
+        dseq[599] = b'A'; // donor intron 3' 边界
+        let mk = |reg: TargetRegion| TargetResult {
+            regions: vec![reg],
+            stats: TargetStats::default(),
+            timings: Default::default(),
+            purge: Default::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: None,
+            pruned_genes: Vec::new(),
+        };
+        let mut ts = [
+            mk(canvas_region(
+                0,
+                10_000,
+                vec![gene("c", 100, 800, "dA", '+')],
+                dseq,
+            )),
+            mk(canvas_region(
+                0,
+                10_000,
+                vec![gene("c", 1000, 1600, "rB", '+')],
+                vec![b'N'; 10_000],
+            )),
+        ];
+        let mut pd = HashMap::new();
+        pd.insert(
+            "dA".to_string(),
+            GeneParts {
+                exons: vec![(100, 300), (600, 800)],
+                cds: vec![],
+            },
+        );
+        let mut pr = HashMap::new();
+        pr.insert(
+            "rB".to_string(),
+            GeneParts {
+                exons: vec![(1000, 1200), (1400, 1600)],
+                cds: vec![],
+            },
+        );
+        let parts = vec![pd, pr];
+        let loci = vec![(
+            "L1".to_string(),
+            vec![(0, "dA".to_string()), (1, "rB".to_string())],
+        )];
+        let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
+        assert_eq!(sts[1].filled_bp, 402, "外显子 400 + 内含子两端 2");
+        let r = &ts[1].regions[0];
+        for k in 0..200 {
+            assert_eq!(r.seq[1000 + k], b'A', "exon1 k={k}");
+            assert_eq!(r.seq[1400 + k], b'C', "exon2 k={k}");
+        }
+        // 内含子两端按各自边界锚定（长度 300 vs 200 仍对齐 GT/AG 位）
+        assert_eq!(r.seq[1200], b'G');
+        assert_eq!(r.seq[1399], b'A');
+        assert!(r.seq[1201..1399].iter().all(|&b| b == b'N'));
+        assert!(r.seq[1600..].iter().all(|&b| b == b'N'));
+    }
+
+    /// ORF 门拒绝坏供体后，回退为只填非 CDS 位点（UTR/内含子保持 CDS 原样 N）。
+    #[test]
+    fn xspecies_orf_gate_fallback_fills_non_cds_only() {
+        let mut dseq = vec![b'A'; 1000];
+        for b in dseq[150..300].iter_mut() {
+            *b = b'C';
+        }
+        let make = |gname: &str, seq: Vec<u8>| TargetResult {
+            regions: vec![canvas_region(
+                0,
+                1000,
+                vec![gene("c", 100, 500, gname, '+')],
+                seq,
+            )],
+            stats: TargetStats::default(),
+            timings: Default::default(),
+            purge: Default::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: None,
+            pruned_genes: Vec::new(),
+        };
+        let mut ts = [make("rG", vec![b'N'; 1000]), make("dBad", dseq)];
+        let parts_for = |name: &str| {
+            let mut m = HashMap::new();
+            m.insert(
+                name.to_string(),
+                GeneParts {
+                    exons: vec![(100, 500)],
+                    cds: vec![(150, 300)],
+                },
+            );
+            m
+        };
+        let parts = vec![parts_for("rG"), parts_for("dBad")];
+        // 供体 CDS 段填 CCC（起始非 ATG、无终止 → NoStart 接纳）；改造成
+        // 内部终止需要 ATG…TAA，因此这里直接把供体 CDS 设为带内部终止序列：
+        let mut badseq = ts[1].regions[0].seq.clone();
+        let cds = b"ATGAAATAAAAATAA"; // 15 bp 含 2 个内部 TAA
+        for (i, b) in cds.iter().enumerate() {
+            badseq[150 + i] = *b;
+        }
+        for b in badseq[165..300].iter_mut() {
+            *b = b'G';
+        }
+        ts[1].regions[0].seq = badseq;
+        let loci = vec![(
+            "L1".to_string(),
+            vec![(0, "rG".to_string()), (1, "dBad".to_string())],
+        )];
+        let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
+        assert_eq!(sts[0].filled_bp, 250, "非 CDS 位点 100..150 + 300..500");
+        let r = &ts[0].regions[0];
+        assert!(r.seq[150..300].iter().all(|&b| b == b'N'), "CDS 保持 N");
+        assert!(r.seq[100..150].iter().all(|&b| b == b'A'));
+        assert!(r.seq[300..500].iter().all(|&b| b == b'A'));
+    }
+
+    /// 供体 ORF 门：坏供体引入内部终止 → 拒绝（宁留 N）；有 intact 供体时
+    /// 选它，而不按覆盖/成员顺序选坏供体。
+    #[test]
+    fn xspecies_orf_gate_prefers_intact_and_rejects_internal_stop() {
+        let mut good = Vec::with_capacity(300);
+        good.extend_from_slice(b"ATG");
+        for _ in 0..98 {
+            good.extend_from_slice(b"AAA");
+        }
+        good.extend_from_slice(b"TAA");
+        assert_eq!(good.len(), 300);
+        let mut bad = good.clone();
+        bad[15..18].copy_from_slice(b"TAA");
+        let mk_donor = |name: &str, seq: &[u8]| {
+            let mut d = vec![b'N'; 1000];
+            d[100..400].copy_from_slice(seq);
+            TargetResult {
+                regions: vec![canvas_region(
+                    0,
+                    1000,
+                    vec![gene("c", 100, 400, name, '+')],
+                    d,
+                )],
+                stats: TargetStats::default(),
+                timings: Default::default(),
+                purge: Default::default(),
+                novel: Vec::new(),
+                novel_alt: Vec::new(),
+                novel_groups: Vec::new(),
+                dup: None,
+                pruned_genes: Vec::new(),
+            }
+        };
+        let mk_recv = || TargetResult {
+            regions: vec![canvas_region(
+                0,
+                1000,
+                vec![gene("c", 100, 400, "rG", '+')],
+                vec![b'N'; 1000],
+            )],
+            stats: TargetStats::default(),
+            timings: Default::default(),
+            purge: Default::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: None,
+            pruned_genes: Vec::new(),
+        };
+        let parts_for = |names: &[&str]| {
+            let mut m = HashMap::new();
+            for n in names {
+                m.insert(
+                    (*n).to_string(),
+                    GeneParts {
+                        exons: vec![(100, 400)],
+                        cds: vec![(100, 400)],
+                    },
+                );
+            }
+            m
+        };
+        // 只有坏供体 → 拒绝
+        let mut ts = [mk_recv(), mk_donor("dBad", &bad)];
+        let parts = vec![parts_for(&["rG"]), parts_for(&["dBad"])];
+        let loci = vec![(
+            "L1".to_string(),
+            vec![(0, "rG".to_string()), (1, "dBad".to_string())],
+        )];
+        let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
+        assert_eq!(sts[0].filled_bp, 0);
+        assert!(ts[0].regions[0].seq.iter().all(|&b| b == b'N'));
+        // 坏 + 好供体（坏在前）→ 选 intact 好供体
+        let mut ts = [mk_recv(), mk_donor("dBad", &bad), mk_donor("dGood", &good)];
+        let parts = vec![
+            parts_for(&["rG"]),
+            parts_for(&["dBad"]),
+            parts_for(&["dGood"]),
+        ];
+        let loci = vec![(
+            "L1".to_string(),
+            vec![
+                (0, "rG".to_string()),
+                (1, "dBad".to_string()),
+                (2, "dGood".to_string()),
+            ],
+        )];
+        let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
+        assert_eq!(sts[0].filled_bp, 300);
+        assert_eq!(&ts[0].regions[0].seq[100..400], &good[..]);
+    }
+
     /// manifest：dup=None 与默认列完全一致；dup=Some 时追加两列。
     #[test]
     fn manifest_dup_columns_opt_in() {
@@ -4620,5 +5672,110 @@ mod tests {
         let keep = filter_cds_to_regions(&cds, &refs, &regions);
         assert_eq!(keep.len(), 1);
         assert_eq!(keep[0].start, 1100);
+    }
+    /// pan-graph-assist 执行层：问题位点锚定 + 只填 N 回写 + 非 full 基因改善
+    /// 校验 + 统计同步（含"锚得上但不改善"的回滚路径）。
+    #[test]
+    fn panassist_merge_readmits_only_improving_hits() {
+        let refseq = rand_seq(2000, 77);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let gene = Gene {
+            seqid: "chr1".into(),
+            start: 200,
+            end: 900,
+            name: "g0".into(),
+            strand: '+',
+        };
+        let def = RegionDef {
+            seqid_idx: 0,
+            start: 0,
+            end: 2000,
+            genes: vec![gene],
+        };
+        // region 共识：基因体全 N（missing），两侧已有参考碱基
+        let mut seq = refseq.clone();
+        for b in &mut seq[200..900] {
+            *b = b'N';
+        }
+        let mut res = TargetResult {
+            regions: vec![TargetRegion {
+                def,
+                seq,
+                depth_sum: 0,
+                covered: 1300,
+                placements: Vec::new(),
+            }],
+            stats: TargetStats {
+                num_regions: 1,
+                missing_regions: 1,
+                ..TargetStats::default()
+            },
+            timings: TargetTimings::default(),
+            purge: PurgeResult::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: None,
+            pruned_genes: Vec::new(),
+        };
+        // contigs[0] 占位（原 contig 表）；contigs[1] = 基因体内段（能改善）；
+        // contigs[2] = 基因体外段（锚得上但不改善 → 回滚）
+        let contigs = vec![
+            mk(b"ACGT".to_vec()),
+            mk(refseq[300..800].to_vec()),
+            mk(refseq[1000..1500].to_vec()),
+        ];
+        let p = TargetParams::defaults();
+        let items = vec![
+            RescueItem {
+                ledger_idx: 0,
+                contig: 2,
+            },
+            RescueItem {
+                ledger_idx: 1,
+                contig: 1,
+            },
+        ];
+        let m = panassist_merge(&mut res, &refs, &[0], &items, &contigs, &p);
+        assert_eq!(m.anchored, 2, "两段都能锚定到问题位点");
+        assert_eq!(m.hits.len(), 1, "只有真正改善基因体的那条登记");
+        let h = &m.hits[0];
+        assert_eq!((h.ledger_idx, h.contig, h.region), (1, 1, 0));
+        assert_eq!((h.start, h.flip), (300, false));
+        assert!(h.anchors >= 100, "anchors={}", h.anchors);
+        assert_eq!(h.painted_bp, 500);
+        assert_eq!((h.gene.as_str(), h.status_before), ("g0", "missing"));
+        assert_eq!(m.painted_bp, 500);
+        let r = &res.regions[0];
+        assert_eq!(r.placements.len(), 1);
+        assert_eq!(r.placements[0].source, PlacementSource::PanRescue);
+        assert_eq!(r.placements[0].start, 300);
+        assert_eq!(r.covered, 1800);
+        assert_eq!(r.seq[300..800], refseq[300..800]);
+        assert_eq!(res.stats.placements, 1);
+        assert_eq!(res.stats.covered_bp, 1800);
+        assert_eq!(res.stats.regions_with_contigs, 1);
+        assert_eq!(res.stats.missing_regions, 0);
+        assert_eq!(res.stats.contigs_placed, 1);
+        assert_eq!(res.stats.pan_rescue_placements, 1);
+        assert_eq!(res.stats.pan_rescue_bp, 500);
+        assert_eq!(res.stats.pan_rescue_regions, 1);
+        // 空问题位点 / 空候选 → 不动作
+        let m2 = panassist_merge(&mut res, &refs, &[], &items, &contigs, &p);
+        assert_eq!(m2.hits.len(), 0);
+        assert_eq!(res.regions[0].placements.len(), 1);
+        // summary JSON 条件块：expect_copies Some 才出现 pan_* 键
+        let mut tp = TargetParams::defaults();
+        let js_off = summary_json(&res, &tp);
+        assert!(!js_off.contains("pan_rescue_placements"));
+        tp.expect_copies = Some(vec![1]);
+        let js_on = summary_json(&res, &tp);
+        assert!(js_on.contains("\"pan_rescue_placements\": 1"), "{js_on}");
+        assert!(js_on.contains("\"pan_rescue_bp\": 500"));
+        assert!(js_on.contains("\"pan_rescue_regions\": 1"));
+        assert!(js_on.contains("\"pan_problem_regions\": 0"));
     }
 }

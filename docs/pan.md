@@ -29,15 +29,32 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   输入顺序改变**（单元测试固定）；单物种输入退化为 dupscan 分组。
 - **assembly --species**：Phase A（count → unitig → scaffold）仍然不使用参考，
   只做一次；Phase B 逐物种建立画布（k-mer 索引按物种分片，保持“全局唯一
-  计数”的语义）；Phase C 为跨物种回填——某成员在其画布上覆盖不足
-  max(100 bp, 基因体长度/2) 时，从同一 locus 中覆盖最充分
-  （≥ max(100 bp, 供体基因体长度/2)）的**它物种**成员把画布上的基因体经 5'
-  锚定、按链方向平移移植过来（仍然只填补 N，不做重新比对），manifest 记录
-  `dup_share=xspecies`（优先级 shared > xspecies > none > direct）；Phase D
-  输出按物种切片的 `out.<sp>.target_*`（与单参考产物格式兼容；没有借入序列的
-  物种与单参考结果逐字节一致）+ 总表 `out.pan_locus.tsv`（locus × 物种 →
-  gene / share / covered / copy，缺席为 MISSING）。只有一个 `--species` 时
-  等价于旧的 `--ref/--gff`，默认路径不做任何改动。
+  计数”的语义；画布内 dup 分组默认与单参考同源——auto dupscan，后端由
+  `--dup-backend` 选、`--no-dup-groups` 关闭；`--phase` 分相重抽取同样
+  默认 auto dupscan；旧 pan-loci 同物种 Inline 分组（按 dupscan 窗口上限
+  `window_bp` 500 kb 近邻切分）可用 `RESEQ_PAN_DUP_LOCI=1` 复现）；
+  Phase C 为跨物种回填——某成员在其画布上覆盖不足
+  max(100 bp, 基因体长度/2) 时，从同一 locus 中覆盖充分
+  （≥ max(100 bp, 供体基因体长度/2)）的**它物种**成员里选供体移植碱基
+  （仍然只填补 N，不做重新比对）：注释两端均有同链、同数外显子块时按
+  **逐外显子** 5' 锚定平移（块间独立重置，消除不同参考注释内含子长度差
+  的累计错位），内含子块按 5' / 3' 两端各锚定一半（对齐 splice 位点；
+  外显子块数不同则退回旧版整基因体线性平移）；供体择优与 ORF 门按受体
+  CDS 的 ORF 质量（intact > 无终止/无起始 > 含 N 更少，覆盖数作平手，
+  并拒绝新引入内部终止的供体——宁留 N；若全部供体被拒则回退为只填非 CDS
+  位点（UTR/内含子），CDS 保持 N）；manifest 记录
+  `dup_share=xspecies`（优先级 shared > xspecies > none > direct）；借来的
+  碱基写入画布 region 共识（manifest / `target_genes` / `target_regions` 直接
+  可见），并在伪染色体写出时按记录的坐标同步进 `target_pseudo.fa`（只填 N、
+  只限 xspecies 填过的位置，不依赖 `--fill-gaps` / `--local-assemble`；第二套
+  等位 pseudo 不混入；非 pan 路径或未发生 xspecies 填充时此步为 no-op，产物
+  逐字节不变）；pseudo GFF 的 gene 行对含 xspecies 填充的基因追加
+  `xspecies_bp=` 属性（可审计借来碱基数；无填充时行格式不变）。Phase D 输出
+  按物种切片的 `out.<sp>.target_*`（与单参考产物
+  格式兼容；没有借入序列的物种与单参考结果逐字节一致）+ 总表
+  `out.pan_locus.tsv`（locus × 物种 → gene / share / covered / copy，缺席为
+  MISSING）。只有一个 `--species` 时等价于旧的 `--ref/--gff`，默认路径不做
+  任何改动。
 - **pan 合并代表序列（非多倍体）**：未开 `--ploidy` 时额外输出
   `out.pan_pseudo.fa` + 坐标表 `out.pan_pseudo.tsv`（`#pan-pseudo v1`）——
   每个 pan-locus 选**一条代表序列**：成员体覆盖比例最高者；平手时锚画布
@@ -128,10 +145,86 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   关闭熔断单独运行该画布 purge 为 5,598.8 s，与原来的 4,788 s 同量级）；
   ② **purge 熔断** `--allele-pair-budget`（opt-in：单个 region 的 pair 扫描
   超过预算即放弃该段的等位判定、保留全部定位，宁可保留不删，summary 记录
-  `purge_aborted_regions/placements`）。熔断 @1e7 同参数复跑：该画布 purge
+  `purge_aborted_regions/placements`）；③ **后续性能补丁（默认路径逐字节
+  等价）**：大 region（n≥10 万）候选对流式分批并行评估（不再因 >20M 对回退
+  单线程，内存有界），连通性判定换阈值门 `pair_passes_allele_gate`（保守上界
+  早退不可能达阈值的 shift、仅对达阈值最佳 shift 计算复杂度门），并在批次间
+  / 串行循环提前跳过已同分量且非跨成员 pair；保留熔断作为病态阵列保险。
+  熔断 @1e7 同参数复跑：该画布 purge
   **4,788.1 → 28.1 s**、target **4,867.9 → 88.7 s**、四画布总耗时 **2 h 04 m
   → 41 m 22 s**（实现 <1 h）；Phase A 产物逐字节相同，触顶段每画布 3–6 个，
   定位全部保留导致 placements/purged 下游按设计发生漂移（最大一段保留 269 万
   条）。默认 0（不开启）同样是实测决定的：Ref-A 守卫批中有 2 个合法串联段
   （13,823 条定位）在 1e7 下触顶，默认开启会破坏产物基线；熔断是给病态阵列
   画布用的工具，不是默认行为。
+
+## 辅助解图：延迟裁决（--pan-graph-assist，opt-in）
+
+Phase A 的图清理（`cleanup.rs`）只有三个决定点——低覆盖阈值、短 tip 剪除、
+bubble 合并——且全部依赖样本自身的覆盖度证据：bubble 规则"共享左右边界、长度
+接近、覆盖比 ≥2 删低支"一条启发式同时背了测序错误、杂合与旁系塌缩三种语义，
+被删掉的 unitig 当场不可恢复。pan 的 `loci.tsv` 恰好提供独立于覆盖度的外部
+证据——**位点期望存在性**与**期望拷贝数**。`--pan-graph-assist` 把 cleanup 从
+"当场删"改成"延迟裁决"：败者带判因入坟场账本，Phase B 结束后再按画布上的
+pan 期望把能救回来的锚回去，并用期望拷贝数收紧等位 purge 的剂量门。
+
+```bash
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
+    --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 \
+    --pan-loci loci.tsv --pan-graph-assist -o out
+```
+
+- **坟场账本**：`cleanup` 换成同判决的带账本版本（幸存者序列、顺序与默认路径
+  逐元素一致，默认路径零改动）。账本记录每个被删 unitig 的本体与判因：
+  `tip_left` / `tip_right` / `bubble_lost`（泡边界 `(left,right)` 与胜者输入
+  下标）。`--pan-graph-assist-min-len`（默认 60 bp）以下的条目直接记
+  `reject_short`、不参与锚定。首版与 `--pan-prune` / `--phase` / `--ploidy`
+  **互斥并直接报错**（与 `--pan-prune` 同款边界）；需 ≥2 幅 `--species` 与
+  `--pan-loci`，伴参缺主旗标会报错。
+- **问题位点**（纯函数 `panassist::problem_regions`）：画布上某个 region 至少
+  有一个基因 (a) 属于某 pan locus 的**本画布物种成员**，且 (b) manifest 覆盖
+  不足（`missing` / `partial`，与 `write_gene_manifest` 同口径：covered_frac
+  < 0.9）。`scope=cross_canvas` 表示命中的 locus 在 ≥2 个声明画布有成员
+  （保守位点），`canvas_member` 表示仅本画布有成员（本画布注释基因，仍属期望）。
+- **锚定与复活**（`target::panassist_merge`，Phase B 之后、Phase C 跨物种
+  回填之前）：对本画布的问题位点子集建 `TargetIndex`（与 DNA 主通道同
+  `seed_k=21` / `min_anchors=2` / 2× 支配规则），对坟场候选逐条
+  `place_contig`。命中后**必须真实提高至少一个此前非 full 基因体的 covered**
+  才登记（只为位点存在性，不为填侧翼；否则回滚、不追加摆放）；通过后追加
+  `TargetPlacement{source:PanRescue}` 到 `region.placements`，并用
+  `paint_placement` **只填 N** 地写进 region 共识序列（已有碱基不动，与
+  xspecies 同语义）。之后 Phase D 的 manifest / pseudo / placements 全部是
+  写时现算：manifest `sources` 增加 `panrescue`、`placements` 计数包含复活
+  摆放；pseudo 的 placement 排序把 `panrescue` 排在最后（source_rank=6），
+  仍是"只填 N"；`target_summary.json` 仅 assist 开启时追加
+  `pan_problem_regions / pan_rescue_placements / pan_rescue_bp /
+  pan_rescue_regions` 四键；pan 级 `out.assembly_stats.json` 追加
+  `pan_graph_assist` 对象（`graveyard/rejects_short/candidates/anchored/
+  readmitted/painted_bp` 总计 + `per_species` 分画布计数）。
+- **裁决表** `out.pan_graveyard.tsv`（`#pan-graveyard v1`）：列为
+  `ledger_idx reason len cov_mean species region locus verdict basis`。行序：
+  先复活行（按画布声明序 → region 下标 → 账本下标；`species`=画布名、
+  `region`=1 基、`locus`=命中的 `L{id}`（逗号连接）、`verdict=readmitted`、
+  `basis={scope}:{缺失/部分状态}`，如 `cross_canvas:missing`），后未复活行
+  （按账本序：`reject_short` 记 `len<min_len`；`candidate` 记 `unanchored`）。
+  全量裁决可审计：每条坟场条目要么出现在复活行，要么出现在尾部 verdict 行。
+- **P1 剂量门（paralog 宁留勿删）**：`panloci::expect_copies_for_regions` 为
+  每个 region 算跨画布期望拷贝数（region→基因→pan locus 在声明画布上的最大
+  去重成员数；无命中记 1）。期望 N ≥2 的 region 在等位 purge 里把覆盖上限按
+  N 份拷贝平摊（`max_cov_frac ÷ N`，与 `--ploidy` 缩放门同一处
+  `comparable_pair` 覆盖门）——低/半深度下会被二倍体先验误判为等位而合并的
+  串联拷贝对不再互吞（只收紧不放松）；N≤1 与关闭态逐字节相同。
+- **漂移语义与边界**：assist 关闭时无 `pan_graveyard.tsv`、无 `panrescue`
+  来源、无任何 `pan_*` JSON 键，全部产物与不带旗标逐字节一致（端到端夹具
+  `work/pan_assist_e2e.py` 用 md5 断言）；开启时只漂移受影响画布的
+  placements / manifest / pseudo / genes / regions / summary（`--pan-graph-assist
+  --pan-graph-assist-min-len 100000` 无复活臂的 target 产物与 OFF 逐字节一致，
+  唯一差别是追加的 `pan_*` JSON 键，测试中有正对照）。P1 剂量门会改变被声明
+  为多拷贝位点所在画布的 allele/purged 结果（夹具中 `expect=2` 的 region
+  OFF 合并两对、ON 只合并 `expect=1` 的一对），属预期语义而非逐字节承诺。
+- **合成端到端夹具** `work/pan_assist_e2e.py`：k=17 的 reads 驱动场景（主支
+  高深度 + 低深度旁支 Y 被 bubble 规则判败入账；画布 B 的唯一可覆盖基因
+  `EB` 恰为 Y 支序列，OFF 臂 missing / 靠 xspecies 借到 27% identity 的假
+  序列）；ON 臂该位点由坟场锚回（anchors=511，填 N 531 bp，identity 1.0000，
+  `sources=panrescue`）、`missing_regions` 1→0；另有 `--contigs` 直喂的
+  `expect_copies=2` 剂量门正反对照与 8 组互斥/伴参报错断言。

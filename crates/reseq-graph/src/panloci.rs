@@ -471,11 +471,18 @@ pub fn write_pan_locus_tsv(
     Ok(())
 }
 
-/// 从 pan-loci 拆出**某物种的种内分组**（assembly --species 的 Inline gang 输入，
-/// 语义等价 --dup-groups 文件）：同一 locus 内该物种成员 ≥2 才成组；成员跨
+/// 从 pan-loci 拆出**某物种的种内分组**（`--phase` 分相路径的 Inline gang 输入，
+/// 语义等价 --dup-groups 文件；assembly --species 默认改用单参考同源的
+/// auto dupscan）：同一 locus 内该物种成员 ≥2 才成组；成员跨
 /// seqid 时按 seqid 拆开（gang 域严格单序列的既有契约）。id 保留 locus 数字号。
 pub fn dup_groups_for_species(loci: &[PanLocus], species: &str) -> Vec<crate::dupscan::DupGroup> {
     use crate::dupscan::{DupClass, DupGroup};
+    // 近邻切分阈值 = 单参考 dupscan 的窗口上限（window_bp，默认 500 kb）。
+    // pan-locus 会把易位/远距旁系经跨物种正系边传递进同一 locus；若把同 seqid 上
+    // 相距数十 Mb 的成员也当成一个 tandem gang，`merge_gang_regions` 的凸包会
+    // 把中间成千上万个 region 全部吸收（影响参考结构投影）。故按相邻成员间隙
+    // 切分为局部簇，仅局部 ≥2 成员成组。
+    let win_bp = crate::dupscan::DupParams::default().window_bp;
     let mut ls: Vec<&PanLocus> = loci.iter().collect();
     ls.sort_by_key(|l| l.id);
     let mut out: Vec<DupGroup> = Vec::new();
@@ -492,16 +499,24 @@ pub fn dup_groups_for_species(loci: &[PanLocus], species: &str) -> Vec<crate::du
                 .position(|m| m.seqid != mine[i].seqid)
                 .map_or(mine.len(), |p| i + p);
             let g = &mine[i..j];
-            if g.len() >= 2 {
-                out.push(DupGroup {
-                    id: l.id,
-                    seqid: g[0].seqid.clone(),
-                    lo: g.iter().map(|m| m.lo).min().unwrap_or(0),
-                    hi: g.iter().map(|m| m.hi).max().unwrap_or(0),
-                    class: DupClass::Tandem,
-                    members: g.iter().map(|m| m.gene.clone()).collect(),
-                    min_sim: 0.0,
-                });
+            let mut s = 0usize;
+            for k in 1..=g.len() {
+                // 段内按 lo 排序：相邻间隙 > win_bp 即切开（只合并近邻簇）
+                if k == g.len() || g[k].lo - g[k - 1].hi > win_bp {
+                    let sub = &g[s..k];
+                    if sub.len() >= 2 {
+                        out.push(DupGroup {
+                            id: l.id,
+                            seqid: sub[0].seqid.clone(),
+                            lo: sub.iter().map(|m| m.lo).min().unwrap_or(0),
+                            hi: sub.iter().map(|m| m.hi).max().unwrap_or(0),
+                            class: DupClass::Tandem,
+                            members: sub.iter().map(|m| m.gene.clone()).collect(),
+                            min_sim: 0.0,
+                        });
+                    }
+                    s = k;
+                }
             }
             i = j;
         }
@@ -826,6 +841,64 @@ pub fn compute_prune_plan(
     PrunePlan { per_species, total, candidates }
 }
 
+/// `--pan-graph-assist` P1 剂量门供给：每个 region 的**跨画布期望拷贝数**。
+///
+/// region→gene→L→期望：region 内每个基因名 g 在本画布物种 `species` 的 pan
+/// locus 成员中查找；该 locus 的期望拷贝数 = 它在 `names` 声明画布上的
+/// **最大成员数**（同一画布内按 (物种, 基因) 去重计数；不在 `names` 里的
+/// 成员不计）。region 命中多个基因/多个 locus 时取最大；无命中记 1
+/// （= 不放松剂量门，等价二倍体先验）。返回长度与 `regions` 逐项对齐，值 ≥1。
+pub fn expect_copies_for_regions<S: AsRef<str>>(
+    loci: &[PanLocus],
+    names: &[String],
+    species: &str,
+    regions: &[Vec<S>],
+) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet};
+    let declared: HashSet<&str> = names.iter().map(|n| n.as_str()).collect();
+    // 每 locus 的跨画布最大成员数（去重后计数）
+    let mut max_copies: Vec<u32> = Vec::with_capacity(loci.len());
+    for l in loci {
+        let mut per_sp: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for m in &l.members {
+            if declared.contains(m.species.as_str()) {
+                per_sp
+                    .entry(m.species.as_str())
+                    .or_default()
+                    .insert(m.gene.as_str());
+            }
+        }
+        let mx = per_sp.values().map(|s| s.len()).max().unwrap_or(0) as u32;
+        max_copies.push(mx.max(1));
+    }
+    // (本画布物种, 基因) → locus 下标
+    let mut by_gene: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (li, l) in loci.iter().enumerate() {
+        for m in &l.members {
+            if m.species == species {
+                let v = by_gene.entry(m.gene.as_str()).or_default();
+                if !v.contains(&li) {
+                    v.push(li);
+                }
+            }
+        }
+    }
+    regions
+        .iter()
+        .map(|gs| {
+            let mut e = 1u32;
+            for g in gs {
+                if let Some(ls) = by_gene.get(g.as_ref()) {
+                    for &li in ls {
+                        e = e.max(max_copies[li]);
+                    }
+                }
+            }
+            e
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,6 +1114,55 @@ mod tests {
         assert!(dup_groups_for_species(std::slice::from_ref(&cross), "spB").is_empty());
     }
 
+    /// 近邻切分：同 seqid 同 locus 的远距成员（易位/远距旁系）不能并成 tandem gang，
+    /// 否则 merge_gang_regions 的凸包会吸收中间全部 region；按 window_bp 切局部簇。
+    #[test]
+    fn dup_groups_for_species_locality_split() {
+        let mk = |id: usize, gene: &str, lo: i64, hi: i64| PanLocus {
+            id,
+            members: vec![LocusMember {
+                species: "spA".into(),
+                gene: gene.into(),
+                seqid: "c1".into(),
+                lo,
+                hi,
+                src: LocusSrc::Orth,
+            }],
+        };
+        let mut l = mk(7, "a1", 1_000, 2_000);
+        l.members.push(LocusMember {
+            species: "spA".into(),
+            gene: "a2".into(),
+            seqid: "c1".into(),
+            lo: 8_000,
+            hi: 9_000,
+            src: LocusSrc::Orth,
+        });
+        l.members.push(LocusMember {
+            species: "spA".into(),
+            gene: "a3".into(),
+            seqid: "c1".into(),
+            lo: 20_000_000,
+            hi: 20_001_000,
+            src: LocusSrc::Orth,
+        });
+        let gs = dup_groups_for_species(std::slice::from_ref(&l), "spA");
+        assert_eq!(gs.len(), 1, "只有近邻 a1+a2 成组，远距 a3 被切掉");
+        assert_eq!(gs[0].members, vec!["a1".to_string(), "a2".to_string()]);
+        assert_eq!((gs[0].lo, gs[0].hi), (1_000, 9_000));
+        // 只有远距两人（间隔 20 Mb > window_bp）→ 不成组
+        let mut far = mk(8, "b1", 1_000, 2_000);
+        far.members.push(LocusMember {
+            species: "spA".into(),
+            gene: "b2".into(),
+            seqid: "c1".into(),
+            lo: 20_000_000,
+            hi: 20_001_000,
+            src: LocusSrc::Orth,
+        });
+        assert!(dup_groups_for_species(std::slice::from_ref(&far), "spA").is_empty());
+    }
+
     // ---- G4 分箱纯函数 ----
     fn lm(sp: &str, g: &str, src: LocusSrc) -> LocusMember {
         LocusMember { species: sp.into(), gene: g.into(), seqid: "c".into(), lo: 0, hi: 100, src }
@@ -1099,5 +1221,93 @@ mod tests {
         assert!(plan.per_species[2].is_empty());
         assert_eq!(plan.total, 2);
         assert_eq!(plan.candidates, 2);
+    }
+
+    #[test]
+    fn expect_copies_cross_canvas_max() {
+        let loci = vec![
+            // L0：A 1 员，B 2 员 → 跨画布 max = 2
+            PanLocus {
+                id: 0,
+                members: vec![
+                    lm("A", "gA", LocusSrc::Orth),
+                    lm("B", "gB1", LocusSrc::Orth),
+                    lm("B", "gB2", LocusSrc::Orth),
+                ],
+            },
+            // L1：A 2 员，B 1 员 → max = 2
+            PanLocus {
+                id: 1,
+                members: vec![
+                    lm("A", "hA1", LocusSrc::Orth),
+                    lm("A", "hA2", LocusSrc::Orth),
+                    lm("B", "hB", LocusSrc::Orth),
+                ],
+            },
+            // L2：双画布各 1 员 → max = 1
+            PanLocus {
+                id: 2,
+                members: vec![lm("A", "kA", LocusSrc::Orth), lm("B", "kB", LocusSrc::Orth)],
+            },
+            // L3：C 三员串联族 → max = 3
+            PanLocus {
+                id: 3,
+                members: vec![
+                    lm("C", "c1", LocusSrc::Dup),
+                    lm("C", "c2", LocusSrc::Dup),
+                    lm("C", "c3", LocusSrc::Dup),
+                ],
+            },
+            // L4：未声明画布 Z 有 3 员、A 1 员 → 只数声明画布 max = 1
+            PanLocus {
+                id: 4,
+                members: vec![
+                    lm("A", "zA", LocusSrc::Orth),
+                    lm("Z", "z1", LocusSrc::Orth),
+                    lm("Z", "z2", LocusSrc::Orth),
+                    lm("Z", "z3", LocusSrc::Orth),
+                ],
+            },
+            // L5：重复成员行（同一 (物种,基因) 两行）→ 去重后 1
+            PanLocus {
+                id: 5,
+                members: vec![lm("A", "dA", LocusSrc::Orth), lm("A", "dA", LocusSrc::Orth)],
+            },
+        ];
+        let names = sps(); // A, B, C
+                           // 画布 A：混入不在任何 locus 的基因/空 region 均不抬期望
+        let reg_a: Vec<Vec<&str>> = vec![
+            vec!["gA"],         // L0 → 2
+            vec!["hA1", "hA2"], // L1 → 2
+            vec!["kA"],         // L2 → 1
+            vec![],             // 无基因 → 1
+            vec!["nope"],       // 不在任何 locus → 1
+            vec!["zA"],         // L4（Z 未声明）→ 1
+            vec!["dA"],         // L5 重复行去重 → 1
+            vec!["kA", "c_x"],  // 混合：max(1, 1) = 1
+        ];
+        assert_eq!(
+            expect_copies_for_regions(&loci, &names, "A", &reg_a),
+            vec![2, 2, 1, 1, 1, 1, 1, 1]
+        );
+        // 画布 B：L0 两成员同 region → 2；hB → L1 跨画布 max 2
+        let reg_b: Vec<Vec<String>> = vec![
+            vec!["gB1".to_string(), "gB2".to_string()],
+            vec!["hB".to_string()],
+            vec!["kB".to_string()],
+        ];
+        assert_eq!(
+            expect_copies_for_regions(&loci, &names, "B", &reg_b),
+            vec![2, 2, 1]
+        );
+        // 画布 C：三员串联族 → 3（对应 allele 剂量门 P=3 放松）
+        let reg_c: Vec<Vec<&str>> = vec![vec!["c1"], vec!["c2", "c3"]];
+        assert_eq!(
+            expect_copies_for_regions(&loci, &names, "C", &reg_c),
+            vec![3, 3]
+        );
+        // 空 region 列表 → 空
+        let empty: Vec<Vec<String>> = Vec::new();
+        assert!(expect_copies_for_regions(&loci, &names, "C", &empty).is_empty());
     }
 }

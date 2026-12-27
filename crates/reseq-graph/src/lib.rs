@@ -10,6 +10,7 @@ pub mod gapfill;
 pub mod localasm;
 pub mod novel_allele;
 pub mod output;
+pub mod panassist;
 pub mod panloci;
 pub mod panploidy;
 pub mod panorth;

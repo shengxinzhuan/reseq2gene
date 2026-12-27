@@ -37,12 +37,37 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
 - **assembly --species**: Phase A (count → unitig → scaffold) is still
   reference-free and runs once; Phase B builds canvases species by species
   (k-mer indexes sharded per species, preserving "globally unique counting"
-  semantics); Phase C is cross-species pile-back — when a member covers less
-  than max(100 bp, body length/2) on its canvas, the canvas body of the
-  best-covered (≥ max(100 bp, donor body length/2)) *other-species* member of
-  the same locus is grafted in 5'-anchored, strand-aware fashion (still N-only
-  fill, no re-alignment), recorded in the manifest as `dup_share=xspecies`
-  (priority shared > xspecies > none > direct); Phase D outputs per-species
+  semantics; within-canvas dup groups default to the same auto dupscan as
+  the single-reference path — backend via `--dup-backend`, disable with
+  `--no-dup-groups`; the `--phase` re-extraction also defaults to auto
+  dupscan; the old pan-loci within-species Inline grouping (split into local
+  clusters at the dupscan window limit `window_bp`, 500 kb) can be restored
+  with `RESEQ_PAN_DUP_LOCI=1`); Phase C is
+  cross-species pile-back — when a member covers less
+  than max(100 bp, body length/2) on its canvas, it borrows bases from a
+  well-covered (≥ max(100 bp, donor body length/2)) *other-species* member of
+  the same locus (still N-only fill, no re-alignment): when both annotations
+  have the same strand and the same number of exon blocks, mapping is
+  **per-exon** 5'-anchored (independent reset per block, eliminating
+  cumulative shifts from intron-length differences between reference
+  annotations), and intron blocks are anchored half from the 5' end and half
+  from the 3' end (aligning splice sites; unequal exon counts fall back to the
+  old whole-body linear shift); donor choice and the ORF gate rank the
+  receiver CDS by ORF quality (intact > no-stop/no-start > fewer Ns, coverage
+  as tiebreak) and reject donors that introduce new internal stops (prefer N;
+  if every donor is rejected, fall back to filling non-CDS positions only —
+  UTR/introns — leaving the CDS as N). Recorded in the manifest as
+  `dup_share=xspecies`
+  (priority shared > xspecies > none > direct). Borrowed bases are written to
+  the canvas region consensus (visible in manifest / `target_genes` /
+  `target_regions`) and are synced at the recorded coordinates into
+  `target_pseudo.fa` when the pseudo-genome is written (N-only, limited to
+  positions actually filled by xspecies; independent of `--fill-gaps` /
+  `--local-assemble`; the second-allele pseudo does not include them; on
+  non-pan paths or runs without xspecies fills this step is a no-op and the
+  output stays byte-identical); gene lines in the pseudo GFF gain an
+  `xspecies_bp=` attribute for genes with xspecies fills (auditable borrowed
+  base count; line format unchanged without fills). Phase D outputs per-species
   slices `out.<sp>.target_*` (format-compatible with single-reference
   artifacts; a species that borrowed nothing is byte-identical to its
   single-reference result) plus the master table `out.pan_locus.tsv` (locus ×
@@ -170,7 +195,15 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   4,788 s); (2) the **purge fuse** `--allele-pair-budget` (opt-in: when a single
   region's pair scan exceeds the budget, abandon allele calling for that
   region and keep all placements — keep rather than delete; summary records
-  `purge_aborted_regions/placements`). With the fuse @1e7 on the same command:
+  `purge_aborted_regions/placements`); (3) **later performance patch (default
+  path byte-equivalent)**: large regions (n ≥ 100k) stream candidate pairs in
+  parallel batches (no more single-thread fallback beyond 20M pairs, bounded
+  memory), connectivity uses the threshold gate `pair_passes_allele_gate`
+  (conservatively aborts shifts that cannot reach the threshold and computes
+  the complexity gate only on the best passing shift), and already-same-
+  component non-cross-member pairs are skipped early in batches and the serial
+  loop, with the fuse kept as the pathological-array safety valve. With the
+  fuse @1e7 on the same command:
   that canvas's purge **4,788.1 → 28.1 s**, target **4,867.9 → 88.7 s**,
   four-canvas wall clock **2 h 04 m → 41 m 22 s** (sub-hour achieved); Phase A
   artifacts stay byte-identical, each canvas hits the cap on 3–6 regions,
@@ -180,3 +213,101 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   (13,823 placements) that hit 1e7, so default-on would break the artifact
   baseline; the fuse is a tool for pathological array canvases, not the
   default behavior.
+
+## Graph-resolution assist: deferred adjudication (`--pan-graph-assist`, opt-in)
+
+Phase A graph cleanup (`cleanup.rs`) has only three decision points — the
+low-coverage threshold, short-tip removal, bubble merging — and all rely on
+the sample's own coverage evidence: the bubble rule ("same left/right
+boundaries, similar length, coverage ratio ≥2 drops the low branch") carries
+three semantics at once (sequencing error, heterozygosity, paralog
+collapse), and a dropped unitig is unrecoverable on the spot. The pan
+`loci.tsv` supplies evidence independent of coverage — **expected locus
+presence** and **expected copy number**. `--pan-graph-assist` turns cleanup
+from "delete now" into "deferred adjudication": losers enter a graveyard
+ledger with their reasons; after Phase B, pan's expected presence anchors
+the savable ones back onto problem loci, and expected copy numbers tighten
+the dosage gate of allele purge.
+
+```bash
+reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
+    --species A=A.fa:A.gff3 --species B=B.fa:B.gff3 \
+    --pan-loci loci.tsv --pan-graph-assist -o out
+```
+
+- **Graveyard ledger**: `cleanup` is replaced by a ledger-carrying version
+  with identical verdicts (survivors and their order are element-wise
+  identical to the default path; the default path is untouched). The ledger
+  records each deleted unitig and its reason: `tip_left` / `tip_right` /
+  `bubble_lost` (bubble boundaries `(left,right)` and winner input index).
+  Entries shorter than `--pan-graph-assist-min-len` (default 60 bp) are
+  `reject_short` and never anchored. The first version is **mutually
+  exclusive with `--pan-prune` / `--phase` / `--ploidy`** (hard error, same
+  boundary as `--pan-prune`); it needs ≥2 `--species` and `--pan-loci`, and a
+  companion flag without its main flag is an error.
+- **Problem loci** (pure function `panassist::problem_regions`): a region on
+  a canvas where at least one gene (a) is a **member of a pan locus in this
+  canvas's species** and (b) is under-covered in the manifest (`missing` /
+  `partial`, same semantics as `write_gene_manifest`: covered_frac < 0.9).
+  `scope=cross_canvas` means a hit locus has members in ≥2 declared canvases
+  (conserved loci); `canvas_member` means only this canvas has members (an
+  annotated gene of this canvas, still expected).
+- **Anchoring and readmission** (`target::panassist_merge`, after Phase B and
+  before the Phase C cross-species pile-back): build a `TargetIndex` on this
+  canvas's problem-region subset (same `seed_k=21` / `min_anchors=2` / 2×
+  dominance rule as the main DNA channel) and run `place_contig` over the
+  graveyard candidates. A hit is registered only if it **actually increases
+  covered bases of at least one previously non-full gene body** (resurrection
+  is for locus presence, not flank filling; otherwise rolled back, no
+  placement appended). Accepted hits append
+  `TargetPlacement{source:PanRescue}` to `region.placements` and fill the
+  region consensus sequence via `paint_placement` **only into N positions**
+  (existing bases untouched, same semantics as xspecies). Phase D then
+  computes manifest / pseudo / placements at write time: manifest `sources`
+  gains `panrescue` and its `placements` count includes readmitted
+  placements; the pseudo placement ordering puts `panrescue` last
+  (source_rank=6) and still fills only N; `target_summary.json` gains
+  `pan_problem_regions / pan_rescue_placements / pan_rescue_bp /
+  pan_rescue_regions` only when assist is on; the pan-level
+  `out.assembly_stats.json` gains a `pan_graph_assist` object (totals
+  `graveyard/rejects_short/candidates/anchored/readmitted/painted_bp` plus
+  `per_species` per-canvas counts).
+- **Adjudication table** `out.pan_graveyard.tsv` (`#pan-graveyard v1`):
+  columns `ledger_idx reason len cov_mean species region locus verdict
+  basis`. Row order: readmitted rows first (canvas declaration order →
+  region index → ledger index; `species`=canvas, `region`=1-based,
+  `locus`=hit `L{id}` (comma-joined), `verdict=readmitted`,
+  `basis={scope}:{status}`, e.g. `cross_canvas:missing`), then the
+  un-resurrected rows in ledger order (`reject_short` with `len<min_len`;
+  `candidate` with `unanchored`). Fully auditable: every ledger entry
+  appears either in a readmitted row or in a tail verdict row.
+- **P1 dosage gate (paralog: keep rather than delete)**: `panloci::
+  expect_copies_for_regions` computes the cross-canvas expected copy number
+  per region (region → gene → pan locus's max deduplicated member count over
+  declared canvases; no hit = 1). A region with expected N ≥2 divides the
+  allele-purge coverage ceiling by N (`max_cov_frac ÷ N`, the same
+  `comparable_pair` gate location as the `--ploidy` scaling) — tandem copy
+  pairs that the diploid prior would misjudge as alleles at low/half depth no
+  longer swallow each other (tighten only, never relax); N≤1 is byte-identical
+  to the off state.
+- **Drift semantics and boundaries**: with assist off there is no
+  `pan_graveyard.tsv`, no `panrescue` source, no `pan_*` JSON keys, and all
+  artifacts are byte-identical to the flag-less run (asserted with md5 in the
+  e2e fixture `work/pan_assist_e2e.py`). With assist on, only the affected
+  canvas's placements / manifest / pseudo / genes / regions / summary drift
+  (`--pan-graph-assist --pan-graph-assist-min-len 100000` produces an
+  empty-resurrection arm whose target artifacts are byte-identical to OFF;
+  the only difference is the appended `pan_*` JSON keys — a positive control
+  in the fixture). The P1 dosage gate changes allele/purged results on
+  canvases with declared multi-copy loci (in the fixture the `expect=2`
+  region merges two pairs in OFF but only the `expect=1` pair in ON): this is
+  intended semantics, not a byte-identity promise.
+- **Synthetic e2e fixture** `work/pan_assist_e2e.py`: a k=17 reads-driven
+  scenario (a high-depth main branch plus a low-depth side branch Y that the
+  bubble rule drops into the ledger; canvas B's only coverable gene `EB` is
+  exactly the Y-branch sequence, so OFF is missing / borrows a 27%-identity
+  fake sequence via xspecies); in ON the locus is anchored back from the
+  graveyard (anchors=511, 531 N filled, identity 1.0000,
+  `sources=panrescue`), `missing_regions` 1→0. It also includes a
+  `--contigs`-fed `expect_copies=2` dosage-gate positive/negative control
+  and 8 mutual-exclusion / companion-flag error assertions.

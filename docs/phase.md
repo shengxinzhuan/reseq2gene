@@ -26,11 +26,21 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   每个画布的 anchors+len，全部可溯源）+ `out.phase_locus.tsv`（与 pan 总表同样
   的单元格 + `lineage` 判定列，命中阈值 = 覆盖 ≥ span/10，防止邻近定位的窗口
   边缘 bleed 假命中）。
-- **QC**：`--phase-lineages 系=画布,…` 给出谱系先验（例如 F1 每个 locus 在每个
-  系中恰好命中 1 个），运行提示直接报告“恰好命中 1 系的位点数 N / 总 locus”；
-  系的成员可以是画布名的任意组合，按谱系定义即可。lineages 是可选 QC 标注，
-  不影响输出；修改系属定义后可以从 `out.phase_locus.tsv` 的 covered 列离线
-  重算，无需重跑。
+- **系谱先验与归属**：`--phase-lineages 系=画布,…` 给出谱系分组（例如 F1
+  每个 locus 在每个系中恰好命中 1 个），运行提示直接报告“恰好命中 1 系的位点
+  数 N / 总 locus”。给出 lineages 时，归属先照旧做逐画布竞争；**只当旧判为
+  `ambig` 时才用 lineage 做单调复活**——先按系汇总 anchors 做系间竞争（系间
+  需 `--phase-margin`），再在获胜系内按画布竞争（系内同样需 margin），两级
+  都过才升级为 owner，否则保留旧 `ambig` 及原因；旧 owner 绝不降级。未覆盖
+  物种各自视为单元素系；不给 lineages 时就是逐画布竞争。这样既能救回被
+  “另一系弱画布”压成 margin 二义的本系强信号，又不会把原本明确的 owner 改成
+  ambig。系属定义本身仍可从 `out.phase_locus.tsv` 的 covered 列离线重算 QC。
+- **画布内 dup 分组**：分相重抽取与共识/单参考同源——默认 auto dupscan
+  （`--no-dup-groups` 关闭；`RESEQ_PAN_DUP_LOCI=1` 回旧 pan-loci 同物种分组）。
+- **分相重抽取填充缓存**：带 `--phase` 时，共识 pass 的 `--fill-gaps` /
+  `--local-assemble` 顺带收集每个位置候选与每 region 统计（不再二次扫 reads），
+  分相重抽取在相同 region 集合上直接套用（只按当前 N mask 重放并精确重算统计）；
+  `RESEQ_PHASE_NO_FILL_CACHE=1` 可退回旧路径做对照。
 - 适用于 2–8 张画布（N 路通用；二倍体/二分场景即 N=2）；不带 `--phase` 的
   共识视图逐字节不变。合成四路 F1 测试数据 14 条断言全部通过：owner 明确的
   位点、串联双拷贝的两系切片各取一份（`S2of2` 被点名）、等距位点 `ambig:tie`、

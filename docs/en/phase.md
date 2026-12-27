@@ -32,13 +32,28 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   (the same cells as the pan table plus a `lineage` verdict column; the hit
   threshold is coverage ≥ span/10, preventing edge bleed from neighbouring
   placements from faking a hit).
-- **QC**: `--phase-lineages lineage=canvas,…` states the pedigree prior (for
-  example, an F1 hits exactly one canvas per lineage at each locus), and the
-  run banner reports "exactly-1 lineages: N / total loci"; lineage members
-  can be any grouping of canvas names, defined from the pedigree. `lineages`
-  is an optional QC annotation that does not affect output; after changing a
-  lineage definition, the covered column of `out.phase_locus.tsv` lets you
-  recompute offline without re-running.
+- **Pedigree prior and assignment**: `--phase-lineages lineage=canvas,…`
+  gives the lineage grouping (for example, an F1 hits exactly one canvas per
+  lineage at each locus), and the banner reports "exactly-1 lineages: N /
+  total loci". When lineages are given, assignment first runs the old
+  per-canvas competition; **only when the old verdict is `ambig` does lineage
+  information perform a monotonic rescue** — compare summed anchors per lineage
+  (lineages need `--phase-margin`), then canvases inside the winning lineage
+  (same margin within lineage); both levels must pass to upgrade to owner,
+  otherwise the old `ambig` and its reason are kept; old owners are never
+  demoted. Uncovered species act as singleton lineages; without lineages it
+  is the plain per-canvas competition. Lineage definitions can still be
+  recomputed offline from the covered column of `out.phase_locus.tsv` for QC.
+- **Within-canvas dup grouping**: phase re-extraction matches the
+  consensus/single-reference default — auto dupscan (`--no-dup-groups` turns
+  it off; `RESEQ_PAN_DUP_LOCI=1` restores the old pan-loci within-species
+  grouping).
+- **Fill cache for phase re-extraction**: with `--phase`, the consensus pass
+  of `--fill-gaps` / `--local-assemble` also collects per-position candidates
+  and per-region stats (no second reads scan); phase re-extraction replays
+  them on the identical region set (applying only to the current N mask with
+  exact stats). `RESEQ_PHASE_NO_FILL_CACHE=1` falls back to the old path for
+  comparison.
 - Works for 2–8 canvases (N-way general; the two-way case is N=2); the
   consensus view (without `--phase`) stays byte-identical. A synthetic
   four-way F1 test passes all 14 assertions: clean owners, a tandem pair split

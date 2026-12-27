@@ -12,7 +12,7 @@
 //! - 计数用原子数组，批次内并行；计数和与线程调度无关，结果确定。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
@@ -402,6 +402,236 @@ fn fill_region_gaps_cached_impl(
     )
 }
 
+/// 连续 N 段（region 内坐标）：只对 N 位置建紧凑计数槽，避免为全 region
+/// 长度分配 4×u32 原子数组与逐位决策扫描。`slot` 是该段首个 N 在紧凑数组
+/// 里的槽号（每槽 4 个碱基计数）。
+#[derive(Clone, Copy)]
+struct NRun {
+    start: usize,
+    len: usize,
+    slot: usize,
+}
+
+fn n_runs_for_seq(seq: &[u8]) -> Vec<NRun> {
+    let mut runs = Vec::new();
+    let mut slot = 0usize;
+    let mut off = 0usize;
+    let n = seq.len();
+    while off < n {
+        if seq[off] == b'N' {
+            let s = off;
+            while off < n && seq[off] == b'N' {
+                off += 1;
+            }
+            let len = off - s;
+            runs.push(NRun {
+                start: s,
+                len,
+                slot,
+            });
+            slot += len;
+        } else {
+            off += 1;
+        }
+    }
+    runs
+}
+
+/// `count_read` 的紧凑版：只在落入 N 段的位置累加计数（与旧实现把非 N
+/// 位置计数后丢弃逐字节等价）；返回是否锚定（与旧实现同：所锚定 region
+/// 无 N 时返回 false）。
+#[allow(clippy::too_many_arguments)]
+fn count_read_nruns(
+    index: &RegionLocIndex,
+    regions: &[TargetRegion],
+    nruns: &[Vec<NRun>],
+    counts: &[Box<[AtomicU32]>],
+    seq: &[u8],
+    p: &GapFillParams,
+    hits: &mut Vec<(u32, bool, i64)>,
+) -> bool {
+    let Some((rid, start, plus)) = index.anchor(seq, p, hits) else {
+        return false;
+    };
+    let Some(runs) = nruns.get(rid) else {
+        return false;
+    };
+    let Some(arr) = counts.get(rid) else {
+        return false;
+    };
+    if runs.is_empty() || arr.is_empty() {
+        return false;
+    }
+    let r = &regions[rid];
+    let rlen = r.seq.len() as i64;
+    let l = seq.len() as i64;
+    let lo = start.max(0);
+    let hi = (start + l).min(rlen);
+    if lo < hi {
+        let mut k = runs.partition_point(|run| (run.start + run.len) as i64 <= lo);
+        while k < runs.len() {
+            let run = &runs[k];
+            let a = run.start as i64;
+            if a >= hi {
+                break;
+            }
+            let b = (run.start + run.len) as i64;
+            let ia = a.max(lo);
+            let ib = b.min(hi);
+            if ia < ib {
+                for off in ia..ib {
+                    let i = if plus {
+                        off - start
+                    } else {
+                        start + l - 1 - off
+                    };
+                    if i < 0 || i as usize >= seq.len() {
+                        continue;
+                    }
+                    let base = seq[i as usize];
+                    let base = if plus { base } else { comp(base) };
+                    let Some(bi) = base_idx(base) else {
+                        continue;
+                    };
+                    let slot = run.slot + (off as usize - run.start);
+                    arr[4 * slot + bi].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            k += 1;
+        }
+    }
+    true
+}
+
+fn process_batch_nruns(
+    batch: &[ReadPair],
+    index: &RegionLocIndex,
+    regions: &[TargetRegion],
+    nruns: &[Vec<NRun>],
+    counts: &[Box<[AtomicU32]>],
+    p: &GapFillParams,
+) -> (u64, u64) {
+    let chunk = (batch.len() / rayon::current_num_threads().max(1)).max(256);
+    batch
+        .par_chunks(chunk)
+        .map(|chunk| {
+            let mut hits: Vec<(u32, bool, i64)> = Vec::with_capacity(64);
+            let mut reads = 0u64;
+            let mut anchored = 0u64;
+            for (s1, s2) in chunk {
+                for seq in [s1.as_slice(), s2.as_slice()] {
+                    if seq.is_empty() {
+                        continue;
+                    }
+                    reads += 1;
+                    if count_read_nruns(index, regions, nruns, counts, seq, p, &mut hits) {
+                        anchored += 1;
+                    }
+                }
+            }
+            (reads, anchored)
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+/// 无列计数需求时的快速路径（--fill-gaps 常态；--ploidy-read-ref 仍走完整
+/// 列计数旧路径）。输出与旧路径逐字节一致。
+fn fill_region_gaps_without_cols(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    feed: &mut impl FnMut(&mut dyn FnMut(&[ReadPair])) -> Result<(), CommonError>,
+    p: &GapFillParams,
+    stats: &mut GapFillStats,
+) -> Result<(), CommonError> {
+    let k = p.k.max(1);
+    let index = RegionLocIndex::build(refs, regions, k);
+    let nruns: Vec<Vec<NRun>> = regions.par_iter().map(|r| n_runs_for_seq(&r.seq)).collect();
+    let counts: Vec<Box<[AtomicU32]>> = nruns
+        .par_iter()
+        .map(|runs| {
+            let total: usize = runs.iter().map(|r| r.len).sum();
+            if total == 0 {
+                Vec::new().into_boxed_slice()
+            } else {
+                (0..4 * total)
+                    .map(|_| AtomicU32::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            }
+        })
+        .collect();
+    feed(&mut |batch| {
+        if batch.is_empty() {
+            return;
+        }
+        let (reads, anchored) = process_batch_nruns(batch, &index, regions, &nruns, &counts, p);
+        stats.reads += reads;
+        stats.anchored_reads += anchored;
+    })?;
+    let decisions: Vec<Vec<(usize, u8)>> = nruns
+        .par_iter()
+        .zip(counts.par_iter())
+        .enumerate()
+        .map(|(ri, (runs, arr))| {
+            let mut out: Vec<(usize, u8)> = Vec::new();
+            if runs.is_empty() || arr.is_empty() {
+                return out;
+            }
+            let r = &regions[ri];
+            let refseq = &refs[r.def.seqid_idx].seq;
+            let rstart = r.def.start.max(0) as usize;
+            for run in runs {
+                for k in 0..run.len {
+                    let off = run.start + k;
+                    let slot = run.slot + k;
+                    let c = [
+                        arr[4 * slot].load(Ordering::Relaxed),
+                        arr[4 * slot + 1].load(Ordering::Relaxed),
+                        arr[4 * slot + 2].load(Ordering::Relaxed),
+                        arr[4 * slot + 3].load(Ordering::Relaxed),
+                    ];
+                    let total: u32 = c.iter().sum();
+                    if total < p.min_depth {
+                        continue;
+                    }
+                    let max = *c.iter().max().unwrap();
+                    if (max as f64) < p.min_frac * total as f64 {
+                        continue;
+                    }
+                    let mut chosen = 0usize;
+                    let mut best = 0u32;
+                    for (i, &v) in c.iter().enumerate() {
+                        if v > best {
+                            best = v;
+                            chosen = i;
+                        }
+                    }
+                    if let Some(rb) = refseq.get(rstart + off).copied().and_then(base_idx) {
+                        if c[rb] == max {
+                            chosen = rb;
+                        }
+                    }
+                    out.push((off, base_of(chosen)));
+                }
+            }
+            out
+        })
+        .collect();
+    for (ri, fills) in decisions.into_iter().enumerate() {
+        if fills.is_empty() {
+            continue;
+        }
+        stats.regions_touched += 1;
+        stats.filled_positions += fills.len() as u64;
+        let r = &mut regions[ri];
+        for (off, b) in fills {
+            r.seq[off] = b;
+        }
+        r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
+    }
+    Ok(())
+}
+
 fn fill_region_gaps_with(
     regions: &mut [TargetRegion],
     refs: &[RefRecord],
@@ -411,6 +641,10 @@ fn fill_region_gaps_with(
 ) -> Result<(GapFillStats, Option<ReadColumnCounts>), CommonError> {
     let mut stats = GapFillStats::default();
     if regions.is_empty() {
+        return Ok((stats, None));
+    }
+    if !collect_cols {
+        fill_region_gaps_without_cols(regions, refs, &mut feed, p, &mut stats)?;
         return Ok((stats, None));
     }
     let k = p.k.max(1);
@@ -530,6 +764,260 @@ fn fill_region_gaps_with(
             .collect(),
     });
     Ok((stats, out_cols))
+}
+
+/// 给 `--phase` 用的 gapfill 候选缓存：一次 reads 扫描同时算出每个 region
+/// 每个位置的"如果该位是 N 会填什么碱基"（0=不填；否则 A/C/G/T），
+/// 以及每个 region 的锚定 read 端数。phase 分相重抽取直接按当前 N 掩码
+/// 套用，无需再扫 reads；统计（reads / anchored / filled / regions）按原始
+/// had-N 语义精确重建。
+#[derive(Debug, Default, Clone)]
+pub struct GapFillCache {
+    pub cand: Vec<Vec<u8>>,
+    pub anchored_by_region: Vec<u64>,
+    pub reads: u64,
+}
+
+impl GapFillCache {
+    /// 把候选缓存按当前 region.seq 的 N 位置套用（只填 N），返回与重跑
+    /// `gapfill` 逐项一致的统计（reads/anchored/filled/regions）。
+    pub fn apply(&self, regions: &mut [TargetRegion]) -> GapFillStats {
+        let mut st = GapFillStats {
+            reads: self.reads,
+            ..Default::default()
+        };
+        for (ri, r) in regions.iter_mut().enumerate() {
+            let had_n = r.seq.contains(&b'N');
+            if had_n {
+                st.anchored_reads += self.anchored_by_region.get(ri).copied().unwrap_or(0);
+            }
+            let Some(cand) = self.cand.get(ri) else {
+                continue;
+            };
+            if cand.len() != r.seq.len() {
+                continue;
+            }
+            let mut nfill = 0u64;
+            for (off, &bc) in cand.iter().enumerate() {
+                if r.seq[off] == b'N' && bc != 0 {
+                    r.seq[off] = bc;
+                    nfill += 1;
+                }
+            }
+            if nfill > 0 {
+                st.regions_touched += 1;
+                st.filled_positions += nfill;
+                r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
+            }
+        }
+        st
+    }
+}
+
+/// 收集候选缓存的全位置计数版 read 累加（与 `count_read` 同样的锚定判据，
+/// 但不过滤 N 位置；每个成功锚定的 read 端计入其所落 region 的 anchored 计数）。
+#[allow(clippy::too_many_arguments)]
+fn count_read_all(
+    index: &RegionLocIndex,
+    regions: &[TargetRegion],
+    counts: &[Box<[AtomicU32]>],
+    anchored: &[AtomicU64],
+    seq: &[u8],
+    p: &GapFillParams,
+    hits: &mut Vec<(u32, bool, i64)>,
+) -> bool {
+    let Some((rid, start, plus)) = index.anchor(seq, p, hits) else {
+        return false;
+    };
+    let Some(arr) = counts.get(rid) else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    anchored[rid].fetch_add(1, Ordering::Relaxed);
+    let r = &regions[rid];
+    let rlen = r.seq.len() as i64;
+    let l = seq.len() as i64;
+    for (i, &b) in seq.iter().enumerate() {
+        let b = if plus { b } else { comp(b) };
+        let Some(bi) = base_idx(b) else {
+            continue;
+        };
+        let off = if plus {
+            start + i as i64
+        } else {
+            start + (l - 1 - i as i64)
+        };
+        if off < 0 || off >= rlen {
+            continue;
+        }
+        arr[4 * off as usize + bi].fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+fn process_batch_all(
+    batch: &[ReadPair],
+    index: &RegionLocIndex,
+    regions: &[TargetRegion],
+    counts: &[Box<[AtomicU32]>],
+    anchored: &[AtomicU64],
+    p: &GapFillParams,
+) -> u64 {
+    let chunk = (batch.len() / rayon::current_num_threads().max(1)).max(256);
+    batch
+        .par_chunks(chunk)
+        .map(|chunk| {
+            let mut hits: Vec<(u32, bool, i64)> = Vec::with_capacity(64);
+            let mut reads = 0u64;
+            for (s1, s2) in chunk {
+                for seq in [s1.as_slice(), s2.as_slice()] {
+                    if seq.is_empty() {
+                        continue;
+                    }
+                    reads += 1;
+                    let _ = count_read_all(index, regions, counts, anchored, seq, p, &mut hits);
+                }
+            }
+            reads
+        })
+        .reduce(|| 0, |a, b| a + b)
+}
+
+fn fill_region_gaps_collect_with(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    mut feed: impl FnMut(&mut dyn FnMut(&[ReadPair])) -> Result<(), CommonError>,
+    p: &GapFillParams,
+) -> Result<(GapFillStats, GapFillCache), CommonError> {
+    let k = p.k.max(1);
+    let index = RegionLocIndex::build(refs, regions, k);
+    let counts: Vec<Box<[AtomicU32]>> = regions
+        .par_iter()
+        .map(|r| {
+            (0..4 * r.seq.len())
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .collect();
+    let anchored: Vec<AtomicU64> = (0..regions.len()).map(|_| AtomicU64::new(0)).collect();
+    let mut reads = 0u64;
+    feed(&mut |batch| {
+        if batch.is_empty() {
+            return;
+        }
+        reads += process_batch_all(batch, &index, regions, &counts, &anchored, p);
+    })?;
+    let anchored_by_region: Vec<u64> = anchored.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    let cand: Vec<Vec<u8>> = regions
+        .par_iter()
+        .zip(counts.par_iter())
+        .map(|(r, arr)| {
+            let mut out = vec![0u8; r.seq.len()];
+            if arr.is_empty() {
+                return out;
+            }
+            let refseq = &refs[r.def.seqid_idx].seq;
+            let rstart = r.def.start.max(0) as usize;
+            for (off, slot) in out.iter_mut().enumerate() {
+                let c = [
+                    arr[4 * off].load(Ordering::Relaxed),
+                    arr[4 * off + 1].load(Ordering::Relaxed),
+                    arr[4 * off + 2].load(Ordering::Relaxed),
+                    arr[4 * off + 3].load(Ordering::Relaxed),
+                ];
+                let total: u32 = c.iter().sum();
+                if total < p.min_depth {
+                    continue;
+                }
+                let max = *c.iter().max().unwrap();
+                if (max as f64) < p.min_frac * total as f64 {
+                    continue;
+                }
+                let mut chosen = 0usize;
+                let mut best = 0u32;
+                for (i, &v) in c.iter().enumerate() {
+                    if v > best {
+                        best = v;
+                        chosen = i;
+                    }
+                }
+                if let Some(rb) = refseq.get(rstart + off).copied().and_then(base_idx) {
+                    if c[rb] == max {
+                        chosen = rb;
+                    }
+                }
+                *slot = base_of(chosen);
+            }
+            out
+        })
+        .collect();
+    let cache = GapFillCache {
+        cand,
+        anchored_by_region,
+        reads,
+    };
+    let mut st = cache.apply(regions);
+    // apply 不涉及 reads/anchored 的 source 区分；reads 已填入 st；这里无须复制。
+    let _ = &mut st;
+    // apply 已按 had-N 汇总 anchored 与 filled；与原始容器语义一致。
+    Ok((st, cache))
+}
+
+/// 复用计数阶段缓存 reads，收集 gapfill 候选缓存（供 `--phase` 分相复用）。
+pub fn fill_region_gaps_cached_collect(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    cache: &ReadCache,
+    p: &GapFillParams,
+) -> Result<(GapFillStats, GapFillCache), CommonError> {
+    if regions.is_empty() || cache.is_empty() {
+        return Ok((GapFillStats::default(), GapFillCache::default()));
+    }
+    fill_region_gaps_collect_with(
+        regions,
+        refs,
+        |cb| {
+            cache.for_each_batch(BATCH_PAIRS, |b| cb(b));
+            Ok(())
+        },
+        p,
+    )
+}
+
+/// 文件流建 reads 路径的 gapfill 候选缓存收集。
+pub fn fill_region_gaps_collect(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    left: &[PathBuf],
+    right: &[PathBuf],
+    seq_type: SeqType,
+    p: &GapFillParams,
+) -> Result<(GapFillStats, GapFillCache), CommonError> {
+    if regions.is_empty() || left.is_empty() {
+        return Ok((GapFillStats::default(), GapFillCache::default()));
+    }
+    let mut batch: Vec<ReadPair> = Vec::with_capacity(BATCH_PAIRS);
+    fill_region_gaps_collect_with(
+        regions,
+        refs,
+        |cb| {
+            for_each_read(left, right, seq_type, |a, b| {
+                batch.push((a.to_vec(), b.to_vec()));
+                if batch.len() >= BATCH_PAIRS {
+                    cb(&batch);
+                    batch.clear();
+                }
+            })?;
+            if !batch.is_empty() {
+                cb(&batch);
+            }
+            Ok(())
+        },
+        p,
+    )
 }
 
 #[cfg(test)]

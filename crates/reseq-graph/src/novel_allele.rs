@@ -140,6 +140,7 @@ fn source_rank(s: PlacementSource) -> u8 {
         PlacementSource::Pe => 3,
         PlacementSource::PeNovel => 4,
         PlacementSource::Orf => 5,
+        PlacementSource::PanRescue => 6,
     }
 }
 

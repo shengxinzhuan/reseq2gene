@@ -51,6 +51,7 @@ type RegionAsmOut = (
     bool,
     AssembledExtra,
     Vec<(u32, u32)>,
+    Option<Vec<u8>>,
 );
 
 #[derive(Debug, Clone)]
@@ -111,6 +112,73 @@ pub struct LocalAsmEvidence {
     /// 每 region 的 placement 索引对：同一 read 完整包含两条 placement 序列
     /// 的共现连锁证据（仅 `--ploidy-read-phase` / collect_phase 收集）。
     pub phase_links: Vec<Vec<(u32, u32)>>,
+}
+
+/// `--phase` 分相复用的 local-assembly 候选缓存：一次 reads 扫描把每个
+/// region 每个位置的"若为 N 则填什么碱基"以及每 region 的统计元数据缓存，
+/// 分相重抽取直接按当前 N 掩码套用（无需重跑分箱/局部组装）。
+#[derive(Debug, Default, Clone)]
+pub struct LocalAsmCache {
+    /// 每 region 每位置候选碱基（0=不填；否则 A/C/G/T）；空 = 无候选。
+    pub cand: Vec<Vec<u8>>,
+    /// 每 region 分箱 read 数（`reads.len()`，含低于 min_reads 的）。
+    pub binned_reads: Vec<u64>,
+    /// 每 region assemble_region 返回的 contig 数与 bp。
+    pub ncontig: Vec<u32>,
+    pub contig_bp: Vec<u64>,
+    pub reads_seen: u64,
+    pub reads_binned: u64,
+    pub pairs_binned: u64,
+}
+
+impl LocalAsmCache {
+    /// 把候选缓存套用到当前 regions（只填 N），返回与重跑 local-assembly
+    /// 逐项一致的统计（attempted/skipped/contigs/filled）。
+    pub fn apply(&self, regions: &mut [TargetRegion], p: &LocalAsmParams) -> LocalAsmStats {
+        let mut st = LocalAsmStats {
+            reads_seen: self.reads_seen,
+            reads_binned: self.reads_binned,
+            pairs_binned: self.pairs_binned,
+            ..Default::default()
+        };
+        for (ri, r) in regions.iter_mut().enumerate() {
+            if !r.seq.contains(&b'N') {
+                continue;
+            }
+            let binned = self.binned_reads.get(ri).copied().unwrap_or(0) as usize;
+            if binned >= p.min_reads {
+                st.regions_attempted += 1;
+                if binned > p.max_reads {
+                    st.skipped_big += 1;
+                }
+                let nc = self.ncontig.get(ri).copied().unwrap_or(0) as usize;
+                if nc > 0 {
+                    st.regions_with_contigs += 1;
+                    st.contigs += nc;
+                    st.contig_bp += self.contig_bp.get(ri).copied().unwrap_or(0);
+                }
+            }
+            let Some(cand) = self.cand.get(ri) else {
+                continue;
+            };
+            if cand.len() != r.seq.len() {
+                continue;
+            }
+            let mut nfill = 0u64;
+            for (off, &bc) in cand.iter().enumerate() {
+                if r.seq[off] == b'N' && bc != 0 {
+                    r.seq[off] = bc;
+                    nfill += 1;
+                }
+            }
+            if nfill > 0 {
+                st.regions_filled += 1;
+                st.filled_positions += nfill;
+                r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
+            }
+        }
+        st
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -403,11 +471,44 @@ fn chain_unitigs(
     out
 }
 
+#[derive(Clone, Copy)]
+struct NRun {
+    start: usize,
+    len: usize,
+    slot: usize,
+}
+
+fn n_runs_for_seq(seq: &[u8]) -> Vec<NRun> {
+    let mut runs = Vec::new();
+    let mut slot = 0usize;
+    let mut off = 0usize;
+    let n = seq.len();
+    while off < n {
+        if seq[off] == b'N' {
+            let s = off;
+            while off < n && seq[off] == b'N' {
+                off += 1;
+            }
+            let len = off - s;
+            runs.push(NRun {
+                start: s,
+                len,
+                slot,
+            });
+            slot += len;
+        } else {
+            off += 1;
+        }
+    }
+    runs
+}
+
 /// 把一个 contig 按唯一 k-mer offset 分段投影到 region 的 N 位置计数。
 fn project_contig(
     contig: &[u8],
     r: &TargetRegion,
     idx: &LocalRefIndex,
+    runs: &[NRun],
     counts: &mut [[u32; 4]],
     p: &LocalAsmParams,
 ) -> (u64, Option<(i64, bool, usize)>) {
@@ -444,18 +545,46 @@ fn project_contig(
                 _ => best = Some((key, c)),
             }
         }
-        for j in off..off + k {
-            let rp = if plus {
-                offset + j as i64
-            } else {
-                offset + l - 1 - j as i64
-            };
-            if rp < 0 || rp >= rlen {
-                continue;
-            }
-            let b = if plus { contig[j] } else { comp(contig[j]) };
-            if let Some(bi) = base_idx(b) {
-                counts[rp as usize][bi] += 1;
+        // 只更新 N 位置的紧凑计数（counts 槽 = NRun.slot + (rp - run.start)）。
+        let (r_lo, r_hi) = if plus {
+            let lo = offset + off as i64;
+            (lo, lo + k as i64)
+        } else {
+            let lo = offset + l - off as i64 - k as i64;
+            (lo, lo + k as i64)
+        };
+        let lo = r_lo.max(0);
+        let hi = r_hi.min(rlen);
+        if lo < hi {
+            let mut ri = runs.partition_point(|run| (run.start + run.len) as i64 <= lo);
+            while ri < runs.len() {
+                let run = &runs[ri];
+                let a = run.start as i64;
+                if a >= hi {
+                    break;
+                }
+                let b_end = (run.start + run.len) as i64;
+                let ia = a.max(lo);
+                let ib = b_end.min(hi);
+                if ia < ib {
+                    for rp in ia..ib {
+                        let j = if plus {
+                            rp - offset
+                        } else {
+                            offset + l - 1 - rp
+                        };
+                        if j < 0 || j as usize >= contig.len() {
+                            continue;
+                        }
+                        let base = contig[j as usize];
+                        let b = if plus { base } else { comp(base) };
+                        if let Some(bi) = base_idx(b) {
+                            let slot = run.slot + (rp as usize - run.start);
+                            counts[slot][bi] += 1;
+                        }
+                    }
+                }
+                ri += 1;
             }
         }
     });
@@ -622,7 +751,8 @@ fn assemble_region(
     refs: &[RefRecord],
     reads: &[Vec<u8>],
     p: &LocalAsmParams,
-) -> (usize, u64, FillList, AssembledExtra) {
+    collect_candidates: bool,
+) -> (usize, u64, FillList, AssembledExtra, Option<Vec<u8>>) {
     let mut counter = CompactCounter::new();
     for s in reads {
         kmer::for_each_kmer(s, p.k, |x| counter.add(x));
@@ -634,16 +764,30 @@ fn assemble_region(
     let unitigs = build_unitigs_for_bucket(&view, p.k);
     let contigs = chain_unitigs(&unitigs, p.k, p.min_contig_bp, p.max_branch);
     if contigs.is_empty() {
-        return (0, 0, Vec::new(), Vec::new());
+        return (0, 0, Vec::new(), Vec::new(), None);
     }
     let idx = LocalRefIndex::build(refs, r, p.anchor_k);
-    let mut counts: Vec<[u32; 4]> = vec![[0u32; 4]; r.seq.len()];
+    let runs = if collect_candidates {
+        if r.seq.is_empty() {
+            Vec::new()
+        } else {
+            vec![NRun {
+                start: 0,
+                len: r.seq.len(),
+                slot: 0,
+            }]
+        }
+    } else {
+        n_runs_for_seq(&r.seq)
+    };
+    let total_n: usize = runs.iter().map(|run| run.len).sum();
+    let mut counts: Vec<[u32; 4]> = vec![[0u32; 4]; total_n];
     let mut contig_bp = 0u64;
     let mut mapped = 0usize;
     let mut extras: Vec<(Vec<u8>, f64, TargetPlacement)> = Vec::new();
     for (c, cov_mean) in &contigs {
         contig_bp += c.len() as u64;
-        let (hits, place) = project_contig(c, r, &idx, &mut counts, p);
+        let (hits, place) = project_contig(c, r, &idx, &runs, &mut counts, p);
         if hits > 0 {
             mapped += 1;
             if let Some((start, flip, anchors)) = place {
@@ -664,39 +808,61 @@ fn assemble_region(
         }
     }
     if mapped == 0 {
-        return (0, contig_bp, Vec::new(), Vec::new());
+        return (
+            0,
+            contig_bp,
+            Vec::new(),
+            Vec::new(),
+            if collect_candidates {
+                Some(Vec::new())
+            } else {
+                None
+            },
+        );
     }
     let refseq = &refs[r.def.seqid_idx].seq;
     let rstart = r.def.start.max(0) as usize;
     let mut fills: Vec<(usize, u8)> = Vec::new();
-    for (off, c) in counts.iter().enumerate() {
-        if r.seq[off] != b'N' {
-            continue;
-        }
-        let total: u32 = c.iter().sum();
-        if total < p.min_depth {
-            continue;
-        }
-        let max = *c.iter().max().unwrap();
-        if (max as f64) < p.min_frac * total as f64 {
-            continue;
-        }
-        let mut chosen = 0usize;
-        let mut best = 0u32;
-        for (i, &v) in c.iter().enumerate() {
-            if v > best {
-                best = v;
-                chosen = i;
+    let mut cand = if collect_candidates {
+        Some(vec![0u8; r.seq.len()])
+    } else {
+        None
+    };
+    for run in &runs {
+        for kk in 0..run.len {
+            let off = run.start + kk;
+            let c = &counts[run.slot + kk];
+            let total: u32 = c.iter().sum();
+            if total < p.min_depth {
+                continue;
+            }
+            let max = *c.iter().max().unwrap();
+            if (max as f64) < p.min_frac * total as f64 {
+                continue;
+            }
+            let mut chosen = 0usize;
+            let mut best = 0u32;
+            for (i, &v) in c.iter().enumerate() {
+                if v > best {
+                    best = v;
+                    chosen = i;
+                }
+            }
+            if let Some(rb) = refseq.get(rstart + off).copied().and_then(base_idx) {
+                if c[rb] == max {
+                    chosen = rb;
+                }
+            }
+            let base = base_of(chosen);
+            if let Some(cv) = cand.as_mut() {
+                cv[off] = base;
+            }
+            if r.seq[off] == b'N' {
+                fills.push((off, base));
             }
         }
-        if let Some(rb) = refseq.get(rstart + off).copied().and_then(base_idx) {
-            if c[rb] == max {
-                chosen = rb;
-            }
-        }
-        fills.push((off, base_of(chosen)));
     }
-    (contigs.len(), contig_bp, fills, extras)
+    (contigs.len(), contig_bp, fills, extras, cand)
 }
 
 fn bin_path(dir: &Path, b: usize) -> PathBuf {
@@ -729,8 +895,23 @@ fn fresh_work_dir(base: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// 流式读取一个分箱 bin：`[u32 rid][u32 len][bytes]` 重复记录。
-/// 不再一次性 `fs::read` 整个 bin，并严格拒绝截断/越界 rid。
+/// 分箱 bin 记录：`[u32 rid][u32 len|flags][payload]`。
+/// 常态 payload 为 2-bit 打包碱基（A/C/G/T=0..3，4 bp/byte，体积 1/4）；
+/// 含非 ACGT 字符时置高位的 RAW 标志并回退原始字节（逐字节无损）。
+const BIN_RAW_FLAG: u32 = 1 << 31;
+
+#[inline]
+fn bin_pack_base(b: u8) -> Option<u8> {
+    match b {
+        b'A' => Some(0),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
+    }
+}
+
+/// 流式读取一个分箱 bin，并严格拒绝截断/越界 rid。
 fn read_bin(path: &Path, nregions: usize) -> Result<FxHashMap<u32, Vec<Vec<u8>>>, CommonError> {
     let file = File::open(path)?;
     let mut r = BufReader::with_capacity(1 << 20, file);
@@ -743,23 +924,61 @@ fn read_bin(path: &Path, nregions: usize) -> Result<FxHashMap<u32, Vec<Vec<u8>>>
         }
         r.read_exact(&mut hdr[1..])?;
         let rid = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let lf = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let raw = (lf & BIN_RAW_FLAG) != 0;
+        let len = (lf & !BIN_RAW_FLAG) as usize;
         if rid as usize >= nregions {
             return Err(CommonError::Param(format!(
                 "bin region 索引越界: rid={rid} nregions={nregions}"
             )));
         }
         let mut seq = vec![0u8; len];
-        r.read_exact(&mut seq)?;
+        if raw {
+            r.read_exact(&mut seq)?;
+        } else {
+            let nbytes = len.div_ceil(4);
+            let mut packed = vec![0u8; nbytes];
+            r.read_exact(&mut packed)?;
+            const DEC: [u8; 4] = [b'A', b'C', b'G', b'T'];
+            for (i, b) in seq.iter_mut().enumerate() {
+                let code = (packed[i / 4] >> ((i % 4) * 2)) & 3;
+                *b = DEC[code as usize];
+            }
+        }
         groups.entry(rid).or_default().push(seq);
     }
     Ok(groups)
 }
 
 fn write_read(w: &mut BufWriter<File>, rid: u32, seq: &[u8]) -> std::io::Result<()> {
+    let len = seq.len();
+    let packed_len = len.div_ceil(4);
+    let mut stack = [0u8; 512];
+    let mut heap: Vec<u8> = Vec::new();
+    let buf: &mut [u8] = if packed_len <= stack.len() {
+        &mut stack[..packed_len]
+    } else {
+        heap.resize(packed_len, 0);
+        &mut heap[..]
+    };
+    let mut packable = true;
+    for (i, &b) in seq.iter().enumerate() {
+        match bin_pack_base(b) {
+            Some(code) => buf[i / 4] |= code << ((i % 4) * 2),
+            None => {
+                packable = false;
+                break;
+            }
+        }
+    }
     w.write_all(&rid.to_le_bytes())?;
-    w.write_all(&(seq.len() as u32).to_le_bytes())?;
-    w.write_all(seq)
+    if packable {
+        w.write_all(&(len as u32).to_le_bytes())?;
+        w.write_all(buf)
+    } else {
+        w.write_all(&((len as u32) | BIN_RAW_FLAG).to_le_bytes())?;
+        w.write_all(seq)
+    }
 }
 
 fn write_pair(
@@ -822,19 +1041,29 @@ pub fn local_assemble_regions_with_evidence(
         return Ok((LocalAsmStats::default(), LocalAsmEvidence::default()));
     }
     let mut batch: Vec<ReadPair> = Vec::with_capacity(BIN_BATCH);
-    local_assemble_core(regions, refs, tmp_dir, p, primary, |cb| {
-        for_each_read(left, right, seq_type, |a, b| {
-            batch.push((a.to_vec(), b.to_vec()));
-            if batch.len() >= BIN_BATCH {
+    let (st, ev, _) = local_assemble_core(
+        regions,
+        refs,
+        tmp_dir,
+        p,
+        primary,
+        |cb| {
+            for_each_read(left, right, seq_type, |a, b| {
+                batch.push((a.to_vec(), b.to_vec()));
+                if batch.len() >= BIN_BATCH {
+                    cb(&batch);
+                    batch.clear();
+                }
+            })?;
+            if !batch.is_empty() {
                 cb(&batch);
                 batch.clear();
             }
-        })?;
-        if !batch.is_empty() {
-            cb(&batch);
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+        false,
+    )?;
+    Ok((st, ev))
 }
 
 /// 复用计数阶段缓存 reads 的局部组装入口（Ram/Disk 统一流式）。
@@ -863,11 +1092,88 @@ pub fn local_assemble_regions_cached_with_evidence(
     if regions.is_empty() || cache.is_empty() {
         return Ok((LocalAsmStats::default(), LocalAsmEvidence::default()));
     }
-    local_assemble_core(regions, refs, tmp_dir, p, primary, |cb| {
-        // 分箱为顺序追加，批边界无关
-        cache.for_each_batch(BIN_BATCH, |b| cb(b));
-        Ok(())
-    })
+    let (st, ev, _) = local_assemble_core(
+        regions,
+        refs,
+        tmp_dir,
+        p,
+        primary,
+        |cb| {
+            // 分箱为顺序追加，批边界无关
+            cache.for_each_batch(BIN_BATCH, |b| cb(b));
+            Ok(())
+        },
+        false,
+    )?;
+    Ok((st, ev))
+}
+
+/// 文件 reads 路径的 local-assembly 候选缓存收集（供 `--phase` 分相复用）。
+#[allow(clippy::too_many_arguments)]
+pub fn local_assemble_regions_collect(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    left: &[PathBuf],
+    right: &[PathBuf],
+    seq_type: SeqType,
+    tmp_dir: &Path,
+    p: &LocalAsmParams,
+    primary: &[Unitig],
+) -> Result<(LocalAsmStats, LocalAsmCache), CommonError> {
+    if regions.is_empty() || left.is_empty() {
+        return Ok((LocalAsmStats::default(), LocalAsmCache::default()));
+    }
+    let mut batch: Vec<ReadPair> = Vec::with_capacity(BIN_BATCH);
+    let (st, _ev, cache) = local_assemble_core(
+        regions,
+        refs,
+        tmp_dir,
+        p,
+        primary,
+        |cb| {
+            for_each_read(left, right, seq_type, |a, b| {
+                batch.push((a.to_vec(), b.to_vec()));
+                if batch.len() >= BIN_BATCH {
+                    cb(&batch);
+                    batch.clear();
+                }
+            })?;
+            if !batch.is_empty() {
+                cb(&batch);
+            }
+            Ok(())
+        },
+        true,
+    )?;
+    Ok((st, cache.unwrap_or_default()))
+}
+
+/// 复用计数阶段缓存 reads，收集 local-assembly 候选缓存（供 `--phase` 分相复用）。
+#[allow(clippy::too_many_arguments)]
+pub fn local_assemble_regions_cached_collect(
+    regions: &mut [TargetRegion],
+    refs: &[RefRecord],
+    cache: &ReadCache,
+    tmp_dir: &Path,
+    p: &LocalAsmParams,
+    primary: &[Unitig],
+) -> Result<(LocalAsmStats, LocalAsmCache), CommonError> {
+    if regions.is_empty() || cache.is_empty() {
+        return Ok((LocalAsmStats::default(), LocalAsmCache::default()));
+    }
+    let (st, _ev, lc) = local_assemble_core(
+        regions,
+        refs,
+        tmp_dir,
+        p,
+        primary,
+        |cb| {
+            cache.for_each_batch(BIN_BATCH, |b| cb(b));
+            Ok(())
+        },
+        true,
+    )?;
+    Ok((st, lc.unwrap_or_default()))
 }
 
 fn local_assemble_core(
@@ -877,12 +1183,24 @@ fn local_assemble_core(
     p: &LocalAsmParams,
     primary: &[Unitig],
     mut feed: impl FnMut(&mut dyn FnMut(&[ReadPair])) -> Result<(), CommonError>,
-) -> Result<(LocalAsmStats, LocalAsmEvidence), CommonError> {
+    collect_cache: bool,
+) -> Result<(LocalAsmStats, LocalAsmEvidence, Option<LocalAsmCache>), CommonError> {
     let mut st = LocalAsmStats::default();
     let mut ev = LocalAsmEvidence::default();
     if regions.is_empty() {
-        return Ok((st, ev));
+        return Ok((
+            st,
+            ev,
+            Some(LocalAsmCache::default()).filter(|_| collect_cache),
+        ));
     }
+    let mut cache = collect_cache.then(|| LocalAsmCache {
+        cand: vec![Vec::new(); regions.len()],
+        binned_reads: vec![0u64; regions.len()],
+        ncontig: vec![0u32; regions.len()],
+        contig_bp: vec![0u64; regions.len()],
+        ..Default::default()
+    });
     if p.collect_evidence {
         ev.placements = vec![Vec::new(); regions.len()];
     }
@@ -982,19 +1300,33 @@ fn local_assemble_core(
         let path = bin_path(&work_dir, b);
         let groups = read_bin(&path, regions.len())?;
         let _ = fs::remove_file(&path);
+        if let Some(c) = cache.as_mut() {
+            for (rid, reads) in &groups {
+                c.binned_reads[*rid as usize] = reads.len() as u64;
+            }
+        }
 
         let mut items: Vec<(u32, Vec<Vec<u8>>)> = groups
             .into_iter()
             .filter(|(rid, reads)| {
                 let r = &regions[*rid as usize];
-                reads.len() >= p.min_reads && (p.collect_evidence || r.seq.contains(&b'N'))
+                reads.len() >= p.min_reads
+                    && (p.collect_evidence || collect_cache || r.seq.contains(&b'N'))
             })
             .collect();
         items.sort_unstable_by_key(|(rid, _)| *rid);
         if items.is_empty() {
             continue;
         }
-        st.regions_attempted += items.len();
+        // collect_cache 为分相复用额外组装无 N region；统计仍按原 had-N 口径。
+        if collect_cache && !p.collect_evidence {
+            st.regions_attempted += items
+                .iter()
+                .filter(|(rid, _)| regions[*rid as usize].seq.contains(&b'N'))
+                .count();
+        } else {
+            st.regions_attempted += items.len();
+        }
         let results: Vec<RegionAsmOut> = items
             .into_par_iter()
             .map(|(rid, reads)| {
@@ -1008,20 +1340,30 @@ fn local_assemble_core(
                     false
                 };
                 let r = &regions[rid];
-                let (ncontig, cbp, fills, extras) = assemble_region(r, refs, &reads, p);
+                let (ncontig, cbp, fills, extras, cand) =
+                    assemble_region(r, refs, &reads, p, collect_cache);
                 let plinks = if p.collect_phase {
                     collect_read_phase_links(r, primary, &reads)
                 } else {
                     Vec::new()
                 };
-                (rid as u32, ncontig, cbp, fills, skipped, extras, plinks)
+                (
+                    rid as u32, ncontig, cbp, fills, skipped, extras, plinks, cand,
+                )
             })
             .collect();
-        for (rid, ncontig, cbp, fills, skipped, extras, plinks) in results {
+        for (rid, ncontig, cbp, fills, skipped, extras, plinks, cand) in results {
             let rid = rid as usize;
             // collect_evidence 会额外跑无 N 的区域（仅给 ploidy 多取局部 contig）；
             // 统计只记原本有 N 的局部组装工作，保证 summary 与无 ploidy 轨一致。
             let had_n = regions[rid].seq.contains(&b'N');
+            if let Some(c) = cache.as_mut() {
+                c.ncontig[rid] = ncontig as u32;
+                c.contig_bp[rid] = cbp;
+                if let Some(cv) = cand {
+                    c.cand[rid] = cv;
+                }
+            }
             if skipped && had_n {
                 st.skipped_big += 1;
             }
@@ -1072,7 +1414,12 @@ fn local_assemble_core(
             phase_regions, phase_links
         );
     }
-    Ok((st, ev))
+    if let Some(c) = cache.as_mut() {
+        c.reads_seen = st.reads_seen;
+        c.reads_binned = st.reads_binned;
+        c.pairs_binned = st.pairs_binned;
+    }
+    Ok((st, ev, cache))
 }
 
 #[cfg(test)]
@@ -1175,20 +1522,22 @@ mod tests {
         let good = dir.join("good.bin");
         {
             let mut w = BufWriter::new(File::create(&good).unwrap());
-            w.write_all(&0u32.to_le_bytes()).unwrap();
-            w.write_all(&4u32.to_le_bytes()).unwrap();
-            w.write_all(b"ACGT").unwrap();
+            write_read(&mut w, 0, b"ACGT").unwrap();
+            write_read(&mut w, 0, b"ACNT").unwrap();
             w.flush().unwrap();
         }
         let groups = read_bin(&good, 1).unwrap();
-        assert_eq!(groups.get(&0).unwrap(), &vec![b"ACGT".to_vec()]);
+        assert_eq!(
+            groups.get(&0).unwrap(),
+            &vec![b"ACGT".to_vec(), b"ACNT".to_vec()]
+        );
 
         let truncated = dir.join("truncated.bin");
         {
             let mut w = BufWriter::new(File::create(&truncated).unwrap());
             w.write_all(&0u32.to_le_bytes()).unwrap();
             w.write_all(&100u32.to_le_bytes()).unwrap();
-            w.write_all(b"ACGT").unwrap();
+            w.write_all(&[0u8]).unwrap();
             w.flush().unwrap();
         }
         assert!(read_bin(&truncated, 1).is_err());
@@ -1196,9 +1545,7 @@ mod tests {
         let bad_rid = dir.join("bad_rid.bin");
         {
             let mut w = BufWriter::new(File::create(&bad_rid).unwrap());
-            w.write_all(&9u32.to_le_bytes()).unwrap();
-            w.write_all(&4u32.to_le_bytes()).unwrap();
-            w.write_all(b"ACGT").unwrap();
+            write_read(&mut w, 9, b"ACGT").unwrap();
             w.flush().unwrap();
         }
         assert!(read_bin(&bad_rid, 1).is_err());

@@ -127,7 +127,8 @@ pub struct Config {
     pub no_dup_groups: bool,
     /// pangenome 输入（assembly）：`--species NAME=GENOME:GFF` 可重复。
     /// 1 个 = `--ref/--gff` sugar（解析后归一化）；≥2 个 = 多参考模式，
-    /// 种内 gang 与跨物种堆回全部由 `--pan-loci`（panloci 产物）驱动。
+    /// 种内 dup 分组默认与单参考同源（auto dupscan）；跨物种堆回、pan 总表
+    /// 与辅助解图期望由 `--pan-loci`（panloci 产物）驱动。
     pub species: Vec<PanSpecies>,
     /// pan-loci 契约文件（`reseq2gene panloci` 产物，`#pan-loci v1`）。
     pub pan_loci: Option<PathBuf>,
@@ -142,6 +143,14 @@ pub struct Config {
     pub pan_prune_pident: f64,
     /// 锚画布物种名（默认 = 声明序第一个）。
     pub pan_anchor: Option<String>,
+    /// 辅助解图·延迟裁决（opt-in，仅多参考）：cleanup 的 tip/bubble 败者不再
+    /// 即删，而是带判因入坟场账本；Phase B 后按 `--pan-loci` 的期望存在性把
+    /// 坟场 contig 锚回问题位点（manifest `sources` 增 `panrescue`，只填 N），
+    /// 并把 loci.tsv 的期望拷贝数喂给等位 purge 的剂量门（paralog 宁留勿删）。
+    /// 需 `--pan-loci`；首版与 `--pan-prune`/`--phase`/`--ploidy` 互斥。
+    pub pan_graph_assist: bool,
+    /// 坟场条目参与复活的最小长度（默认 60；低于此直接 REJECT_SHORT 不查画布）。
+    pub pan_graph_assist_min_len: usize,
     /// F1 亚基因组分相（仅多参考 `--species`）：每条 contig 依跨画布摆放
     /// anchors 优势 margin 唯一归属（并列/不足 → ambig 不出序列），逐物种
     /// 用归属子集重走抽取，产纯净切片 `out.<sp>.phase.target_*`。
@@ -281,6 +290,8 @@ impl Default for Config {
             pan_orth: None,
             pan_prune_pident: 0.95,
             pan_anchor: None,
+            pan_graph_assist: false,
+            pan_graph_assist_min_len: 60,
             phase: false,
             phase_margin: 2.0,
             phase_lineages: Vec::new(),
@@ -748,9 +759,9 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   -h, --help         显示帮助
   --species NAME=FA:GFF  pangenome 多参考输入（可重复，顺序决定切片命名与
                      pan 表列序；NAME 省略时按 sp1/sp2… 编号）。1 个 =
-                     --ref/--gff sugar；≥2 个 = 多参考模式：种内 gang 取自
-                     pan-loci，覆盖不足成员做跨物种共识堆回（manifest
-                     dup_share=xspecies），产物按物种切片 out.<sp>.target_*
+                     --ref/--gff sugar；≥2 个 = 多参考模式：种内 dup 分组默认
+                     auto dupscan（与单参考同源），pan-loci 驱动跨物种共识
+                     堆回（manifest dup_share=xspecies），产物按物种切片 out.<sp>.target_*
                      + 总表 out.pan_locus.tsv。与 --ref/--gff/--dup-groups 互斥
   --pan-loci F       panloci 的 #pan-loci v1 产物（多参考 --species 必需）
   --pan-prune        画布裁剪（G4，opt-in）：锚画布全量跑，其余画布只真跑
@@ -761,6 +772,12 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --pan-orth F       panorth 的 #pan-orth v1 产物（--pan-prune 分箱的 pident 源）
   --pan-prune-pident F  可裁所需直系同源对 pident 下限（默认 0.95，[0.5,1.0]）
   --pan-anchor S     锚画布物种名（默认 = --species 声明序第一个）
+  --pan-graph-assist  辅助解图·延迟裁决（opt-in）：cleanup 败者入坟场账本，
+                     Phase B 后按 pan-loci 期望存在性锚回问题位点（sources 记
+                     panrescue、只填 N），purge 剂量门吃 loci.tsv 期望拷贝数；
+                     out.pan_graveyard.tsv 全量可审计。需 --pan-loci；与
+                     --pan-prune/--phase/--ploidy 互斥（首版）
+  --pan-graph-assist-min-len INT  坟场条目参与复活的最短长度（默认 60）
   --phase            F1 亚基因组分相（≥2 且 ≤8 物种）：contig 按跨画布 anchors 优势
                      （≥ --phase-margin 倍）唯一归属，逐物种以归属子集重走抽取，
                      产纯净切片 out.<sp>.phase.target_*（禁用跨物种借用）+
@@ -1350,6 +1367,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .map_err(|_| ParseError(format!("--pan-prune-pident 需要数值: {v}")))?;
             }
             "--pan-anchor" => cfg.pan_anchor = Some(next_val("--pan-anchor")?),
+            "--pan-graph-assist" => cfg.pan_graph_assist = true,
+            "--pan-graph-assist-min-len" => {
+                let v = next_val("--pan-graph-assist-min-len")?;
+                cfg.pan_graph_assist_min_len = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--pan-graph-assist-min-len 需要整数: {v}")))?;
+            }
             "--phase" => cfg.phase = true,
             "--phase-margin" => {
                 let v = next_val("--phase-margin")?;
@@ -1449,7 +1473,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
 
 /// Assembly 的 pangenome 输入归一化：单物种 = `--ref/--gff` sugar（默认路径
 /// 行为零改动）；多物种要求 `--pan-loci`，并禁与 `--ref/--gff/--dup-groups`
-/// 混用（种内 gang 从 pan-loci 派生）。
+/// 混用（种内 dup 分组默认 auto dupscan）。
 fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
     // G4 伴侣规则（仓惯例：显式非默认值即视为意图开启，须配主旗标）。
     if !cfg.pan_prune
@@ -1458,6 +1482,11 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
     {
         return Err(ParseError(
             "--pan-orth/--pan-prune-pident 只在 --pan-prune 时有意义".into(),
+        ));
+    }
+    if !cfg.pan_graph_assist && cfg.pan_graph_assist_min_len != 60 {
+        return Err(ParseError(
+            "--pan-graph-assist-min-len 只在 --pan-graph-assist 时有意义".into(),
         ));
     }
     if cfg.pan_anchor.is_some() && cfg.species.len() < 2 {
@@ -1469,6 +1498,11 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
         if cfg.pan_prune {
             return Err(ParseError(
                 "--pan-prune 需与多参考 --species 同时使用".into(),
+            ));
+        }
+        if cfg.pan_graph_assist {
+            return Err(ParseError(
+                "--pan-graph-assist 需与多参考 --species 同时使用".into(),
             ));
         }
         if cfg.phase || !cfg.phase_lineages.is_empty() {
@@ -1489,7 +1523,7 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
     }
     if cfg.dup_groups.is_some() {
         return Err(ParseError(
-            "--species 与 --dup-groups 互斥：种内分组取自 --pan-loci".into(),
+            "--species 与 --dup-groups 互斥：多参考的种内分组默认 auto dupscan".into(),
         ));
     }
     if cfg.species.len() > 32 {
@@ -1509,6 +1543,11 @@ fn normalize_species(cfg: &mut Config) -> Result<(), ParseError> {
         if cfg.pan_prune {
             return Err(ParseError(
                 "--pan-prune 需 ≥2 个 --species（单画布无可裁对象）".into(),
+            ));
+        }
+        if cfg.pan_graph_assist {
+            return Err(ParseError(
+                "--pan-graph-assist 需 ≥2 个 --species（坟场裁决吃跨画布期望）".into(),
             ));
         }
         if cfg.phase || !cfg.phase_lineages.is_empty() {
@@ -2316,6 +2355,16 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
                 .into(),
         ));
     }
+    if cfg.pan_graph_assist && (cfg.pan_prune || cfg.phase || cfg.ploidy != 0) {
+        return Err(ParseError(
+            "--pan-graph-assist 首版与 --pan-prune/--phase/--ploidy 互斥：坟场裁决要每画布完整摆放证据，\
+             且与分相/剂量的重走管线交叉未定义（后轮再放）"
+                .into(),
+        ));
+    }
+    if cfg.pan_graph_assist && cfg.pan_graph_assist_min_len < 1 {
+        return Err(ParseError("--pan-graph-assist-min-len 必须 ≥1".into()));
+    }
     if cfg.phase && cfg.ploidy != 0 {
         return Err(ParseError(
             "--phase（跨画布互斥归属）与 --ploidy（同画布倍性召回）互斥".into(),
@@ -2943,6 +2992,98 @@ mod tests {
         );
         assert!(
             parse(&[&two[..], &["--phase", "--phase-margin", "101", "r.fq"]].concat()).is_err()
+        );
+    }
+
+    #[test]
+    fn assembly_pan_graph_assist_rules() {
+        let two = [
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+        ];
+        // 默认：关闭、min_len=60（现行为零改动）
+        let c = parse(&[&two[..], &["r.fq"]].concat()).unwrap();
+        assert!(!c.pan_graph_assist && c.pan_graph_assist_min_len == 60);
+        // 开启 + 伴参
+        let c = parse(
+            &[
+                &two[..],
+                &[
+                    "--pan-graph-assist",
+                    "--pan-graph-assist-min-len",
+                    "80",
+                    "r.fq",
+                ],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(c.pan_graph_assist && c.pan_graph_assist_min_len == 80);
+        // 伴参无主旗标 → 拒（仓惯例）
+        assert!(
+            parse(&[&two[..], &["--pan-graph-assist-min-len", "80", "r.fq"]].concat()).is_err()
+        );
+        // min-len 非整数 / 0 → 拒
+        assert!(parse(
+            &[
+                &two[..],
+                &[
+                    "--pan-graph-assist",
+                    "--pan-graph-assist-min-len",
+                    "x",
+                    "r.fq"
+                ]
+            ]
+            .concat()
+        )
+        .is_err());
+        let e = parse(
+            &[
+                &two[..],
+                &[
+                    "--pan-graph-assist",
+                    "--pan-graph-assist-min-len",
+                    "0",
+                    "r.fq",
+                ],
+            ]
+            .concat(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(e.contains("≥1"), "{e}");
+        // 单画布（sugar 路径）开主旗标 → 拒
+        assert!(
+            parse(["--species", "A=a.fa:a.gff", "--pan-graph-assist", "r.fq"].as_slice()).is_err()
+        );
+        // 无 --species 直接开 → 拒
+        assert!(parse(["--pan-graph-assist", "r.fq"].as_slice()).is_err());
+        // 与 prune / phase / ploidy 互斥
+        let e = parse(
+            &[
+                &two[..],
+                &[
+                    "--pan-orth",
+                    "o.tsv",
+                    "--pan-prune",
+                    "--pan-graph-assist",
+                    "r.fq",
+                ],
+            ]
+            .concat(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(e.contains("--pan-prune/--phase/--ploidy"), "{e}");
+        assert!(parse(&[&two[..], &["--phase", "--pan-graph-assist", "r.fq"]].concat()).is_err());
+        assert!(
+            parse(&[&two[..], &["--ploidy", "2", "--pan-graph-assist", "r.fq"]].concat()).is_err()
         );
     }
 
