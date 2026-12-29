@@ -71,6 +71,154 @@ Ref-B 四基因组链的完整性端使用与上节相同的下游流程（ANNEV
   41 m 22 s；峰值内存与单参考完全相同（33.8 GB，由 read-cache 主导，与画布数
   无关）。
 
+### 10-trio 泛基因组结构提升实验（35×，单参考 B vs pan {A,B,C}）
+
+设计：Brassicaceae 13 物种面板中按 mash 距离挑出 10 组三元组 `((A,B),C)`，
+每组以 B 为焦点物种（其 35× reads 重建后与归档 `d35x` 段数逐组核对），对照臂
+= 单参考 B，试验臂 = pan `{A,B,C}`（`--pan-loci loci.tsv`），两臂同用默认
+flags（`--cpu 16 --miniprot-bin`，k=25 / flank=5000 / spliced 默认开）。评估把
+参考注释结构投影到 `target_pseudo.fa`（`ref_struct_eval.py`）：ORF 完整（ATG
+起、长度 3 倍数、无内部终止、末终止）、exon 错配碱基数、exact-to-ref
+transcript、剪接位点二核苷酸一致数。
+
+| 版本 | ΔORF-intact 均值 | 胜/平/负（组） | Δ错配 bp 均值 | 改善组数 | Δexact 合计 | Δsplice 合计 |
+|---|---:|---|---:|---:|---:|---:|
+| 初版（pan-loci gang 全合并） | −183.6 | 0 / 0 / 10 | +93,663.9 | 0/10 | −587 | −2,251 |
+| 修复 `dup_groups_for_species` 近邻切分 | −3.9 | 0 / 3 / 7 | +4,639.6 | 1/10 | −5 | −64 |
+| 旧默认（pan-loci gang）+ xspecies 同步进 `target_pseudo.fa` | +2.30 | 7 / 0 / 3 | −155,168.5 | 10/10 | +10 | +293 |
+| **现默认**：auto dupscan 分组（与单参考同源）+ xspecies 同步 | **+6.30** | **9 / 1 / 0** | **−167,569.9** | **10/10** | **+15** | **+371** |
+| **最终版**：现默认 + exon-aware xspecies + ORF 门（10-trio xp4） | **+10.40** | **10 / 0 / 0** | **−230,459.5** | **10/10** | **+24** | **+2,519** |
+
+- **根因与修复**：初版 `dup_groups_for_species` 把同 seqid 上相距数十 Mb 的
+  pan-locus 成员也并成 tandem gang，`merge_gang_regions` 的凸包会吸收中间
+  整段 region（如 atha 画布 965→418 region 的实测极端）；改为按相邻成员间隙
+  > `DupParams::default().window_bp`（500 kb）切分局部簇后，ΔORF-intact 均值
+  −183.6 → −3.9（3 组持平），Δ错配 +93.7 kb → +4.6 kb。本节之前的 pan 实测
+  （Ref-B 泛基因组 A/B、pan-prune、pan-assist A/B）在画布内分组默认切换为
+  auto dupscan 之前采集（旧 pan-loci gang；`RESEQ_PAN_DUP_LOCI=1` 可恢复旧
+  分组；xspecies→pseudo 同步为后加改动）。
+- **xspecies 之前为什么进不了伪基因组**：Phase C 的 xspecies 回填只写画布
+  region 共识（manifest/genes/regions 可见），`target_pseudo.fa` 由
+  placements 涂色 + （仅 `--fill-gaps`/`--local-assemble` 时）
+  `fill_pseudo_from_region` 生成——默认 flags 下借来的碱基不会出现在 pseudo，
+  依赖 pseudo 的预测器因此看不到任何 pan 增益。新增
+  `DupAnnotation::xfill_pos` 记录 xspecies 实际填过的坐标，`write_pseudo` 在
+  未开 `--fill-gaps`/`--local-assemble` 时把这些坐标按"只填 N"同步进 primary
+  pseudo（第二套等位 pseudo 不混入；非 pan / 无 xspecies 填充时为空操作，
+  产物逐字节不变）。
+- **结果**：10 组 ΔORF-intact 均值由 −3.9 转 **+2.30**（7 胜 / 0 平 / 3 负：
+  +6 / +4 / −2 / +13 / +2 / +9 / +2 / −8 / −4 / +1），exon 错配 **10/10 组
+  下降**（均值 −155,168.5 bp），exact-to-ref +10、splice 一致 +293；manifest
+  增益与修复版持平（full 均值 +415.3、missing −193.4、xspecies 合计 8,695
+  个基因）。残余 3 组负值来自画布内 dup 分组方式（pan-loci gang vs 单参考
+  auto dupscan）的差异；**现默认**已把 pan 画布的种内 dup 分组统一为
+  auto dupscan（与单参考 ctrl 同源，`--dup-backend` 可选 jcvi、
+  `--no-dup-groups` 关闭），10 组 ΔORF-intact 均值 **+6.30**（9 胜 / 1 平 /
+  0 负：+7 / +7 / +1 / +13 / +15 / +16 / +2 / +1 / 0 / +1），错配 10/10 组
+  下降（均值 −167,569.9 bp），exact +15、splice +371；该底座下 manifest 增益
+  为 full 均值 +327.0、missing −194.2、xspecies 合计 9,074 个基因（与旧
+  分组底座 +415.3 的差异来自 ctrl 分组基线不同，同底座纯 xspecies 效应即
+  本行）。
+- **消融（pilot B=ahal）**：
+  - `--fill-gaps` 底座（读段共识补洞也进 pseudo）：CTRL 11,721 → CTRL_FG
+    14,128（+2,407），错配 5,134,926 → 4,496,826（−638,100）；在 CTRL_FG 上
+    `pan_fg_auto`（xspecies + auto dupscan 分组）14,128 → 14,145（**+17，
+    0 失**）、错配 −112,156 bp、exact 1,121 → 1,123、splice +54——纯 xspecies
+    净贡献；pan-loci 分组版本 `pan_fg` 为 14,150（得 29 / 失 7）。
+  - 默认 flags + auto dupscan 分组（现默认）：pan 11,721 →
+    11,728（+7，0 失），错配 −138,388 bp，exact +1，splice +64；同组旧
+    pan-loci 分组版本 pan_xp 为 11,725（+4，含 4 失）——旧表残余负组即来自
+    这一分组差异。
+- **exon-aware xspecies + ORF 门（本轮）**：`xspecies_backfill` 改为按供受体
+  注释的外显子块逐块 5' 锚定投影（块间独立重置），内含子块按 5'/3' 两端各
+  锚定一半；供体按受体 CDS 的 ORF 质量择优，并拒绝新引入内部终止的供体
+  （宁留 N）；若全部供体被拒则回退为只填非 CDS 位点。默认 flags pilot
+  （B=ahal）：11,721 → 11,733（**+12，0 失**；旧 auto 分组 +7），错配
+  5,134,926 → 4,952,044（−182,882 bp；旧 −138,388），exact +1，splice
+  84,658 → 84,993（+335；旧 +64）；xspecies 758 基因 / 793,249 bp。ORF 门
+  非 CDS 回退 + pseudo GFF `xspecies_bp=` 属性（xp4/fg4）在 pilot 上进一步
+  使 manifest full 增益 +347→+349、+291→+295，missing −121→−122、−102→−108，
+  xspecies 基因 753→769、496→537（intact / 错配不变）。
+- **最终版 10-trio 全量结果（xp4/fg4；默认与 `--fill-gaps` 两轨各 10 组）**：
+  最终版代码（exon-aware xspecies + ORF 门/非 CDS 回退 + auto dupscan +
+  pseudo GFF `xspecies_bp=`）在 10 组全部重跑；单参考 ctrl 臂自检重跑 21/21
+  产物 md5 与既有 ctrl 一致后复用。
+  - 默认轨（xp4）：ΔORF-intact 均值 **+10.40**，**10 胜 / 0 平 / 0 负**
+    （+16 / +12 / +5 / +19 / +23 / +21 / +3 / +2 / +2 / +1），错配均值
+    **−230,459.5 bp**（10/10 改善），exact 合计 **+24**、splice 合计
+    **+2,519**；manifest full 均值 **+305.9**、missing **−191.7**、xspecies
+    合计 **9,004** 个基因。
+  - `--fill-gaps` 轨（fg4，表见下）：ΔORF-intact 均值 **+30.30**（**9 胜 /
+    1 平 / 0 负**：+64 / +44 / +2 / +32 / +88 / +65 / +1 / +4 / +3 / 0），
+    错配均值 **−204,634.8 bp**（10/10 改善），exact 合计 **+33**、splice
+    合计 **+3,057**；manifest full 均值 **+341.6**、missing **−170.9**、
+    xspecies 合计 **6,604** 个基因。
+  - 与旧版相比，默认轨错配 −167,569.9 → −230,459.5 bp、splice 合计 +371 →
+    +2,519，结构正确度增益明显扩大；ORF 门宁可留 N，因此 manifest full
+    增量略降（+327.0 → +305.9），这是“结构优先于多填碱基”的预期取舍。
+- **10-trio `--fill-gaps` A/B（最终版 fg4；两臂同开 `--fill-gaps`）**：
+
+  | 底座 | ΔORF-intact 均值 | 胜/平/负（组） | Δ错配 bp 均值 | 改善组数 | Δexact 均值 | Δsplice 均值 |
+  |---|---:|---|---:|---:|---:|---:|
+  | 单参考 `--fill-gaps` → pan `--fill-gaps`（最终版 fg4） | **+30.30** | **9 / 1 / 0** | **−204,634.8** | **10/10** | **+3.3** | **+305.7** |
+
+  逐组 ΔORF-intact：+64 / +44 / +2 / +32 / +88 / +65 / +1 / +4 / +3 / 0
+  （0 组 intact 丢失）；manifest full 均值 +341.6、missing −170.9、xspecies
+  合计 6,604 个基因。同底座 pilot 上旧 xspecies 代码仅 +17 / −112,156 bp；
+  回退前 fg 10 组均值为 −204,605.7 bp / splice 均值 +292.4（最终版略优）。
+
+### pan 辅助解图 A/B：延迟裁决（Ref-B 四画布）
+
+同一份系内样本 reads × 同一四画布 `loci4.tsv`（25,189 个 pan-locus / 122,920
+条 RBH 边，见 [pan.md](pan.md)），`--no-spliced` + `--allele-pair-budget 1e7`
+（对齐 prune 与熔断两批先例），其余开关 `--k 25 --flank 5000 --alt-pseudo
+--max-recall --fill-gaps --local-assemble --read-cache ram`；16 线程/臂、两臂
+并发（≤2 并发）。OFF 臂不加旗标，ON 臂加 `--pan-graph-assist`（默认
+`--pan-graph-assist-min-len 60`）：
+
+| 臂 | 耗时 | 峰值内存 | 坟场账本 | 锚定命中 | 复活（行/条目） | 填 N |
+|---|---:|---:|---:|---:|---:|---:|
+| OFF | 55 m 33 s | 24.19 GB | — | — | — | — |
+| ON | 1 h 00 m 16 s | 24.20 GB | 730,903 | 28,877 | 16 / 15 | 682 bp |
+
+- **坟场账本构成**：cleanup 败者 730,903 条——`tip_left` 320,760 / `tip_right`
+  186,608 / `bubble_lost` 223,535；长度 25–338 bp（中位 36；<100 bp 占
+  728,281，≥500 bp 为零）——典型 de Bruijn 图端点 fray 与短泡，符合预期。
+  98.9% 短于默认 min-len 60（691,132 `reject_short`），候选 39,771 条。
+- **复活率低是实测边界（不预调参）**：候选对四画布问题位点（问题 region 数
+  191 / 194 / 189 / 165）共产生 28,877 次 `place_contig` 锚定命中（≥2 锚点、
+  2× 支配），但只有 **16 行 / 15 条**（全部 `bubble_lost`，长 60–137 bp）通过
+  "必须真实提高此前非 full 基因体 covered"校验并回写（回滚的命中不追加
+  摆放），累计 682 bp（按声明序画布：10 行 / 524 bp、3 / 96、1 / 3、2 / 59）；
+  短 tip 无一通过（长度与锚点/支配门）。其余命中落在侧翼或已覆盖位置。
+- **对 manifest 的影响（15 个基因）**：`sources` 出现 `panrescue` 的行共 15
+  （9 / 3 / 1 / 2）；其中 2 行 partial→full（第一画布），其余为 covered /
+  identity / placements 的数值改善。四画布 full/partial/missing 仅第一画布
+  +2 / −2 / 0（22066/539/32 → 22068/537/32），其余三画布不变。成本在噪声内：
+  ON 1 h 00 m 16 s vs OFF 55 m 33 s（+8.5%，两臂并发共享 IO），峰值内存
+  24.19 → 24.20 GB（+10 MB）；Phase A 产物（contigs/scaffolds/
+  scaffold_placements）两臂逐字节相同。
+- **P1 剂量门（expect_copies）漂移只落在被声明为多拷贝的 region**：
+  `expect_copies_for_regions` 给出 expect ≥2 的 region 431 / 512 / 495 / 398
+  （约 12%）；这些 region 上 OFF 的 allele 组 5,167 / 4,421 / 4,707 / 5,060
+  在 ON 只剩 22 / 20 / 30 / 18（其余拷贝对不再被二倍体先验当等位合并，宁留
+  勿删）。expect=1 的 region 两臂 allele_groups **完全一致**（11,532 / 12,074
+  / 11,851 / 10,495）→ 无外溢漂移。四画布合计（第一画布例）allele_groups
+  16,699 → 11,554、purged_placements 16,756 → 11,591、het_sites 57,202 →
+  39,355、定位数 +5,175；consensus 影响极小：covered_bp 合计 +447 bp（含
+  复活 524 bp），manifest 行漂移 ~1000/画布几乎全是 placements +1..+15 与
+  identity ±0.02 内（covered_bp 有变化的行仅 12 / 6 / 6 / 4 行），无 status
+  回归；dup 相关漂移行（`dup_dosage` 列）23 / 22 / 23 / 25 行。
+- **漂移产物集**：OFF 臂无 `out.pan_graveyard.tsv`、无 `panrescue` 来源、无
+  `pan_*` 键（与不带旗标基线逐字节）；ON 臂每画布 12 个 target 产物 +
+  `pan_locus.tsv` / `pan_pseudo.*` / `assembly_stats.json` 漂移，Phase A 的
+  contigs / scaffolds / scaffold_placements 逐字节相同。merge 语义是"等价而非
+  逐字节"（同 prune 先例）：见 [pan.md](pan.md)「辅助解图」节的漂移边界。
+- **复现性**：ON 臂独立第二跑（同参、16 线程）49 m 23 s / 24.31 GB，76 个产物
+  md5 与首跑**逐文件全同**（自检脚本 `work/pan_assist_ab/check_on2.py`），新基线
+  冻结为 `work/pan_assist_ab/on.md5`；首跑 1 h 00 m 16 s 含与 OFF 并发共享 IO
+  的窗口，与第二跑之差不是语义漂移。
+
 ### 属内收纳 A/B：拼接收纳（Ref-A 属内批·最难样本）
 
 同一份样本、同一制式（与原始批相同的参数：dup-groups + k25 + flank5000 +
