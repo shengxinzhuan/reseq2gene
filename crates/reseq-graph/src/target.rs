@@ -96,7 +96,7 @@ pub struct TargetParams {
     pub expect_copies: Option<Vec<u32>>,
     /// 按锚点 offset 分段投影 DNA placement（indel 处拆成独立 colinear 块），
     /// 避免 contig 内 indel 使尾部整体错位、与相邻 contig 拼接时产生重复/缺失
-    /// 碱基。默认 false = 逐字节旧行为。
+    /// 碱基。默认开启（false = 逐字节旧投影行为）。
     pub indel_aware_paint: bool,
 }
 
@@ -126,7 +126,7 @@ impl TargetParams {
             allele_pair_budget: 0,
             spliced: None,
             expect_copies: None,
-            indel_aware_paint: false,
+            indel_aware_paint: true,
         }
     }
 }

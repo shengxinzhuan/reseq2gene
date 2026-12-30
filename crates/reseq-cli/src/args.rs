@@ -258,7 +258,7 @@ impl Default for Config {
             target_seed_k: 21,
             target_min_anchors: 2,
             target_min_majority: 0.6,
-            indel_aware_paint: false,
+            indel_aware_paint: true,
             min_majority_set: false,
             max_recall: false,
             no_novel: false,
@@ -717,7 +717,8 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --spliced-min-block INT   cs 无缺口块最短长度（默认 24）
   --spliced-max-intron INT  miniprot -G 最大内含子（默认 200000）
   --indel-aware-paint  DNA placement 按锚点 offset 分段投影（contig 内 indel
-                     处拆成独立 colinear 块，避免尾部错位与拼接重复/缺失）
+                     处拆成独立 colinear 块，避免尾部错位与拼接重复/缺失；
+                     默认开启；--no-indel-aware-paint 回退旧投影路径）
   --fill-gaps       用 reads 共识填补 region 内的 N 缺口（需 reads 输入；
                      只填 N、不覆盖已有 contig 碱基，默认关闭）
   --fill-k INT      补洞锚定 k-mer（默认 0 = 使用 --target-seed-k）
@@ -1223,6 +1224,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .map_err(|_| ParseError(format!("--novel-min-orf 需要整数: {v}")))?;
             }
             "--indel-aware-paint" => cfg.indel_aware_paint = true,
+            "--no-indel-aware-paint" => cfg.indel_aware_paint = false,
             "--fill-gaps" => cfg.fill_gaps = true,
             "--fill-self-anchor" => cfg.fill_self_anchor = true,
             "--fill-ref-bait" => cfg.fill_ref_bait = true,
@@ -2566,6 +2568,27 @@ mod tests {
         .unwrap();
         assert!(c.fill_gaps && c.indel_aware_paint);
         assert!(!c.fill_self_anchor && !c.fill_ref_bait);
+        // indel-aware 分段投影默认开启；保留显式回退与兼容 no-op 正开关。
+        assert!(parse(&["--left", "a.fq", "--right", "b.fq"]).unwrap().indel_aware_paint);
+        assert!(!parse(&[
+            "--left",
+            "a.fq",
+            "--right",
+            "b.fq",
+            "--no-indel-aware-paint",
+        ])
+        .unwrap()
+        .indel_aware_paint);
+        assert!(parse(&[
+            "--left",
+            "a.fq",
+            "--right",
+            "b.fq",
+            "--no-indel-aware-paint",
+            "--indel-aware-paint",
+        ])
+        .unwrap()
+        .indel_aware_paint);
         // 自锚定/参考兜底/分段投影都有明确依赖关系。
         assert!(parse(&["--left", "a.fq", "--right", "b.fq", "--fill-self-anchor"]).is_err());
         assert!(parse(&["--left", "a.fq", "--right", "b.fq", "--fill-ref-bait"]).is_err());

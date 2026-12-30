@@ -89,7 +89,7 @@ reseq2gene assembly \
 | `--fill-gaps` | 用 reads 共识填补 region 内仍为 N 的位置（默认关闭） |
 | `--fill-self-anchor` | 补洞锚定改用 target 自身已投影的样本 contig 序列（迭代把新填碱基当下一轮锚点，不读参考 k-mer/参考碱基；须配 `--fill-gaps`；与 `--phase` 互斥） |
 | `--fill-ref-bait` | 仅配 `--fill-self-anchor`：自锚定没命中时再用参考 region k-mer 定位 reads（只借坐标，不写参考碱基） |
-| `--indel-aware-paint` | DNA placement 按唯一锚点 offset 分段投影：contig 内有 indel 时在断点拆成多个 colinear 块，避免尾部整体错位及相邻 contig 拼接产生人工重复/缺失；对 ANNEVO/蛋白交付的提升显著（opt-in，默认关闭） |
+| `--indel-aware-paint` | DNA placement 按唯一锚点 offset 分段投影：contig 内有 indel 时在断点拆成多个 colinear 块，避免尾部整体错位及相邻 contig 拼接产生人工重复/缺失；对 ANNEVO/蛋白交付的提升显著，**默认开启**；用 `--no-indel-aware-paint` 回退旧投影 |
 | `--local-assemble` | 在区域内做局部组装，填补剩余的长缺口（默认关闭） |
 | `--pseudo-mode chrom\|region` | 伪染色体的组织方式（默认 chrom，坐标 = 参考坐标 + pad） |
 | `--pseudo-pad INT` | 伪染色体首尾的 N 长度，默认 1000 |
