@@ -106,6 +106,7 @@ exact-to-ref transcripts, identical splice dinucleotides.
 | old default (pan-loci gang) + xspecies sync into `target_pseudo.fa` | +2.30 | 7 / 0 / 3 | −155,168.5 | 10/10 | +10 | +293 |
 | **current default**: auto dupscan grouping (same source as single ref) + xspecies sync | **+6.30** | **9 / 1 / 0** | **−167,569.9** | **10/10** | **+15** | **+371** |
 | **final**: current default + exon-aware xspecies + ORF gate (10-trio xp4) | **+10.40** | **10 / 0 / 0** | **−230,459.5** | **10/10** | **+24** | **+2,519** |
+| **new final**: xspecies CdsN trigger (relaxed high-coverage CDS gaps) + masked ORF gate (10-trio xr_xp) | **+1,119.50** | **10 / 0 / 0** | **−425,218.0** | **10/10** | **+1,360** | **+7,226** |
 
 - **Root cause and fix**: the initial `dup_groups_for_species` merged
   same-seqid pan-locus members tens of Mb apart into one tandem gang, so the
@@ -187,11 +188,29 @@ exact-to-ref transcripts, identical splice dinucleotides.
     structural gain; because the ORF gate prefers N over a bad base, manifest
     full gain is slightly lower (+327.0 → +305.9) — the expected trade-off of
     structure over raw filled bases.
+- **New final 10-trio (xr_xp/xr_fg; CdsN trigger + masked ORF gate)**: the
+  xspecies receiver trigger is relaxed from low-coverage-only to "low coverage
+  or CDS still contains N" (high-coverage genes with small CDS gaps also borrow
+  missing CDS); the ORF gate now masks only CDS codons that would introduce a
+  new internal stop (leave N, fill the rest) instead of rejecting the whole
+  donor/falling back to non-CDS only. All 10 trios were rerun (single-reference
+  ctrls reused after final-binary self-check):
+  - Default track (xr_xp): ΔORF-intact mean **+1,119.50**, **10 wins / 0 ties /
+    0 losses** (+775 / +980 / +379 / +2,500 / +3,091 / +1,385 / +482 / +925 /
+    +400 / +278), Δmismatch mean **−425,218.0 bp** (10/10 improved), Δexact
+    total **+1,360**, Δsplice total **+7,226**; manifest full mean **+2,948.3**,
+    missing **−194.2**, xspecies total **146,366** genes.
+  - `--fill-gaps` track (xr_fg, table below): ΔORF-intact mean **+374.00**
+    (**10 wins / 0 ties / 0 losses**: +547 / +432 / +92 / +474 / +922 / +508 /
+    +89 / +578 / +33 / +65), Δmismatch mean **−310,775.6 bp** (10/10 improved),
+    Δexact total **+191**, Δsplice total **+5,838**; manifest full mean
+    **+982.9**, missing **−174.9**, xspecies total **35,400** genes.
 - **10-trio `--fill-gaps` A/B (final fg4; both arms with `--fill-gaps`)**:
 
   | Base | ΔORF-intact mean | win / tie / loss (trios) | Δmismatch bp mean | improved trios | Δexact mean | Δsplice mean |
   |---|---:|---|---:|---:|---:|---:|
   | single-ref `--fill-gaps` → pan `--fill-gaps` (final fg4) | **+30.30** | **9 / 1 / 0** | **−204,634.8** | **10/10** | **+3.3** | **+305.7** |
+  | single-ref `--fill-gaps` → pan `--fill-gaps` (new final xr_fg) | **+374.00** | **10 / 0 / 0** | **−310,775.6** | **10/10** | **+19.1** | **+583.8** |
 
   Per-trio ΔORF-intact: +64 / +44 / +2 / +32 / +88 / +65 / +1 / +4 / +3 / 0
   (0 trios lost intact); manifest full mean +341.6, missing −170.9, xspecies
