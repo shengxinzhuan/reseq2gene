@@ -73,6 +73,8 @@ pub struct Config {
     pub target_seed_k: usize,
     pub target_min_anchors: usize,
     pub target_min_majority: f64,
+    /// 按锚点 offset 分段投影 DNA placement（indel 处拆 colinear 块）。
+    pub indel_aware_paint: bool,
     /// 用户是否显式指定过 --target-min-majority（--max-recall 不覆盖它）。
     pub min_majority_set: bool,
     /// recall-first：多数阈值降到 0.34，有覆盖就尽量输出碱基。
@@ -88,6 +90,10 @@ pub struct Config {
     /// 补洞最低深度与主碱基占比。
     pub fill_min_depth: u32,
     pub fill_min_frac: f64,
+    /// 补洞锚定用 target 自身样本序列（自锚定），不用参考 k-mer / 参考平票。
+    pub fill_self_anchor: bool,
+    /// 自锚定无命中时回退参考 region 锚定（只定位 reads，不取参考碱基）。
+    pub fill_ref_bait: bool,
     /// 区域局部组装（用招募 reads 建小图，填长缺口）。
     pub local_assemble: bool,
     pub local_k: usize,
@@ -252,6 +258,7 @@ impl Default for Config {
             target_seed_k: 21,
             target_min_anchors: 2,
             target_min_majority: 0.6,
+            indel_aware_paint: false,
             min_majority_set: false,
             max_recall: false,
             no_novel: false,
@@ -261,6 +268,8 @@ impl Default for Config {
             fill_k: 0,
             fill_min_depth: 3,
             fill_min_frac: 0.5,
+            fill_self_anchor: false,
+            fill_ref_bait: false,
             local_assemble: false,
             local_k: 31,
             local_min_cov: 2,
@@ -707,11 +716,19 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --spliced-min-contig INT  喂 miniprot 的最短未摆放 contig（默认 300）
   --spliced-min-block INT   cs 无缺口块最短长度（默认 24）
   --spliced-max-intron INT  miniprot -G 最大内含子（默认 200000）
+  --indel-aware-paint  DNA placement 按锚点 offset 分段投影（contig 内 indel
+                     处拆成独立 colinear 块，避免尾部错位与拼接重复/缺失）
   --fill-gaps       用 reads 共识填补 region 内的 N 缺口（需 reads 输入；
                      只填 N、不覆盖已有 contig 碱基，默认关闭）
   --fill-k INT      补洞锚定 k-mer（默认 0 = 使用 --target-seed-k）
   --fill-min-depth INT  补洞最低深度（默认 3）
   --fill-min-frac F     补洞主碱基最低占比（默认 0.5；平票优先参考碱基）
+  --fill-self-anchor 补洞锚定改用 target 自身已投影样本序列（只用样本
+                     contig 的 k-mer；迭代把新填样本碱基当下一轮锚点，
+                     不读参考 k-mer/参考碱基；远缘参考下更稳，须配
+                     --fill-gaps；与 --phase 互斥）
+  --fill-ref-bait   仅配 --fill-self-anchor：自锚定没命中的 read 再用参考
+                     region k-mer 定位（只借参考坐标，不写参考碱基）
   --local-assemble  区域局部组装：把招募到每个 region 的 reads 做成小图，
                      unitig 链化后投影回 region，填补 P0 剩余长缺口（默认关闭；
                      建议与 --fill-gaps 一起用）
@@ -1205,7 +1222,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .parse()
                     .map_err(|_| ParseError(format!("--novel-min-orf 需要整数: {v}")))?;
             }
+            "--indel-aware-paint" => cfg.indel_aware_paint = true,
             "--fill-gaps" => cfg.fill_gaps = true,
+            "--fill-self-anchor" => cfg.fill_self_anchor = true,
+            "--fill-ref-bait" => cfg.fill_ref_bait = true,
             "--fill-k" => {
                 let v = next_val("--fill-k")?;
                 cfg.fill_k = v
@@ -2232,6 +2252,21 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
                 .into(),
         ));
     }
+    if cfg.fill_self_anchor && !cfg.fill_gaps {
+        return Err(ParseError(
+            "--fill-self-anchor 须配 --fill-gaps：自锚定是补洞阶段的锚定来源选项".into(),
+        ));
+    }
+    if cfg.fill_self_anchor && cfg.phase {
+        return Err(ParseError(
+            "--fill-self-anchor 与 --phase 互斥：自锚定迭代补洞的分相候选缓存口径不同，请分开运行".into(),
+        ));
+    }
+    if cfg.fill_ref_bait && !cfg.fill_self_anchor {
+        return Err(ParseError(
+            "--fill-ref-bait 须配 --fill-self-anchor：它是自锚定无命中时的回退开关".into(),
+        ));
+    }
     if cfg.ploidy_read_ref && !cfg.fill_gaps {
         return Err(ParseError(
             "--ploidy-read-ref 须配 --fill-gaps：复用补洞阶段的锚定 reads 逐列 pileup，未开补洞没有 read 列计数"
@@ -2516,6 +2551,44 @@ mod tests {
         assert_eq!(c.right.len(), 2);
         assert_eq!(c.output, PathBuf::from("out"));
         assert_eq!(c.k, 25);
+    }
+
+    #[test]
+    fn fill_anchor_and_indel_paint_flags() {
+        let c = parse(&[
+            "--left",
+            "a.fq",
+            "--right",
+            "b.fq",
+            "--fill-gaps",
+            "--indel-aware-paint",
+        ])
+        .unwrap();
+        assert!(c.fill_gaps && c.indel_aware_paint);
+        assert!(!c.fill_self_anchor && !c.fill_ref_bait);
+        // 自锚定/参考兜底/分段投影都有明确依赖关系。
+        assert!(parse(&["--left", "a.fq", "--right", "b.fq", "--fill-self-anchor"]).is_err());
+        assert!(parse(&["--left", "a.fq", "--right", "b.fq", "--fill-ref-bait"]).is_err());
+        let c = parse(&[
+            "--left",
+            "a.fq",
+            "--right",
+            "b.fq",
+            "--fill-gaps",
+            "--fill-self-anchor",
+            "--fill-ref-bait",
+        ])
+        .unwrap();
+        assert!(c.fill_self_anchor && c.fill_ref_bait);
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--fill-gaps",
+            "--fill-self-anchor",
+            "--phase",
+            "r.fq",
+        ])
+        .is_err());
     }
 
     #[test]

@@ -92,6 +92,9 @@ Common options:
 | `--max-recall` | recall-first: majority threshold lowered to 0.34, output a base wherever covered |
 | `--protein-k INT` | amino-acid k-mer length for protein recruitment, default 5; 0 disables it |
 | `--fill-gaps` | fill remaining N positions inside regions with read consensus (off by default) |
+| `--fill-self-anchor` | anchor gap-fill reads on target-derived sample contig sequence, with iterative self-extension (no reference k-mers/alleles; requires `--fill-gaps`; mutually exclusive with `--phase`) |
+| `--fill-ref-bait` | only with `--fill-self-anchor`: fall back to reference region k-mers to locate reads the self index misses (coordinates only, never writes reference bases) |
+| `--indel-aware-paint` | project DNA placements as colinear blocks split at anchor-offset indels, avoiding tail frame-shifts and artificial duplications/deletions when stitching adjacent contigs; large gain for ANNEVO/protein delivery (opt-in, off by default) |
 | `--local-assemble` | local assembly inside regions to fill remaining long gaps (off by default) |
 | `--pseudo-mode chrom\|region` | pseudo-chromosome layout (default chrom, coordinates = reference + pad) |
 | `--pseudo-pad INT` | leading/trailing N length on pseudo-chromosomes, default 1000 |

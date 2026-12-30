@@ -25,6 +25,20 @@ use crate::ukindex::UniqueIndex;
 
 const BATCH_PAIRS: usize = 8192;
 
+/// 补洞 reads 的锚定序列来源。
+///
+/// - `Reference`：历史默认，索引参考 region 序列；平票优先参考碱基。参考
+///   分歧大时 read 的 k-mer 可能对不上，且会引入参考偏好。
+/// - `Target`：只用当前 target region 已投影的样本 contig 共识序列做锚定
+///   （自锚定），不读参考碱基做平票；样本自身的 SNP/indel 不影响锚定，
+///   也不存在把参考等位写回样本的风险。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnchorSource {
+    #[default]
+    Reference,
+    Target,
+}
+
 #[derive(Debug, Clone)]
 pub struct GapFillParams {
     /// 锚定 k-mer 长度；0 表示由调用方替换为 target_seed_k。
@@ -37,8 +51,13 @@ pub struct GapFillParams {
     pub cluster_tol: i64,
     /// 填洞最低深度。
     pub min_depth: u32,
-    /// 主碱基最低占比；50/50 杂合位点也会被填（平票优先参考碱基）。
+    /// 主碱基最低占比；50/50 杂合位点也会被填（Reference 模式平票优先参考碱基）。
     pub min_frac: f64,
+    /// 锚定序列来源（默认 Reference，保持旧行为）。
+    pub anchor_source: AnchorSource,
+    /// 仅 Target 模式有意义：自锚定无命中时是否回退参考 region 锚定（只借
+    /// 参考坐标定位 reads，填的碱基仍只来自样本；不参与平票选择）。
+    pub ref_fallback: bool,
 }
 
 impl Default for GapFillParams {
@@ -50,6 +69,8 @@ impl Default for GapFillParams {
             cluster_tol: 8,
             min_depth: 3,
             min_frac: 0.5,
+            anchor_source: AnchorSource::Reference,
+            ref_fallback: false,
         }
     }
 }
@@ -111,27 +132,62 @@ fn comp(b: u8) -> u8 {
 struct RegionLocIndex {
     k: usize,
     locs: UniqueIndex,
+    /// 自锚定模式下，目标序列锚不上的 read 回退到参考 region 序列锚定
+    /// （只借参考坐标来定位 read，填的碱基仍只来自样本 reads；平票不读参考）。
+    fallback: Option<UniqueIndex>,
+}
+
+fn build_ref_locs(refs: &[RefRecord], regions: &[TargetRegion], k: usize) -> UniqueIndex {
+    let seqs: Vec<&[u8]> = regions
+        .iter()
+        .map(|r| {
+            let seq = &refs[r.def.seqid_idx].seq;
+            let s = r.def.start.max(0) as usize;
+            let e = (r.def.end.max(0) as usize).min(seq.len());
+            if e.saturating_sub(s) >= k {
+                &seq[s..e]
+            } else {
+                &[]
+            }
+        })
+        .collect();
+    UniqueIndex::build(&seqs, k, |ri, pos, rev| {
+        pack_loc(ri as u32, pos as u32, rev)
+    })
 }
 
 impl RegionLocIndex {
-    fn build(refs: &[RefRecord], regions: &[TargetRegion], k: usize) -> Self {
-        let seqs: Vec<&[u8]> = regions
-            .iter()
-            .map(|r| {
-                let seq = &refs[r.def.seqid_idx].seq;
-                let s = r.def.start.max(0) as usize;
-                let e = (r.def.end.max(0) as usize).min(seq.len());
-                if e.saturating_sub(s) >= k {
-                    &seq[s..e]
-                } else {
-                    &[]
-                }
-            })
-            .collect();
-        let locs = UniqueIndex::build(&seqs, k, |ri, pos, rev| {
-            pack_loc(ri as u32, pos as u32, rev)
-        });
-        Self { k, locs }
+    fn build(
+        refs: &[RefRecord],
+        regions: &[TargetRegion],
+        k: usize,
+        source: AnchorSource,
+        ref_fallback: bool,
+    ) -> Self {
+        match source {
+            AnchorSource::Reference => Self {
+                k,
+                locs: build_ref_locs(refs, regions, k),
+                fallback: None,
+            },
+            AnchorSource::Target => {
+                let seqs: Vec<&[u8]> = regions
+                    .iter()
+                    .map(|r| {
+                        if r.seq.len() >= k {
+                            r.seq.as_slice()
+                        } else {
+                            &[][..]
+                        }
+                    })
+                    .collect();
+                let locs = UniqueIndex::build(&seqs, k, |ri, pos, rev| {
+                    pack_loc(ri as u32, pos as u32, rev)
+                });
+                let fallback = ref_fallback.then(|| build_ref_locs(refs, regions, k));
+                Self { k, locs, fallback }
+            }
+        }
     }
 
     /// read → (region, 起点, 是否与参考同向)。要求一个明显占优的簇。
@@ -141,75 +197,91 @@ impl RegionLocIndex {
         p: &GapFillParams,
         hits: &mut Vec<(u32, bool, i64)>,
     ) -> Option<(usize, i64, bool)> {
-        let l = seq.len();
-        if l < self.k {
-            return None;
+        if let Some(hit) = anchor_in(&self.locs, self.k, seq, p, hits) {
+            return Some(hit);
         }
-        hits.clear();
-        kmer::for_each_kmer_pos(seq, self.k, |off, canon, read_rev| {
-            if off % p.stride != 0 {
-                return;
-            }
-            let Some(packed) = self.locs.get(canon) else {
-                return;
-            };
-            let (rid, pos, ref_rev) = unpack_loc(packed);
-            let plus = read_rev == ref_rev;
-            let start = if plus {
-                pos as i64 - off as i64
-            } else {
-                pos as i64 - (l - self.k - off) as i64
-            };
-            hits.push((rid, plus, start));
-        });
-        if hits.len() < p.min_anchors {
-            return None;
-        }
-        hits.sort_unstable();
-
-        let mut best: Option<(usize, usize, i64, bool)> = None; // (count, region, median start, plus)
-        let mut second = 0usize;
-        let mut i = 0usize;
-        while i < hits.len() {
-            let (rid, plus, _) = hits[i];
-            let mut j = i;
-            while j < hits.len() && hits[j].0 == rid && hits[j].1 == plus {
-                j += 1;
-            }
-            let mut s = i;
-            while s < j {
-                let mut e = s + 1;
-                while e < j && hits[e].2 - hits[e - 1].2 <= p.cluster_tol {
-                    e += 1;
-                }
-                let count = e - s;
-                let med = hits[s + (e - s) / 2].2;
-                match best {
-                    Some((bc, _, _, _)) if count > bc => {
-                        second = second.max(bc);
-                        best = Some((count, rid as usize, med, plus));
-                    }
-                    Some(_) => second = second.max(count),
-                    None => best = Some((count, rid as usize, med, plus)),
-                }
-                s = e;
-            }
-            i = j;
-        }
-        let (count, rid, start, plus) = best?;
-        if count < p.min_anchors {
-            return None;
-        }
-        // 次优簇不能接近最优簇（避免重复/嵌合 read 被错误定位）。
-        if second > 0 && count < 2 * second {
-            return None;
-        }
-        // 至少 80% 的锚点落在同一个簇里（含 indel 的 read 会被拒绝）。
-        if count * 5 < hits.len() * 4 {
-            return None;
-        }
-        Some((rid, start, plus))
+        self.fallback
+            .as_ref()
+            .and_then(|fb| anchor_in(fb, self.k, seq, p, hits))
     }
+}
+
+/// 在给定唯一 k-mer 索引上做 read 锚定；要求一个明显占优的簇。
+fn anchor_in(
+    locs: &UniqueIndex,
+    k: usize,
+    seq: &[u8],
+    p: &GapFillParams,
+    hits: &mut Vec<(u32, bool, i64)>,
+) -> Option<(usize, i64, bool)> {
+    let l = seq.len();
+    if l < k {
+        return None;
+    }
+    hits.clear();
+    kmer::for_each_kmer_pos(seq, k, |off, canon, read_rev| {
+        if off % p.stride != 0 {
+            return;
+        }
+        let Some(packed) = locs.get(canon) else {
+            return;
+        };
+        let (rid, pos, ref_rev) = unpack_loc(packed);
+        let plus = read_rev == ref_rev;
+        let start = if plus {
+            pos as i64 - off as i64
+        } else {
+            pos as i64 - (l - k - off) as i64
+        };
+        hits.push((rid, plus, start));
+    });
+    if hits.len() < p.min_anchors {
+        return None;
+    }
+    hits.sort_unstable();
+
+    let mut best: Option<(usize, usize, i64, bool)> = None; // (count, region, median start, plus)
+    let mut second = 0usize;
+    let mut i = 0usize;
+    while i < hits.len() {
+        let (rid, plus, _) = hits[i];
+        let mut j = i;
+        while j < hits.len() && hits[j].0 == rid && hits[j].1 == plus {
+            j += 1;
+        }
+        let mut s = i;
+        while s < j {
+            let mut e = s + 1;
+            while e < j && hits[e].2 - hits[e - 1].2 <= p.cluster_tol {
+                e += 1;
+            }
+            let count = e - s;
+            let med = hits[s + (e - s) / 2].2;
+            match best {
+                Some((bc, _, _, _)) if count > bc => {
+                    second = second.max(bc);
+                    best = Some((count, rid as usize, med, plus));
+                }
+                Some(_) => second = second.max(count),
+                None => best = Some((count, rid as usize, med, plus)),
+            }
+            s = e;
+        }
+        i = j;
+    }
+    let (count, rid, start, plus) = best?;
+    if count < p.min_anchors {
+        return None;
+    }
+    // 次优簇不能接近最优簇（避免重复/嵌合 read 被错误定位）。
+    if second > 0 && count < 2 * second {
+        return None;
+    }
+    // 至少 80% 的锚点落在同一个簇里（含 indel 的 read 会被拒绝）。
+    if count * 5 < hits.len() * 4 {
+        return None;
+    }
+    Some((rid, start, plus))
 }
 
 /// 把一条 read 的碱基累加到 region 的 N 位置上。返回是否成功锚定。
@@ -544,90 +616,119 @@ fn fill_region_gaps_without_cols(
     stats: &mut GapFillStats,
 ) -> Result<(), CommonError> {
     let k = p.k.max(1);
-    let index = RegionLocIndex::build(refs, regions, k);
-    let nruns: Vec<Vec<NRun>> = regions.par_iter().map(|r| n_runs_for_seq(&r.seq)).collect();
-    let counts: Vec<Box<[AtomicU32]>> = nruns
-        .par_iter()
-        .map(|runs| {
-            let total: usize = runs.iter().map(|r| r.len).sum();
-            if total == 0 {
-                Vec::new().into_boxed_slice()
-            } else {
-                (0..4 * total)
-                    .map(|_| AtomicU32::new(0))
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice()
-            }
-        })
-        .collect();
-    feed(&mut |batch| {
-        if batch.is_empty() {
-            return;
+    // 自锚定：填出的样本碱基本身可成为下一轮锚点，迭代向缺口内部延伸
+    // （只填 N，仍不读参考等位）。参考锚定保持单轮逐字节旧行为。
+    const SELF_MAX_ROUNDS: usize = 4;
+    let max_rounds = if p.anchor_source == AnchorSource::Target {
+        SELF_MAX_ROUNDS
+    } else {
+        1
+    };
+    let mut touched_any = vec![false; regions.len()];
+    for round in 0..max_rounds {
+        if !regions.iter().any(|r| r.seq.contains(&b'N')) {
+            break;
         }
-        let (reads, anchored) = process_batch_nruns(batch, &index, regions, &nruns, &counts, p);
-        stats.reads += reads;
-        stats.anchored_reads += anchored;
-    })?;
-    let decisions: Vec<Vec<(usize, u8)>> = nruns
-        .par_iter()
-        .zip(counts.par_iter())
-        .enumerate()
-        .map(|(ri, (runs, arr))| {
-            let mut out: Vec<(usize, u8)> = Vec::new();
-            if runs.is_empty() || arr.is_empty() {
-                return out;
-            }
-            let r = &regions[ri];
-            let refseq = &refs[r.def.seqid_idx].seq;
-            let rstart = r.def.start.max(0) as usize;
-            for run in runs {
-                for k in 0..run.len {
-                    let off = run.start + k;
-                    let slot = run.slot + k;
-                    let c = [
-                        arr[4 * slot].load(Ordering::Relaxed),
-                        arr[4 * slot + 1].load(Ordering::Relaxed),
-                        arr[4 * slot + 2].load(Ordering::Relaxed),
-                        arr[4 * slot + 3].load(Ordering::Relaxed),
-                    ];
-                    let total: u32 = c.iter().sum();
-                    if total < p.min_depth {
-                        continue;
-                    }
-                    let max = *c.iter().max().unwrap();
-                    if (max as f64) < p.min_frac * total as f64 {
-                        continue;
-                    }
-                    let mut chosen = 0usize;
-                    let mut best = 0u32;
-                    for (i, &v) in c.iter().enumerate() {
-                        if v > best {
-                            best = v;
-                            chosen = i;
-                        }
-                    }
-                    if let Some(rb) = refseq.get(rstart + off).copied().and_then(base_idx) {
-                        if c[rb] == max {
-                            chosen = rb;
-                        }
-                    }
-                    out.push((off, base_of(chosen)));
+        let index = RegionLocIndex::build(refs, regions, k, p.anchor_source, p.ref_fallback);
+        let nruns: Vec<Vec<NRun>> = regions.par_iter().map(|r| n_runs_for_seq(&r.seq)).collect();
+        let counts: Vec<Box<[AtomicU32]>> = nruns
+            .par_iter()
+            .map(|runs| {
+                let total: usize = runs.iter().map(|r| r.len).sum();
+                if total == 0 {
+                    Vec::new().into_boxed_slice()
+                } else {
+                    (0..4 * total)
+                        .map(|_| AtomicU32::new(0))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
                 }
+            })
+            .collect();
+        let mut round_reads = 0u64;
+        let mut round_anchored = 0u64;
+        feed(&mut |batch| {
+            if batch.is_empty() {
+                return;
             }
-            out
-        })
-        .collect();
-    for (ri, fills) in decisions.into_iter().enumerate() {
-        if fills.is_empty() {
-            continue;
+            let (reads, anchored) = process_batch_nruns(batch, &index, regions, &nruns, &counts, p);
+            round_reads += reads;
+            round_anchored += anchored;
+        })?;
+        let decisions: Vec<Vec<(usize, u8)>> = nruns
+            .par_iter()
+            .zip(counts.par_iter())
+            .enumerate()
+            .map(|(ri, (runs, arr))| {
+                let mut out: Vec<(usize, u8)> = Vec::new();
+                if runs.is_empty() || arr.is_empty() {
+                    return out;
+                }
+                let r = &regions[ri];
+                let refseq = &refs[r.def.seqid_idx].seq;
+                let rstart = r.def.start.max(0) as usize;
+                for run in runs {
+                    for k in 0..run.len {
+                        let off = run.start + k;
+                        let slot = run.slot + k;
+                        let c = [
+                            arr[4 * slot].load(Ordering::Relaxed),
+                            arr[4 * slot + 1].load(Ordering::Relaxed),
+                            arr[4 * slot + 2].load(Ordering::Relaxed),
+                            arr[4 * slot + 3].load(Ordering::Relaxed),
+                        ];
+                        let total: u32 = c.iter().sum();
+                        if total < p.min_depth {
+                            continue;
+                        }
+                        let max = *c.iter().max().unwrap();
+                        if (max as f64) < p.min_frac * total as f64 {
+                            continue;
+                        }
+                        let mut chosen = 0usize;
+                        let mut best = 0u32;
+                        for (i, &v) in c.iter().enumerate() {
+                            if v > best {
+                                best = v;
+                                chosen = i;
+                            }
+                        }
+                        if p.anchor_source == AnchorSource::Reference {
+                            if let Some(rb) = refseq.get(rstart + off).copied().and_then(base_idx) {
+                                if c[rb] == max {
+                                    chosen = rb;
+                                }
+                            }
+                        }
+                        out.push((off, base_of(chosen)));
+                    }
+                }
+                out
+            })
+            .collect();
+        let mut round_filled = 0u64;
+        for (ri, fills) in decisions.into_iter().enumerate() {
+            if fills.is_empty() {
+                continue;
+            }
+            round_filled += fills.len() as u64;
+            if !touched_any[ri] {
+                touched_any[ri] = true;
+                stats.regions_touched += 1;
+            }
+            let r = &mut regions[ri];
+            for (off, b) in fills {
+                r.seq[off] = b;
+            }
+            r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
         }
-        stats.regions_touched += 1;
-        stats.filled_positions += fills.len() as u64;
-        let r = &mut regions[ri];
-        for (off, b) in fills {
-            r.seq[off] = b;
+        stats.filled_positions += round_filled;
+        stats.reads = round_reads;
+        stats.anchored_reads = round_anchored;
+        if round_filled == 0 {
+            break;
         }
-        r.covered = r.seq.iter().filter(|&&b| b != b'N').count() as u64;
+        let _ = round;
     }
     Ok(())
 }
@@ -648,7 +749,7 @@ fn fill_region_gaps_with(
         return Ok((stats, None));
     }
     let k = p.k.max(1);
-    let index = RegionLocIndex::build(refs, regions, k);
+    let index = RegionLocIndex::build(refs, regions, k, p.anchor_source, p.ref_fallback);
 
     // 只为含 N 的 region 分配计数数组（每个位置 4 × u32）。
     let counts: Vec<Box<[AtomicU32]>> = regions
@@ -892,7 +993,7 @@ fn fill_region_gaps_collect_with(
     p: &GapFillParams,
 ) -> Result<(GapFillStats, GapFillCache), CommonError> {
     let k = p.k.max(1);
-    let index = RegionLocIndex::build(refs, regions, k);
+    let index = RegionLocIndex::build(refs, regions, k, p.anchor_source, p.ref_fallback);
     let counts: Vec<Box<[AtomicU32]>> = regions
         .par_iter()
         .map(|r| {
@@ -1123,6 +1224,63 @@ mod tests {
         assert_eq!(regions[0].seq[100], refseq[100]);
         assert!(st.filled_positions >= 7, "stats={st:?}");
         assert_eq!(st.regions_touched, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_anchor_fills_when_reference_diverged() {
+        let refseq = rand_seq(600, 7);
+        // 目标样本与参考高度分歧（每 7 bp 改一个碱基），参考 k-mer 无法锚定
+        // 样本 reads；自锚定只看目标样本序列，仍能填洞。
+        let mut target = refseq.clone();
+        for (i, b) in target.iter_mut().enumerate() {
+            if i % 7 == 3 {
+                *b = if *b == b'A' { b'C' } else { b'A' };
+            }
+        }
+        let sample = target.clone();
+        let mut rseq = target;
+        for b in &mut rseq[250..256] {
+            *b = b'N';
+        }
+        let mut reads: Vec<Vec<u8>> = Vec::new();
+        for start in (0..=sample.len() - 150).step_by(10) {
+            reads.push(sample[start..start + 150].to_vec());
+            reads.push(revcomp(&sample[start..start + 150]));
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("reseq-gapfill-self-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("r.fq");
+        write_fastq(&fq, &reads);
+
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq,
+        }];
+        let mut regions = vec![region(&refs[0].seq, rseq)];
+        let mut p = GapFillParams::default();
+        p.anchor_source = AnchorSource::Reference;
+        let st_ref =
+            fill_region_gaps(&mut regions, &refs, &[fq.clone()], &[], SeqType::Fq, &p).unwrap();
+        assert_eq!(
+            st_ref.filled_positions, 0,
+            "ref anchor should fail on diverged sample"
+        );
+
+        let mut regions_t = vec![region(&refs[0].seq, {
+            let mut v = sample.clone();
+            for b in &mut v[250..256] {
+                *b = b'N';
+            }
+            v
+        })];
+        p.anchor_source = AnchorSource::Target;
+        let st_self = fill_region_gaps(&mut regions_t, &refs, &[fq], &[], SeqType::Fq, &p).unwrap();
+        assert_eq!(regions_t[0].seq[250..256], sample[250..256]);
+        assert!(st_self.filled_positions >= 6, "stats={st_self:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

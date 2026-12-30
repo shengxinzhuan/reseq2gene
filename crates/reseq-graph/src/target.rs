@@ -94,6 +94,10 @@ pub struct TargetParams {
     /// 误判为等位而合并，paralog 宁留勿删，详见 [`allele::purge_alleles`]）。
     /// None = 现状（默认路径逐字节不变）。
     pub expect_copies: Option<Vec<u32>>,
+    /// 按锚点 offset 分段投影 DNA placement（indel 处拆成独立 colinear 块），
+    /// 避免 contig 内 indel 使尾部整体错位、与相邻 contig 拼接时产生重复/缺失
+    /// 碱基。默认 false = 逐字节旧行为。
+    pub indel_aware_paint: bool,
 }
 
 impl TargetParams {
@@ -122,6 +126,7 @@ impl TargetParams {
             allele_pair_budget: 0,
             spliced: None,
             expect_copies: None,
+            indel_aware_paint: false,
         }
     }
 }
@@ -1827,6 +1832,12 @@ thread_local! {
     static TARGET_SCRATCH: RefCell<TargetScratch> =
         RefCell::new(TargetScratch::default());
 }
+thread_local! {
+    static PIECE_SCRATCH: RefCell<Vec<(u64, i64, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+type PlacementPiece = (i64, usize, usize);
+type PieceHit = (usize, i64, bool, usize, Vec<PlacementPiece>);
 
 struct TargetIndex {
     k: usize,
@@ -1962,6 +1973,177 @@ impl TargetIndex {
                 return None;
             }
             Some((rid as usize, med, !plus, count))
+        })
+    }
+    /// 与 `place_contig` 同判据，但保留 winning cluster 各锚点的投影 offset，
+    /// 把 contig 在 indel 处拆成若干 colinear 块；每块返回
+    /// `(region, 全局起点, flip, anchors, [(块 start, qstart, len)])`。
+    fn place_contig_pieces(
+        &self,
+        contig: &[u8],
+        regions: &[RegionDef],
+        p: &TargetParams,
+    ) -> Option<PieceHit> {
+        let l = contig.len();
+        let k = self.k;
+        if l < k {
+            return None;
+        }
+        PIECE_SCRATCH.with(|cell| {
+            let mut raw = cell.borrow_mut();
+            raw.clear();
+            const QBATCH: usize = 16;
+            let mut batch: [(u64, u64, u32, bool); QBATCH] = [(0, 0, 0, false); QBATCH];
+            let mut bn = 0usize;
+            let l_i64 = l as i64;
+            let mut flush = |batch: &[(u64, u64, u32, bool); QBATCH], bn: usize| {
+                for &(_, h, _, _) in &batch[..bn] {
+                    self.locs.prefetch_hashed(h);
+                }
+                for &(canon, h, off, read_rev) in &batch[..bn] {
+                    let Some(packed) = self.locs.get_hashed(canon, h) else {
+                        continue;
+                    };
+                    let (rid, pos, c_rev) = unpack_loc(packed);
+                    let plus = read_rev == c_rev;
+                    let off = off as usize;
+                    let offp = if plus { off } else { l - k - off };
+                    let start = pos as i64 - offp as i64;
+                    raw.push(((u64::from(rid) << 1) | u64::from(plus), start, offp as u32));
+                }
+            };
+            kmer::for_each_kmer_pos(contig, k, |off, canon, read_rev| {
+                let h = UniqueIndex::hash_key(canon);
+                batch[bn] = (canon, h, off as u32, read_rev);
+                bn += 1;
+                if bn == QBATCH {
+                    flush(&batch, bn);
+                    bn = 0;
+                }
+            });
+            if bn > 0 {
+                flush(&batch, bn);
+            }
+            if raw.is_empty() {
+                return None;
+            }
+            raw.sort_unstable_by_key(|&(key, start, _)| (key, start));
+            let mut best: Option<(u32, bool, usize, i64, usize, usize)> = None;
+            let mut competitor = 0usize;
+            let mut i = 0usize;
+            while i < raw.len() {
+                let key = raw[i].0;
+                let gs = i;
+                while i < raw.len() && raw[i].0 == key {
+                    i += 1;
+                }
+                let ge = i;
+                let rid = (key >> 1) as u32;
+                let plus = key & 1 != 0;
+                let mut best_g: Option<(usize, i64, usize, usize)> = None;
+                let mut second_g = 0usize;
+                let mut s = gs;
+                while s < ge {
+                    let mut e = s + 1;
+                    while e < ge && raw[e].1 - raw[e - 1].1 <= p.cluster_tol {
+                        e += 1;
+                    }
+                    let cnt = e - s;
+                    let med = raw[s + cnt / 2].1;
+                    if cnt > best_g.map_or(0, |x| x.0) {
+                        if let Some(prev) = best_g {
+                            second_g = second_g.max(prev.0);
+                        }
+                        best_g = Some((cnt, med, s, e));
+                    } else {
+                        second_g = second_g.max(cnt);
+                    }
+                    s = e;
+                }
+                let Some((cnt, med, ws, we)) = best_g else {
+                    continue;
+                };
+                competitor = competitor.max(second_g);
+                match best {
+                    Some((_, _, bc, _, _, _)) if cnt <= bc => {
+                        competitor = competitor.max(cnt);
+                    }
+                    _ => {
+                        if let Some((_, _, bc, _, _, _)) = best {
+                            competitor = competitor.max(bc);
+                        }
+                        best = Some((rid, plus, cnt, med, ws, we));
+                    }
+                }
+            }
+            let (rid, plus, count, med, ws, we) = best?;
+            if count < p.min_anchors || count < 2 * competitor {
+                return None;
+            }
+            if rid as usize >= regions.len() {
+                return None;
+            }
+            let rlen = regions[rid as usize].end - regions[rid as usize].start;
+            if med >= rlen || med + l_i64 <= 0 {
+                return None;
+            }
+            // 依据 winning cluster 锚点的 offset 分组生成 colinear 块。
+            let mut anchors: Vec<(u32, i32)> = raw[ws..we]
+                .iter()
+                .map(|&(_, start, offp)| {
+                    let d = (start - med).clamp(i16::MIN as i64, i16::MAX as i64) as i32;
+                    (offp, d)
+                })
+                .collect();
+            anchors.sort_unstable_by_key(|&(offp, _)| offp);
+            struct Run {
+                lo: u32,
+                hi: u32,
+                delta: i32,
+            }
+            let mut runs: Vec<Run> = Vec::new();
+            for (offp, delta) in anchors {
+                let lo = offp;
+                let hi = offp
+                    .saturating_add(k as u32)
+                    .min(l.min(u32::MAX as usize) as u32);
+                if let Some(last) = runs.last_mut() {
+                    if last.delta == delta {
+                        if lo < last.lo {
+                            last.lo = lo;
+                        }
+                        if hi > last.hi {
+                            last.hi = hi;
+                        }
+                        continue;
+                    }
+                }
+                runs.push(Run { lo, hi, delta });
+            }
+            if runs.len() <= 1 || runs.iter().all(|r| r.delta == 0) {
+                return Some((rid as usize, med, !plus, count, vec![(med, 0, l)]));
+            }
+            let mut pieces: Vec<(i64, usize, usize)> = Vec::with_capacity(runs.len());
+            let mut lo_bound = 0usize;
+            for ri in 0..runs.len() {
+                let hi_bound = if ri + 1 == runs.len() {
+                    l
+                } else {
+                    let a = runs[ri].hi as usize;
+                    let b = runs[ri + 1].lo as usize;
+                    let mid = (a + b) / 2;
+                    mid.max(lo_bound + 1).min(l.saturating_sub(1))
+                };
+                if hi_bound > lo_bound {
+                    let start = med + lo_bound as i64 + runs[ri].delta as i64;
+                    pieces.push((start, lo_bound, hi_bound - lo_bound));
+                }
+                lo_bound = hi_bound;
+            }
+            if pieces.is_empty() {
+                return None;
+            }
+            Some((rid as usize, med, !plus, count, pieces))
         })
     }
 }
@@ -2192,25 +2374,48 @@ pub fn extract_targets_with_links(
     // 并行收集后按 contig 顺序落盘，保持 placements 的顺序确定。
     let idx = TargetIndex::build(refs, &regions, p.seed_k);
     mark(&mut tg.dna_index);
-    let dna_hits: Vec<(usize, usize, i64, bool, usize)> = contigs
-        .par_iter()
-        .enumerate()
-        .filter_map(|(ci, u)| {
-            idx.place_contig(&u.seq, &regions, p)
-                .map(|(rid, start, flip, anchors)| (ci, rid, start, flip, anchors))
-        })
-        .collect();
-    for (ci, rid, start, flip, anchors) in dna_hits {
-        placements[rid].push(TargetPlacement { qstart: 0,
-            contig: ci,
-            start,
-            len: contigs[ci].seq.len(),
-            flip,
-            anchors,
-            source: PlacementSource::Dna,
-        });
-        placed.insert(ci, (rid, start, flip));
-        stats.dna_placements += 1;
+    if p.indel_aware_paint {
+        let dna_hits: Vec<(usize, PieceHit)> = contigs
+            .par_iter()
+            .enumerate()
+            .filter_map(|(ci, u)| idx.place_contig_pieces(&u.seq, &regions, p).map(|hit| (ci, hit)))
+            .collect();
+        for (ci, (rid, start, flip, anchors, pieces)) in dna_hits {
+            for (pstart, qstart, plen) in pieces {
+                placements[rid].push(TargetPlacement {
+                    qstart,
+                    contig: ci,
+                    start: pstart,
+                    len: plen,
+                    flip,
+                    anchors,
+                    source: PlacementSource::Dna,
+                });
+                stats.dna_placements += 1;
+            }
+            placed.insert(ci, (rid, start, flip));
+        }
+    } else {
+        let dna_hits: Vec<(usize, usize, i64, bool, usize)> = contigs
+            .par_iter()
+            .enumerate()
+            .filter_map(|(ci, u)| {
+                idx.place_contig(&u.seq, &regions, p)
+                    .map(|(rid, start, flip, anchors)| (ci, rid, start, flip, anchors))
+            })
+            .collect();
+        for (ci, rid, start, flip, anchors) in dna_hits {
+            placements[rid].push(TargetPlacement { qstart: 0,
+                contig: ci,
+                start,
+                len: contigs[ci].seq.len(),
+                flip,
+                anchors,
+                source: PlacementSource::Dna,
+            });
+            placed.insert(ci, (rid, start, flip));
+            stats.dna_placements += 1;
+        }
     }
     mark(&mut tg.dna_scan);
 
@@ -5986,5 +6191,59 @@ chr1\tx\texon\t101\t200\t.\t+\t.\tParent=g1.t2\n",
         assert!(js_on.contains("\"pan_rescue_bp\": 500"));
         assert!(js_on.contains("\"pan_rescue_regions\": 1"));
         assert!(js_on.contains("\"pan_problem_regions\": 0"));
+    }
+    #[test]
+    fn place_contig_pieces_splits_at_indel_and_matches_old_path_without_indel() {
+        let refseq = rand_seq(400, 99);
+        let refs = vec![RefRecord {
+            accession: "chr1".into(),
+            seq: refseq.clone(),
+        }];
+        let regions = vec![RegionDef {
+            seqid_idx: 0,
+            start: 0,
+            end: 400,
+            genes: Vec::new(),
+        }];
+        let idx = TargetIndex::build(&refs, &regions, 11);
+        let mut p = TargetParams::defaults();
+        p.min_anchors = 2;
+        p.cluster_tol = 200;
+
+        // 无 indel：旧路径与分段路径都应是单块、同起点。
+        let contig0 = refseq[50..250].to_vec();
+        let old = idx.place_contig(&contig0, &regions, &p).unwrap();
+        let (rid, med, flip, anchors, pieces) =
+            idx.place_contig_pieces(&contig0, &regions, &p).unwrap();
+        assert_eq!((rid, med, flip, anchors), old);
+        assert_eq!(pieces, vec![(med, 0, contig0.len())]);
+
+        // 删除 ref[120] 的 1 bp：亲子 indel 两侧锚点 offset 差 1，应拆块并
+        // 让每块碱基仍映射回正确的参考坐标（而不是尾部整体错位）。
+        let mut contig = refseq[50..120].to_vec();
+        contig.extend_from_slice(&refseq[121..250]);
+        let (rid, _med, flip, _anchors, pieces) =
+            idx.place_contig_pieces(&contig, &regions, &p).unwrap();
+        assert_eq!(rid, 0);
+        assert!(!flip);
+        assert!(pieces.len() >= 2, "pieces={pieces:?}");
+        let mut covered = 0usize;
+        for &(start, qstart, plen) in &pieces {
+            for j in 0..plen {
+                let rp = start + j as i64;
+                assert!(
+                    rp >= 0 && rp < 400,
+                    "out of range rp={rp} pieces={pieces:?}"
+                );
+                assert_eq!(
+                    refseq[rp as usize],
+                    contig[qstart + j],
+                    "piece base mismatch at q={} pieces={pieces:?}",
+                    qstart + j
+                );
+            }
+            covered += plen;
+        }
+        assert_eq!(covered, contig.len());
     }
 }

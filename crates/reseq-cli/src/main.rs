@@ -1129,6 +1129,7 @@ fn run_target_phase(
     } else {
         cfg.target_min_majority
     };
+    tp.indel_aware_paint = cfg.indel_aware_paint;
     tp.protein_k = cfg.protein_k;
     tp.purge_alleles = !cfg.no_purge_alleles;
     tp.allele_min_identity = cfg.allele_min_identity;
@@ -1268,6 +1269,12 @@ fn run_target_phase(
                 },
                 min_depth: cfg.fill_min_depth,
                 min_frac: cfg.fill_min_frac,
+                anchor_source: if cfg.fill_self_anchor {
+                    reseq_graph::gapfill::AnchorSource::Target
+                } else {
+                    reseq_graph::gapfill::AnchorSource::Reference
+                },
+                ref_fallback: cfg.fill_ref_bait,
                 ..Default::default()
             };
             let mut cols_opt: Option<reseq_graph::gapfill::ReadColumnCounts> = None;
