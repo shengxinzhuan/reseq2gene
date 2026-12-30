@@ -34,15 +34,15 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   默认 auto dupscan；旧 pan-loci 同物种 Inline 分组（按 dupscan 窗口上限
   `window_bp` 500 kb 近邻切分）可用 `RESEQ_PAN_DUP_LOCI=1` 复现）；
   Phase C 为跨物种回填——某成员在其画布上覆盖不足
-  max(100 bp, 基因体长度/2) 时，从同一 locus 中覆盖充分
+  max(100 bp, 基因体长度/2) 或 CDS 仍含 N 时，从同一 locus 中覆盖充分
   （≥ max(100 bp, 供体基因体长度/2)）的**它物种**成员里选供体移植碱基
   （仍然只填补 N，不做重新比对）：注释两端均有同链、同数外显子块时按
   **逐外显子** 5' 锚定平移（块间独立重置，消除不同参考注释内含子长度差
   的累计错位），内含子块按 5' / 3' 两端各锚定一半（对齐 splice 位点；
-  外显子块数不同则退回旧版整基因体线性平移）；供体择优与 ORF 门按受体
-  CDS 的 ORF 质量（intact > 无终止/无起始 > 含 N 更少，覆盖数作平手，
-  并拒绝新引入内部终止的供体——宁留 N；若全部供体被拒则回退为只填非 CDS
-  位点（UTR/内含子），CDS 保持 N）；manifest 记录
+  外显子块数不同则退回旧版整基因体线性平移）；高覆盖基因的 CDS 小缺口也
+  仅填 N 借回；供体择优与 ORF 门按受体 CDS 的 ORF 质量（intact > 无终止/
+  无起始 > 含 N 更少，覆盖数作平手），并只掩掉会新引入内部终止的 CDS
+  密码子（宁留 N，其余位点照常借入）；manifest 记录
   `dup_share=xspecies`（优先级 shared > xspecies > none > direct）；借来的
   碱基写入画布 region 共识（manifest / `target_genes` / `target_regions` 直接
   可见），并在伪染色体写出时按记录的坐标同步进 `target_pseudo.fa`（只填 N、

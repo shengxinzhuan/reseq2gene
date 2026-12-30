@@ -1266,6 +1266,50 @@ fn orf_rank(c: OrfClass) -> i32 {
     }
 }
 
+/// 找出被候选填充新变成终止密码子的 CDS 密码子，把其对应的 region 坐标加入
+/// `drop`（即使填充后仍残留 N 也要检出；只比较被改动密码子，避免误杀受体原本
+/// 就有的终止/差异）。调用方把这些坐标从候选填充中剔除（宁留 N）。
+fn mask_new_stop_codons(
+    before: &[u8],
+    after: &[u8],
+    cds_pos: &[usize],
+    drop: &mut FxHashSet<usize>,
+) {
+    if before.len() != after.len() || after.len() < 6 {
+        return;
+    }
+    for i in (3..after.len() - 3).step_by(3) {
+        if is_stop_codon(&after[i..i + 3]) && before[i..i + 3] != after[i..i + 3] {
+            for j in i..i + 3 {
+                if let Some(&p) = cds_pos.get(j) {
+                    drop.insert(p);
+                }
+            }
+        }
+    }
+}
+
+/// 按 `region_cds_seq` 的碱基顺序给出每个 CDS 碱基对应的 region 内坐标。
+fn cds_region_positions(
+    origin: i64,
+    len: usize,
+    blocks: &[(i64, i64)],
+    strand: char,
+) -> Vec<usize> {
+    let mut sorted = blocks.to_vec();
+    sorted.sort_unstable();
+    let mut v: Vec<usize> = Vec::new();
+    for (s, e) in sorted {
+        let a = (s - origin).max(0).min(len as i64) as usize;
+        let b = (e - origin).max(0).min(len as i64) as usize;
+        v.extend(a..b);
+    }
+    if strand == '-' {
+        v.reverse();
+    }
+    v
+}
+
 /// 从 region 共识 + 候选覆盖碱基按 CDS 块（升序基因组坐标）拼出转录方向 CDS。
 fn region_cds_seq(
     r: &TargetRegion,
@@ -1303,8 +1347,9 @@ fn region_cds_seq(
 /// 供体选择不只看覆盖：若两端注释均有外显子/CDS 块，按**逐外显子**投影
 /// （块间独立重置，消除内含子长度差累计错位），内含子块按 5' / 3' 两端各
 /// 锚定一半（对齐 splice 位点）；并以受体 CDS 的 ORF 质量（`orf_class`）
-/// 择优，ORF 门拒绝「新引入内部终止」的供体（宁留 N）。无注释块信息或
-/// 外显子数不等时退回旧版整基因体 5' 线性平移。
+/// 择优，ORF 门把会新引入内部终止的 CDS 密码子掩掉（宁留 N，其余位点仍可
+/// 借入）。受体触发条件为低覆盖（cov < max(100, 体长/2)）或 CDS 仍含 N。
+/// 无注释块信息或外显子数不等时退回旧版整基因体 5' 线性平移。
 ///
 /// `loci` 为按 locus 数字序、成员按 (物种索引, 基因名) 全序的分组（用
 /// `panloci::group_for_backfill` 构造，保证确定性）；基因名在某物种定位不到
@@ -1359,11 +1404,11 @@ pub fn xspecies_backfill_with_parts(
         }
         for ei in 0..es.len() {
             let (sp, ri, gi, cov, body) = es[ei];
-            if cov >= 100.max(body / 2) {
-                continue; // 直接证据足够：不借
+            if cov >= body {
+                continue; // 基因体已无 N：无可借位点
             }
             // 受体基因的注释块与当前 ORF 状态（无 CDS 注释时退回旧行为）
-            let (rname, rstrand, rblocks, rcds, before_orf, rcds_rel) = {
+            let (rname, rstrand, rblocks, rcds, before_orf, before_cds, cds_pos) = {
                 let rt = &targets[sp].regions[ri];
                 let rg = &rt.def.genes[gi];
                 let rp = gene_parts.get(sp).and_then(|m| m.get(rg.name.as_str()));
@@ -1382,41 +1427,39 @@ pub fn xspecies_backfill_with_parts(
                         Some(p.cds.clone())
                     }
                 });
-                let before = rcds.as_ref().map(|cds| {
-                    let seq = region_cds_seq(rt, cds, rg.strand, None);
-                    orf_class(&seq)
-                });
-                let rcds_rel: Vec<(usize, usize)> = rcds
+                let before_cds = rcds
                     .as_ref()
-                    .map(|cds| {
-                        let org = rt.def.start;
-                        let len = rt.seq.len() as i64;
-                        let mut v: Vec<(usize, usize)> = cds
-                            .iter()
-                            .filter_map(|&(s, e)| {
-                                let a = (s - org).max(0).min(len) as usize;
-                                let b = (e - org).max(0).min(len) as usize;
-                                (a < b).then_some((a, b))
-                            })
-                            .collect();
-                        v.sort_unstable();
-                        v
-                    })
-                    .unwrap_or_default();
-                (rg.name.clone(), rg.strand, rblocks, rcds, before, rcds_rel)
+                    .map(|cds| region_cds_seq(rt, cds, rg.strand, None));
+                let before = before_cds.as_ref().map(|seq| orf_class(seq));
+                let cds_pos: Option<Vec<usize>> = rcds.as_ref().map(|cds| {
+                    cds_region_positions(rt.def.start, rt.seq.len(), cds, rg.strand)
+                });
+                (
+                    rg.name.clone(),
+                    rg.strand,
+                    rblocks,
+                    rcds,
+                    before,
+                    before_cds,
+                    cds_pos,
+                )
             };
-            // 供体候选评估：逐供体算填充结果 + ORF 质量；ORF 门拒绝新引入
-            // 内部终止的供体（宁留 N）；同质量取覆盖最高、再按成员序。
-            // 若全部供体被 ORF 门拒绝，回退为只填非 CDS 位点（UTR/内含子），
-            // 保持 CDS 原样（不引入终止），同时回收基因体覆盖增益。
+            // 旧阈值只服务低覆盖受体；若受体 CDS 仍含 N（hasN），即使基因体覆盖
+            // ≥ 一半也尝试只填 N 借回缺失 CDS（ORF 门仍屏蔽新终止密码子，宁留 N）。
+            let cds_has_n = matches!(before_orf, Some((OrfClass::HasN, _)));
+            if cov >= 100.max(body / 2) && !cds_has_n {
+                continue;
+            }
+            // 供体候选评估：逐供体算填充结果 + ORF 质量；ORF 门把会新引入内部
+            // 终止密码子的 CDS 位点掩掉（宁留 N），其余位点仍可正常借入；同质量
+            // 取覆盖最高、再按成员序。
             type PickKey = (i32, i32, i64);
             let mut best: Option<(PickKey, Vec<(usize, u8)>)> = None;
-            let mut fallback: Option<(i64, Vec<(usize, u8)>)> = None;
             for &(dsp, dri, dgi, dcov, dbody) in &es {
                 if dsp == sp || dcov < 100.max(dbody / 2) {
                     continue;
                 }
-                let dsts = {
+                let mut dsts = {
                     let dr = &targets[dsp].regions[dri];
                     let rt = &targets[sp].regions[ri];
                     let dg = &dr.def.genes[dgi];
@@ -1446,18 +1489,27 @@ pub fn xspecies_backfill_with_parts(
                 if dsts.is_empty() {
                     continue;
                 }
-                let key: (i32, i32, i64) = match (rcds.as_deref(), before_orf) {
-                    (Some(cds), Some((bcls, _))) => {
-                        let ov: FxHashMap<usize, u8> = dsts.iter().copied().collect();
+                let key: (i32, i32, i64) = match (
+                    rcds.as_deref(),
+                    before_orf.as_ref(),
+                    before_cds.as_deref(),
+                    cds_pos.as_deref(),
+                ) {
+                    (Some(cds), Some(_), Some(bseq), Some(cpos)) => {
                         let rt = &targets[sp].regions[ri];
-                        let seq = region_cds_seq(rt, cds, rstrand, Some(&ov));
-                        let (acls, an) = orf_class(&seq);
-                        if acls == OrfClass::InternalStop && bcls != OrfClass::InternalStop {
-                            if fallback.as_ref().is_none_or(|(c, _)| dcov as i64 > *c) {
-                                fallback = Some((dcov as i64, dsts));
+                        let mut ov: FxHashMap<usize, u8> = dsts.iter().copied().collect();
+                        let mut seq = region_cds_seq(rt, cds, rstrand, Some(&ov));
+                        let mut drop: FxHashSet<usize> = FxHashSet::default();
+                        mask_new_stop_codons(bseq, &seq, cpos, &mut drop);
+                        if !drop.is_empty() {
+                            dsts.retain(|(d, _)| !drop.contains(d));
+                            if dsts.is_empty() {
+                                continue;
                             }
-                            continue; // ORF 门：宁留 N 不引入内部终止
+                            ov = dsts.iter().copied().collect();
+                            seq = region_cds_seq(rt, cds, rstrand, Some(&ov));
                         }
+                        let (acls, an) = orf_class(&seq);
                         (1 + orf_rank(acls), -(an as i32), dcov as i64)
                     }
                     _ => (0, 0, dcov as i64),
@@ -1470,20 +1522,7 @@ pub fn xspecies_backfill_with_parts(
                     best = Some((key, dsts));
                 }
             }
-            let dsts = match best {
-                Some((_, d)) => d,
-                None => {
-                    let Some((_, fb)) = fallback else { continue };
-                    let filtered: Vec<(usize, u8)> = fb
-                        .into_iter()
-                        .filter(|&(d, _)| !rcds_rel.iter().any(|&(a, b)| d >= a && d < b))
-                        .collect();
-                    if filtered.is_empty() {
-                        continue;
-                    }
-                    filtered
-                }
-            };
+            let Some((_, dsts)) = best else { continue };
             let copied = dsts.len() as u64;
             let xpos: Vec<usize> = dsts.iter().map(|&(d, _)| d).collect();
             {
@@ -5317,9 +5356,9 @@ chr1\tx\texon\t101\t200\t.\t+\t.\tParent=g1.t2\n",
         assert!(r.seq[1600..].iter().all(|&b| b == b'N'));
     }
 
-    /// ORF 门拒绝坏供体后，回退为只填非 CDS 位点（UTR/内含子保持 CDS 原样 N）。
+    /// ORF 门把会新引入内部终止的 CDS 密码子掩掉（宁留 N），其余位点照常借入。
     #[test]
-    fn xspecies_orf_gate_fallback_fills_non_cds_only() {
+    fn xspecies_orf_gate_masks_new_stop_codons_only() {
         let mut dseq = vec![b'A'; 1000];
         for b in dseq[150..300].iter_mut() {
             *b = b'C';
@@ -5369,17 +5408,21 @@ chr1\tx\texon\t101\t200\t.\t+\t.\tParent=g1.t2\n",
             vec![(0, "rG".to_string()), (1, "dBad".to_string())],
         )];
         let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
-        assert_eq!(sts[0].filled_bp, 250, "非 CDS 位点 100..150 + 300..500");
+        // 400 bp 映射位点中，两个新内部终止密码子（6 bp）被掩掉，其余全部借入
+        assert_eq!(sts[0].filled_bp, 394);
         let r = &ts[0].regions[0];
-        assert!(r.seq[150..300].iter().all(|&b| b == b'N'), "CDS 保持 N");
+        assert!(r.seq[156..159].iter().all(|&b| b == b'N'), "新终止密码子保持 N");
+        assert!(r.seq[162..165].iter().all(|&b| b == b'N'), "新终止密码子保持 N");
+        assert_eq!(r.seq[150], b'A');
         assert!(r.seq[100..150].iter().all(|&b| b == b'A'));
+        assert!(r.seq[165..300].iter().all(|&b| b == b'G'));
         assert!(r.seq[300..500].iter().all(|&b| b == b'A'));
     }
 
-    /// 供体 ORF 门：坏供体引入内部终止 → 拒绝（宁留 N）；有 intact 供体时
-    /// 选它，而不按覆盖/成员顺序选坏供体。
+    /// 供体 ORF 门：坏供体引入的内部终止密码子被掩掉；有 intact 供体时选它，
+    /// 而不按覆盖/成员顺序选坏供体。
     #[test]
-    fn xspecies_orf_gate_prefers_intact_and_rejects_internal_stop() {
+    fn xspecies_orf_gate_prefers_intact_and_masks_stop_in_bad_donor() {
         let mut good = Vec::with_capacity(300);
         good.extend_from_slice(b"ATG");
         for _ in 0..98 {
@@ -5446,8 +5489,10 @@ chr1\tx\texon\t101\t200\t.\t+\t.\tParent=g1.t2\n",
             vec![(0, "rG".to_string()), (1, "dBad".to_string())],
         )];
         let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
-        assert_eq!(sts[0].filled_bp, 0);
-        assert!(ts[0].regions[0].seq.iter().all(|&b| b == b'N'));
+        assert_eq!(sts[0].filled_bp, 297, "仅坏供体：掩掉 3 bp 新终止外全部借入");
+        assert!(ts[0].regions[0].seq[115..118].iter().all(|&b| b == b'N'));
+        assert_eq!(&ts[0].regions[0].seq[100..115], &good[..15]);
+        assert_eq!(&ts[0].regions[0].seq[118..400], &good[18..300]);
         // 坏 + 好供体（坏在前）→ 选 intact 好供体
         let mut ts = [mk_recv(), mk_donor("dBad", &bad), mk_donor("dGood", &good)];
         let parts = vec![
@@ -5466,6 +5511,170 @@ chr1\tx\texon\t101\t200\t.\t+\t.\tParent=g1.t2\n",
         let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
         assert_eq!(sts[0].filled_bp, 300);
         assert_eq!(&ts[0].regions[0].seq[100..400], &good[..]);
+    }
+
+    /// 高覆盖受体（基因体覆盖 > 一半）的 CDS 仍含 N 时也触发 xspecies 借碱基；
+    /// 只填 N、不改已有直接证据，并标记 manifest 的 xspecies 来源。
+    #[test]
+    fn xspecies_relaxed_trigger_fills_cds_n_in_covered_receiver() {
+        let mut donor = vec![b'N'; 4000];
+        // 999 bp intact CDS: ATG + 331×AAA + TAA；基因体 1000..2000 全覆盖
+        for b in &mut donor[1000..2000] {
+            *b = b'A';
+        }
+        donor[1000..1003].copy_from_slice(b"ATG");
+        donor[1996..1999].copy_from_slice(b"TAA");
+        // receiver 与 donor 同序列，但 CDS 中间 3 bp 为 N，且基因体覆盖 997/1000
+        let mut recv = donor.clone();
+        recv[1500..1503].copy_from_slice(b"NNN");
+        let mk = |seq: Vec<u8>, name: &str| TargetResult {
+            regions: vec![canvas_region(
+                0,
+                4000,
+                vec![gene("c", 1000, 2000, name, '+')],
+                seq,
+            )],
+            stats: TargetStats::default(),
+            timings: Default::default(),
+            purge: Default::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: None,
+            pruned_genes: Vec::new(),
+        };
+        let mut ts = [mk(donor, "dG"), mk(recv, "rG")];
+        let parts_for = |name: &str| {
+            let mut m = HashMap::new();
+            m.insert(
+                name.to_string(),
+                GeneParts {
+                    exons: vec![(1000, 1999)],
+                    cds: vec![(1000, 1999)],
+                },
+            );
+            m
+        };
+        let parts = vec![parts_for("dG"), parts_for("rG")];
+        let loci = vec![(
+            "L1".to_string(),
+            vec![(0, "dG".to_string()), (1, "rG".to_string())],
+        )];
+        let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
+        assert_eq!(sts[1].genes_filled, 1);
+        assert_eq!(sts[1].filled_bp, 3, "仅借 CDS 中 3 个 N 位点");
+        assert_eq!(&ts[1].regions[0].seq[1500..1503], b"AAA");
+        // receiver 其余直接证据保持不动
+        assert_eq!(ts[1].regions[0].seq[1000], b'A'); // 原本 ATG 的 A 保留
+        assert_eq!(ts[1].regions[0].seq[1001], b'T');
+        assert_eq!(dup_share_of(&ts[1], 0, "rG").0, "xspecies");
+    }
+
+    /// ORF 门：供体只填一部分 CDS（结果仍含 N）时，也掩掉新引入的内部终止
+    /// 密码子而保留其余填充。
+    #[test]
+    fn xspecies_orf_gate_masks_new_stop_with_residual_n() {
+        let mut dseq = vec![b'N'; 1000];
+        // donor 覆盖充分（基因体 100..500 均非 N），内部包含 TAA
+        dseq[100..500].fill(b'A');
+        dseq[150..153].copy_from_slice(b"ATG");
+        dseq[180..183].copy_from_slice(b"TAA");
+        dseq[297..300].copy_from_slice(b"TAA");
+        let make = |name: &str, seq: Vec<u8>| TargetResult {
+            regions: vec![canvas_region(
+                0,
+                1000,
+                vec![gene("c", 100, 500, name, '+')],
+                seq,
+            )],
+            stats: TargetStats::default(),
+            timings: Default::default(),
+            purge: Default::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: None,
+            pruned_genes: Vec::new(),
+        };
+        let mut rseq = vec![b'N'; 1000];
+        rseq[100..150].fill(b'A');
+        rseq[250] = b'N'; // 残余 N：填完后 orf_class 仍是 HasN
+        rseq[300..500].fill(b'A');
+        let mut ts = [make("rG", rseq), make("dBad", dseq)];
+        let parts_for = |name: &str| {
+            let mut m = HashMap::new();
+            m.insert(
+                name.to_string(),
+                GeneParts {
+                    exons: vec![(150, 300)],
+                    cds: vec![(150, 300)],
+                },
+            );
+            m
+        };
+        let parts = vec![parts_for("rG"), parts_for("dBad")];
+        let loci = vec![(
+            "L1".to_string(),
+            vec![(0, "rG".to_string()), (1, "dBad".to_string())],
+        )];
+        let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
+        // 供体 CDS 150..300 共 150 个非 N：仅内部终止密码子 180..183? 被掩掉
+        // （150..153 为起始 ATG，180..183 为内部 TAA；末 3 bp 是终止密码子不算内部）
+        assert_eq!(sts[0].filled_bp, 147);
+        assert!(ts[0].regions[0].seq[180..183].iter().all(|&b| b == b'N'));
+        assert_eq!(&ts[0].regions[0].seq[150..153], b"ATG");
+        assert!(ts[0].regions[0].seq[153..180].iter().all(|&b| b == b'A'));
+        assert_eq!(&ts[0].regions[0].seq[297..300], b"TAA");
+    }
+
+    /// CdsN 触发：高覆盖受体的 CDS 已完整、仅 UTR/内含子含 N 时不借，
+    /// 避免无谓增加 xspecies 标注。
+    #[test]
+    fn xspecies_cds_trigger_skips_body_only_n_in_covered_gene() {
+        let mut donor = vec![b'N'; 4000];
+        for b in &mut donor[1000..2000] {
+            *b = b'A';
+        }
+        donor[1000..1003].copy_from_slice(b"ATG");
+        donor[1495..1498].copy_from_slice(b"TAA");
+        let mut recv = donor.clone();
+        recv[1800] = b'N'; // CDS (1000..1498) 完整，仅 UTR/内含子缺 1 bp
+        let mk = |seq: Vec<u8>, name: &str| TargetResult {
+            regions: vec![canvas_region(
+                0,
+                4000,
+                vec![gene("c", 1000, 2000, name, '+')],
+                seq,
+            )],
+            stats: TargetStats::default(),
+            timings: Default::default(),
+            purge: Default::default(),
+            novel: Vec::new(),
+            novel_alt: Vec::new(),
+            novel_groups: Vec::new(),
+            dup: None,
+            pruned_genes: Vec::new(),
+        };
+        let mut ts = [mk(donor, "dG"), mk(recv, "rG")];
+        let parts_for = |name: &str| {
+            let mut m = HashMap::new();
+            m.insert(
+                name.to_string(),
+                GeneParts {
+                    exons: vec![(1000, 2000)],
+                    cds: vec![(1000, 1498)],
+                },
+            );
+            m
+        };
+        let parts = vec![parts_for("dG"), parts_for("rG")];
+        let loci = vec![(
+            "L1".to_string(),
+            vec![(0, "dG".to_string()), (1, "rG".to_string())],
+        )];
+        let sts = xspecies_backfill_with_parts(&mut ts, &loci, &parts);
+        assert_eq!(sts[1].genes_filled, 0);
+        assert_eq!(sts[1].filled_bp, 0);
     }
 
     /// manifest：dup=None 与默认列完全一致；dup=Some 时追加两列。

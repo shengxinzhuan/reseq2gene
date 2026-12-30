@@ -44,7 +44,8 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   clusters at the dupscan window limit `window_bp`, 500 kb) can be restored
   with `RESEQ_PAN_DUP_LOCI=1`); Phase C is
   cross-species pile-back — when a member covers less
-  than max(100 bp, body length/2) on its canvas, it borrows bases from a
+  than max(100 bp, body length/2) on its canvas or its CDS still contains N,
+  it borrows bases from a
   well-covered (≥ max(100 bp, donor body length/2)) *other-species* member of
   the same locus (still N-only fill, no re-alignment): when both annotations
   have the same strand and the same number of exon blocks, mapping is
@@ -52,11 +53,11 @@ reseq2gene assembly reads_1.fq.gz reads_2.fq.gz \
   cumulative shifts from intron-length differences between reference
   annotations), and intron blocks are anchored half from the 5' end and half
   from the 3' end (aligning splice sites; unequal exon counts fall back to the
-  old whole-body linear shift); donor choice and the ORF gate rank the
-  receiver CDS by ORF quality (intact > no-stop/no-start > fewer Ns, coverage
-  as tiebreak) and reject donors that introduce new internal stops (prefer N;
-  if every donor is rejected, fall back to filling non-CDS positions only —
-  UTR/introns — leaving the CDS as N). Recorded in the manifest as
+  old whole-body linear shift); high-coverage genes with CDS gaps also borrow
+  N-only; donor choice and the ORF gate rank the receiver CDS by ORF quality
+  (intact > no-stop/no-start > fewer Ns, coverage as tiebreak) and mask only
+  CDS codons that would introduce new internal stops (prefer N, fill the
+  rest). Recorded in the manifest as
   `dup_share=xspecies`
   (priority shared > xspecies > none > direct). Borrowed bases are written to
   the canvas region consensus (visible in manifest / `target_genes` /
