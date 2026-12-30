@@ -79,6 +79,10 @@ features:
   pre-default path. This channel can only reuse contigs that were already
   assembled — where no contig exists at a locus, no protein-level method can
   conjure sequence;
+- **Default-on indel-aware piecewise projection**: DNA placements are split at
+  anchor-offset indel positions into colinear blocks before projection, avoiding
+  contig-tail frame shifts and artificial duplications/deletions when adjacent
+  contigs are stitched (`--no-indel-aware-paint` restores legacy projection);
 - **Coordinates match the reference**: the pseudo-genome inherits the
   reference chromosome frame, so predictions can be compared against, traced
   to, and merged with the reference annotation directly;
@@ -106,6 +110,28 @@ recruitment → target sequences):
 If all you need is "353 markers for phylogenomics", Easy353 is lighter and
 more focused; if you need sample-specific coding sequences and gene structures
 in reference coordinates, that is the problem `reseq2gene` addresses.
+
+## Latest protein-delivery results
+
+On a panel of **13 single-reference reconstruction samples at 30× depth**
+(reported here only as panel aggregates, without sample identities), keeping the
+downstream ANNEVO → `gffread -M -y` → BUSCO protein protocol unchanged
+(`embryophyta_odb10`, 1,614 markers), the original baseline is compared with
+`--indel-aware-paint` combined with `--fill-gaps`:
+
+| Metric | Original baseline | `--indel-aware-paint` + `--fill-gaps` | Reference-annotation protein ceiling |
+|---|---:|---:|---:|
+| Panel mean protein BUSCO Complete (C) | 87.25% | **94.52%** (+7.27 pp) | 97.65% |
+| Mean single-copy Complete (S) | 84.92% | **90.98%** | 91.65% |
+| Samples improved / regressed | — | **13 / 0** | — |
+| Samples with protein C > 90% | 5 / 13 | **12 / 13** (per-sample gain +0.7 to +13.2 pp) | — |
+
+`--indel-aware-paint` is now **on by default** in both the CLI and
+`TargetParams::defaults()`; `--fill-gaps` remains opt-in. Opt-in `--fill-self-anchor`
+(self-anchored iterative gap filling; mutually exclusive with `--phase`) and
+`--fill-ref-bait` are also available; see [docs/en/assembly.md](docs/en/assembly.md).
+Note that reference samples differ in their natural BUSCO duplication (D)
+fraction, so panel results are best read with C and S together.
 
 ## Installation and quick start
 
@@ -195,7 +221,7 @@ paired one-to-one with the English mirror.
 | Module | Purpose | Default state | Doc |
 |---|---|---|---|
 | Installation | conda pins every dependency version; output is a single executable | — | [docs/en/install.md](docs/en/install.md) |
-| assembly pipeline | assemble contigs from reads, then place them on reference gene regions; output gene-region sequences and pseudo-genome | main line; all three channels on by default | [docs/en/assembly.md](docs/en/assembly.md) |
+| assembly pipeline | assemble contigs from reads, then place them on reference gene regions; output gene-region sequences and pseudo-genome | main line; three channels + indel-aware piecewise projection on by default | [docs/en/assembly.md](docs/en/assembly.md) |
 | Duplicate grouping (dupscan) | group tandem/proximal duplicate genes within the annotation so copies do not interfere during placement | on by default (internal); `--dup-backend jcvi` switches backend, `--no-dup-groups` turns it off | [docs/en/dup.md](docs/en/dup.md) |
 | Pangenome mode | use multiple reference canvases jointly (panorth / panloci / `--species`), with optional canvas pruning and pan graph-resolution assist (`--pan-graph-assist`: deferred adjudication of cleanup losers + expected-copy dosage gate); non-polyploid runs output merged pan representatives `pan_pseudo.fa` | optional | [docs/en/pan.md](docs/en/pan.md) |
 | F1 sub-genome phasing | `--phase` assigns each contig exclusively to one candidate parental canvas and outputs per-lineage sequence sets; mutually exclusive with `--ploidy` | optional | [docs/en/phase.md](docs/en/phase.md) |

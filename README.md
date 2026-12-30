@@ -56,6 +56,10 @@ Angiosperms353 的 353 个低拷贝核标记用于系统发育；`reseq2gene` �
   [docs/bench.md](docs/bench.md)「属内收纳 A/B」节）。用 `--no-spliced` 可
   关闭该通道，关闭后的产物与开启前默认路径逐字节一致。该通道只能重新利用
   已经组装出的 contig；某个位点上没有 contig 时，无法凭空召回序列；
+- **默认开启 indel-aware 分段投影**：DNA placement 在 contig 内出现 indel 的
+  位置按锚点 offset 拆成多个共线块投影，避免 contig 尾部因内部 indel 整体
+  错位、与相邻 contig 拼接时产生人工重复或缺失碱基（`--no-indel-aware-paint`
+  可回退旧投影路径）；
 - **坐标与参考一致**：伪基因组沿用参考的染色体框架，预测结果可直接与参考
   注释比较、回溯和合并；
 - **预测解耦**：同一份 `target_pseudo.fa` 既可使用内置的 Augustus 自训练
@@ -79,6 +83,26 @@ Angiosperms353 的 353 个低拷贝核标记用于系统发育；`reseq2gene` �
 
 若目标只是“353 个标记做系统发育”，Easy353 更轻量、更专注；若需要在参考坐标下
 获得样本特异的编码区序列与基因结构，`reseq2gene` 面向的正是这类需求。
+
+## 最新蛋白交付实测
+
+在 13 个单参考重建样本的 **30× 深度**面板上（只报面板汇总，不列具体样本），
+保持 ANNEVO → `gffread -M -y` → BUSCO protein 模式
+（`embryophyta_odb10`，1,614 个标记）的下游口径不变，对比原基线与
+`--indel-aware-paint` 分段投影配合 `--fill-gaps` 的结果：
+
+| 指标 | 原基线 | 开启 `--indel-aware-paint` + `--fill-gaps` | 本种参考注释蛋白天花板 |
+|---|---:|---:|---:|
+| 面板 protein BUSCO Complete（C）均值 | 87.25% | **94.52%**（+7.27 pp） | 97.65% |
+| 单拷贝 Complete（S）均值 | 84.92% | **90.98%** | 91.65% |
+| 面板内单样本提升/回退 | — | **13 / 0** | — |
+| 单样本 C > 90% 的数量 | 5 / 13 | **12 / 13**（单样本增益 +0.7 ~ +13.2 pp） | — |
+
+其中 `--indel-aware-paint` 现已在 CLI 与 `TargetParams::defaults()` **默认开启**；
+`--fill-gaps` 仍是 opt-in。另提供 opt-in `--fill-self-anchor`（自锚定迭代补洞，
+与 `--phase` 互斥）及 `--fill-ref-bait` 参数，细节见
+[docs/assembly.md](docs/assembly.md)。注：不同样本的参考本身重复拷贝（BUSCO D）
+比例不同，读面板结果时建议将 C 与 S 一起核对。
 
 ## 安装与快速开始
 
@@ -159,7 +183,7 @@ reseq2gene predict out --ref-gff near_species.gff3
 | 模块 | 用途 | 默认状态 | 文档 |
 |---|---|---|---|
 | 安装 | conda 固定全部依赖版本，产物为单个可执行文件 | — | [docs/install.md](docs/install.md) |
-| assembly 主流程 | 从 reads 组装 contig，再定位到参考基因区，输出基因区序列与伪基因组 | 主线；三通道默认全开 | [docs/assembly.md](docs/assembly.md) |
+| assembly 主流程 | 从 reads 组装 contig，再定位到参考基因区，输出基因区序列与伪基因组 | 主线；三通道 + indel-aware 分段投影默认开启 | [docs/assembly.md](docs/assembly.md) |
 | 重复基因分组（dupscan） | 注释内串联/邻近重复基因分组，避免重复拷贝在定位时相互干扰 | 默认自动开启（internal）；`--dup-backend jcvi` 换后端，`--no-dup-groups` 关闭 | [docs/dup.md](docs/dup.md) |
 | 泛基因组模式 | 联合多套参考画布（panorth / panloci / `--species`），支持按需裁剪画布与 pan 辅助解图（`--pan-graph-assist`：坟场败者延迟裁决 + 期望拷贝数剂量门）；非多倍体输出 pan 代表序列 `pan_pseudo.fa` | 可选 | [docs/pan.md](docs/pan.md) |
 | F1 亚基因组分相 | `--phase` 在候选亲本画布间为每条 contig 做互斥归属，按谱系输出各套序列；与 `--ploidy` 互斥 | 可选 | [docs/phase.md](docs/phase.md) |
