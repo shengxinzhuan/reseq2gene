@@ -88,8 +88,7 @@ Angiosperms353 的 353 个低拷贝核标记用于系统发育；`reseq2gene` �
 
 在 13 个单参考重建样本的 **30× 深度**面板上（只报面板汇总，不列具体样本），
 保持 ANNEVO → `gffread -M -y` → BUSCO protein 模式
-（`embryophyta_odb10`，1,614 个标记）的下游口径不变，对比原基线与
-`--indel-aware-paint` 分段投影配合 `--fill-gaps` 的结果：
+（`embryophyta_odb10`，1,614 个标记）的下游口径不变，对比原基线与现默认组合（`--indel-aware-paint` + `--fill-gaps`）的结果：
 
 | 指标 | 原基线 | 开启 `--indel-aware-paint` + `--fill-gaps` | 本种参考注释蛋白天花板 |
 |---|---:|---:|---:|
@@ -99,7 +98,7 @@ Angiosperms353 的 353 个低拷贝核标记用于系统发育；`reseq2gene` �
 | 单样本 C > 90% 的数量 | 5 / 13 | **12 / 13**（单样本增益 +0.7 ~ +13.2 pp） | — |
 
 其中 `--indel-aware-paint` 现已在 CLI 与 `TargetParams::defaults()` **默认开启**；
-`--fill-gaps` 仍是 opt-in。另提供 opt-in `--fill-self-anchor`（自锚定迭代补洞，
+`--fill-gaps` 在单参考 `assembly` 中也已**默认开启**（`--no-fill-gaps` 可关闭；pan 画布需显式 `--fill-gaps`）。另提供 opt-in `--fill-self-anchor`（自锚定迭代补洞，
 与 `--phase` 互斥）及 `--fill-ref-bait` 参数，细节见
 [docs/assembly.md](docs/assembly.md)。注：不同样本的参考本身重复拷贝（BUSCO D）
 比例不同，读面板结果时建议将 C 与 S 一起核对。

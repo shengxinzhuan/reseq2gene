@@ -86,7 +86,7 @@ reseq2gene assembly \
 | `--target-min-majority F` | 位点多数投票阈值，低于该值填 N，默认 0.6 |
 | `--max-recall` | recall-first：多数阈值降到 0.34，有覆盖即输出碱基 |
 | `--protein-k INT` | 蛋白招募的氨基酸 k-mer 长度，默认 5；设为 0 关闭 |
-| `--fill-gaps` | 用 reads 共识填补 region 内仍为 N 的位置（默认关闭） |
+| `--fill-gaps` | 用 reads 共识填补 region 内仍为 N 的位置（**单参考 assembly 默认开启**；pan 画布需显式 `--fill-gaps`；`--no-fill-gaps` 关闭） |
 | `--fill-self-anchor` | 补洞锚定改用 target 自身已投影的样本 contig 序列（迭代把新填碱基当下一轮锚点，不读参考 k-mer/参考碱基；须配 `--fill-gaps`；与 `--phase` 互斥） |
 | `--fill-ref-bait` | 仅配 `--fill-self-anchor`：自锚定没命中时再用参考 region k-mer 定位 reads（只借坐标，不写参考碱基） |
 | `--indel-aware-paint` | DNA placement 按唯一锚点 offset 分段投影：contig 内有 indel 时在断点拆成多个 colinear 块，避免尾部整体错位及相邻 contig 拼接产生人工重复/缺失；对 ANNEVO/蛋白交付的提升显著，**默认开启**；用 `--no-indel-aware-paint` 回退旧投影 |

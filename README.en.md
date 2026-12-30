@@ -116,8 +116,8 @@ in reference coordinates, that is the problem `reseq2gene` addresses.
 On a panel of **13 single-reference reconstruction samples at 30× depth**
 (reported here only as panel aggregates, without sample identities), keeping the
 downstream ANNEVO → `gffread -M -y` → BUSCO protein protocol unchanged
-(`embryophyta_odb10`, 1,614 markers), the original baseline is compared with
-`--indel-aware-paint` combined with `--fill-gaps`:
+(`embryophyta_odb10`, 1,614 markers), the original baseline is compared with the new default combination
+(`--indel-aware-paint` + `--fill-gaps`):
 
 | Metric | Original baseline | `--indel-aware-paint` + `--fill-gaps` | Reference-annotation protein ceiling |
 |---|---:|---:|---:|
@@ -127,7 +127,7 @@ downstream ANNEVO → `gffread -M -y` → BUSCO protein protocol unchanged
 | Samples with protein C > 90% | 5 / 13 | **12 / 13** (per-sample gain +0.7 to +13.2 pp) | — |
 
 `--indel-aware-paint` is now **on by default** in both the CLI and
-`TargetParams::defaults()`; `--fill-gaps` remains opt-in. Opt-in `--fill-self-anchor`
+`TargetParams::defaults()`; `--fill-gaps` is also **on by default in single-reference `assembly`** (`--no-fill-gaps` disables; pan canvases require explicit `--fill-gaps`). Opt-in `--fill-self-anchor`
 (self-anchored iterative gap filling; mutually exclusive with `--phase`) and
 `--fill-ref-bait` are also available; see [docs/en/assembly.md](docs/en/assembly.md).
 Note that reference samples differ in their natural BUSCO duplication (D)

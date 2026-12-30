@@ -85,6 +85,8 @@ pub struct Config {
     pub novel_min_orf_aa: usize,
     /// 用 reads 共识填补 region 内的 N 缺口（需要 --left 输入）。
     pub fill_gaps: bool,
+    /// 用户是否显式给过 --fill-gaps（pan 画布默认不自动开启补洞，显式给则开）。
+    pub fill_gaps_explicit: bool,
     /// 补洞锚定 k-mer；0 = 使用 target_seed_k。
     pub fill_k: usize,
     /// 补洞最低深度与主碱基占比。
@@ -264,7 +266,8 @@ impl Default for Config {
             no_novel: false,
             novel_min_len: 200,
             novel_min_orf_aa: 90,
-            fill_gaps: false,
+            fill_gaps: true,
+            fill_gaps_explicit: false,
             fill_k: 0,
             fill_min_depth: 3,
             fill_min_frac: 0.5,
@@ -719,8 +722,9 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --indel-aware-paint  DNA placement 按锚点 offset 分段投影（contig 内 indel
                      处拆成独立 colinear 块，避免尾部错位与拼接重复/缺失；
                      默认开启；--no-indel-aware-paint 回退旧投影路径）
-  --fill-gaps       用 reads 共识填补 region 内的 N 缺口（需 reads 输入；
-                     只填 N、不覆盖已有 contig 碱基，默认关闭）
+  --fill-gaps       用 reads 共识填补 region 内的 N 缺口（只填 N、不覆盖已有
+                     contig 碱基；单参考 assembly 默认开启，pan 画布须显式给
+                     --fill-gaps 才开；--no-fill-gaps 关闭）
   --fill-k INT      补洞锚定 k-mer（默认 0 = 使用 --target-seed-k）
   --fill-min-depth INT  补洞最低深度（默认 3）
   --fill-min-frac F     补洞主碱基最低占比（默认 0.5；平票优先参考碱基）
@@ -1045,6 +1049,12 @@ pub fn parse_size(s: &str) -> Result<u64, ParseError> {
         .ok_or_else(|| ParseError(format!("大小溢出: {s}")))
 }
 
+impl Config {
+    pub fn run_fill_gaps(&self) -> bool {
+        self.fill_gaps && (self.fill_gaps_explicit || self.species.is_empty())
+    }
+}
+
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, ParseError> {
     let mut cfg = Config::default();
     let mut positional: Vec<PathBuf> = Vec::new();
@@ -1225,7 +1235,14 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
             }
             "--indel-aware-paint" => cfg.indel_aware_paint = true,
             "--no-indel-aware-paint" => cfg.indel_aware_paint = false,
-            "--fill-gaps" => cfg.fill_gaps = true,
+            "--fill-gaps" => {
+                cfg.fill_gaps = true;
+                cfg.fill_gaps_explicit = true;
+            }
+            "--no-fill-gaps" => {
+                cfg.fill_gaps = false;
+                cfg.fill_gaps_explicit = true;
+            }
             "--fill-self-anchor" => cfg.fill_self_anchor = true,
             "--fill-ref-bait" => cfg.fill_ref_bait = true,
             "--fill-k" => {
@@ -2493,7 +2510,7 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     let has_reads = !cfg.left.is_empty() || !cfg.single.is_empty();
     if cfg.contigs.is_some()
         && !has_reads
-        && (cfg.fill_gaps || cfg.local_assemble || cfg.ploidy_read_ref || cfg.ploidy_read_phase)
+        && (cfg.fill_gaps_explicit || cfg.local_assemble || cfg.ploidy_read_ref || cfg.ploidy_read_phase)
     {
         return Err(ParseError(
             "--contigs 模式下 --fill-gaps/--local-assemble/--ploidy-read-* 需要 reads（--left/--single）"
@@ -2502,7 +2519,7 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     }
     if cfg.contigs.is_some()
         && !(cfg.left.is_empty() && cfg.right.is_empty() && cfg.single.is_empty())
-        && !(cfg.fill_gaps || cfg.local_assemble)
+        && !(cfg.fill_gaps_explicit || cfg.local_assemble)
     {
         return Err(ParseError(
             "--contigs 不能与 --left/--right/--single 同时使用（--fill-gaps/--local-assemble 补洞除外）"
@@ -2566,8 +2583,25 @@ mod tests {
             "--indel-aware-paint",
         ])
         .unwrap();
-        assert!(c.fill_gaps && c.indel_aware_paint);
+        assert!(c.fill_gaps && c.run_fill_gaps() && c.indel_aware_paint);
+        assert!(c.fill_gaps_explicit);
         assert!(!c.fill_self_anchor && !c.fill_ref_bait);
+        // 单参考 assembly 默认开补洞；--no-fill-gaps 可关，pan 默认不自动开。
+        assert!(parse(&["--left", "a.fq", "--right", "b.fq"]).unwrap().run_fill_gaps());
+        assert!(!parse(&["--left", "a.fq", "--right", "b.fq", "--no-fill-gaps"]).unwrap().run_fill_gaps());
+        // 单个 --species 会归一化成单参考画布（默认开）；≥2 个才是真 pan 默认关。
+        assert!(parse(&["--species", "A=a.fa:a.gff", "r.fq"]).unwrap().run_fill_gaps());
+        assert!(!parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+            "r.fq",
+        ])
+        .unwrap()
+        .run_fill_gaps());
         // indel-aware 分段投影默认开启；保留显式回退与兼容 no-op 正开关。
         assert!(parse(&["--left", "a.fq", "--right", "b.fq"]).unwrap().indel_aware_paint);
         assert!(!parse(&[
@@ -2590,7 +2624,16 @@ mod tests {
         .unwrap()
         .indel_aware_paint);
         // 自锚定/参考兜底/分段投影都有明确依赖关系。
-        assert!(parse(&["--left", "a.fq", "--right", "b.fq", "--fill-self-anchor"]).is_err());
+        assert!(parse(&["--left", "a.fq", "--right", "b.fq", "--fill-self-anchor"]).is_ok());
+        assert!(parse(&[
+            "--left",
+            "a.fq",
+            "--right",
+            "b.fq",
+            "--no-fill-gaps",
+            "--fill-self-anchor",
+        ])
+        .is_err());
         assert!(parse(&["--left", "a.fq", "--right", "b.fq", "--fill-ref-bait"]).is_err());
         let c = parse(&[
             "--left",
@@ -3456,10 +3499,25 @@ mod tests {
         )
         .unwrap();
         assert!(c.ploidy_read_ref);
+        // --fill-gaps 默认开启时 --ploidy-read-ref 可直接用；显式 --no-fill-gaps 才报错。
         assert!(parse(
             &[
                 &base[..],
                 &["--ploidy", "4", "--ploidy-read-ref", "reads.fq"][..],
+            ]
+            .concat()
+        )
+        .is_ok());
+        assert!(parse(
+            &[
+                &base[..],
+                &[
+                    "--ploidy",
+                    "4",
+                    "--no-fill-gaps",
+                    "--ploidy-read-ref",
+                    "reads.fq",
+                ][..],
             ]
             .concat()
         )

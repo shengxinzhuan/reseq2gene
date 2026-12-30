@@ -708,7 +708,7 @@ fn assemble(cfg: &Config, art: &Artifacts, t: &mut Instant) -> Result<Assembly, 
     }
 
     // 缓存只在后续还需要 reads 时保留到 target 阶段；否则立即释放。
-    if !cfg.fill_gaps && !cfg.local_assemble {
+    if !cfg.run_fill_gaps() && !cfg.local_assemble {
         cached_reads = None;
     }
     let coverage_peak = cfg.coverage_peak.unwrap_or(hs.lambda as f64);
@@ -1257,7 +1257,7 @@ fn run_target_phase(
             FillCacheMode::Reuse(_) => (None, None),
         };
     let mut read_cols_ev: Option<reseq_graph::gapfill::ReadColumnCounts> = None;
-    if cfg.fill_gaps {
+    if cfg.run_fill_gaps() {
         if read_left.is_empty() {
             eprintln!("[reseq2gene] --fill-gaps 需要 reads 输入（--left/--single），已跳过");
         } else {
@@ -2158,7 +2158,7 @@ fn run_pan_assembly(
             .map(|p| &p.per_species[si]);
         let (mut res, tp, local_ev) = if cfg.phase
             && std::env::var_os("RESEQ_PHASE_NO_FILL_CACHE").is_none()
-            && (cfg.fill_gaps || cfg.local_assemble)
+            && (cfg.run_fill_gaps() || cfg.local_assemble)
             && (!cfg.left.is_empty() || !cfg.single.is_empty())
         {
             let mut fc = SpeciesFillCache::default();
