@@ -95,7 +95,7 @@ Common options:
 | `--fill-self-anchor` | anchor gap-fill reads on target-derived sample contig sequence, with iterative self-extension (no reference k-mers/alleles; requires `--fill-gaps`; mutually exclusive with `--phase`) |
 | `--fill-ref-bait` | only with `--fill-self-anchor`: fall back to reference region k-mers to locate reads the self index misses (coordinates only, never writes reference bases) |
 | `--indel-aware-paint` | project DNA placements as colinear blocks split at anchor-offset indels, avoiding tail frame-shifts and artificial duplications/deletions when stitching adjacent contigs; large gain for ANNEVO/protein delivery (**on by default**; `--no-indel-aware-paint` reverts to legacy projection) |
-| `--local-assemble` | local assembly inside regions to fill remaining long gaps (off by default) |
+| `--local-assemble` | local assembly inside regions to fill remaining long gaps (**on by default in single-reference assembly**; explicit `--local-assemble` required for pan canvases; `--no-local-assemble` disables) |
 | `--pseudo-mode chrom\|region` | pseudo-chromosome layout (default chrom, coordinates = reference + pad) |
 | `--pseudo-pad INT` | leading/trailing N length on pseudo-chromosomes, default 1000 |
 | `--alt-pseudo` | additionally output a second (alt-allele) pseudo-genome |

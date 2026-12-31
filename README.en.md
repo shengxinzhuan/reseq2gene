@@ -127,7 +127,7 @@ downstream ANNEVO → `gffread -M -y` → BUSCO protein protocol unchanged
 | Samples with protein C > 90% | 5 / 13 | **12 / 13** (per-sample gain +0.7 to +13.2 pp) | — |
 
 `--indel-aware-paint` is now **on by default** in both the CLI and
-`TargetParams::defaults()`; `--fill-gaps` is also **on by default in single-reference `assembly`** (`--no-fill-gaps` disables; pan canvases require explicit `--fill-gaps`). Opt-in `--fill-self-anchor`
+`TargetParams::defaults()`; `--fill-gaps` and `--local-assemble` are also **on by default in single-reference `assembly`** (`--no-fill-gaps` / `--no-local-assemble` disable; pan canvases require them explicitly). `--local-assemble` adds another +0.1 to +0.7 pp protein C on the four checked samples; full 13-sample rerun pending. Opt-in `--fill-self-anchor`
 (self-anchored iterative gap filling; mutually exclusive with `--phase`) and
 `--fill-ref-bait` are also available; see [docs/en/assembly.md](docs/en/assembly.md).
 Note that reference samples differ in their natural BUSCO duplication (D)

@@ -98,6 +98,8 @@ pub struct Config {
     pub fill_ref_bait: bool,
     /// 区域局部组装（用招募 reads 建小图，填长缺口）。
     pub local_assemble: bool,
+    /// 用户是否显式给过 --local-assemble（pan 画布默认不自动开局部组装）。
+    pub local_assemble_explicit: bool,
     pub local_k: usize,
     pub local_min_cov: u16,
     pub local_min_reads: usize,
@@ -273,7 +275,8 @@ impl Default for Config {
             fill_min_frac: 0.5,
             fill_self_anchor: false,
             fill_ref_bait: false,
-            local_assemble: false,
+            local_assemble: true,
+            local_assemble_explicit: false,
             local_k: 31,
             local_min_cov: 2,
             local_min_reads: 20,
@@ -735,8 +738,9 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --fill-ref-bait   仅配 --fill-self-anchor：自锚定没命中的 read 再用参考
                      region k-mer 定位（只借参考坐标，不写参考碱基）
   --local-assemble  区域局部组装：把招募到每个 region 的 reads 做成小图，
-                     unitig 链化后投影回 region，填补 P0 剩余长缺口（默认关闭；
-                     建议与 --fill-gaps 一起用）
+                     unitig 链化后投影回 region，填补 P0 剩余长缺口（单参考
+                     assembly 默认开启；pan 画布须显式给 --local-assemble；
+                     --no-local-assemble 关闭）
   --local-k INT     局部组装 k（默认 31）
   --local-min-cov INT  建图最低 k-mer 覆盖（默认 2）
   --local-min-reads INT  一个 region 至少多少 reads 才组装（默认 20）
@@ -1053,6 +1057,10 @@ impl Config {
     pub fn run_fill_gaps(&self) -> bool {
         self.fill_gaps && (self.fill_gaps_explicit || self.species.is_empty())
     }
+    /// 单参考 assembly 默认开局部组装；pan 画布需显式 --local-assemble。
+    pub fn run_local_assemble(&self) -> bool {
+        self.local_assemble && (self.local_assemble_explicit || self.species.is_empty())
+    }
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, ParseError> {
@@ -1263,7 +1271,14 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                     .parse()
                     .map_err(|_| ParseError(format!("--fill-min-frac 需要数值: {v}")))?;
             }
-            "--local-assemble" => cfg.local_assemble = true,
+            "--local-assemble" => {
+                cfg.local_assemble = true;
+                cfg.local_assemble_explicit = true;
+            }
+            "--no-local-assemble" => {
+                cfg.local_assemble = false;
+                cfg.local_assemble_explicit = true;
+            }
             "--local-k" => {
                 let v = next_val("--local-k")?;
                 cfg.local_k = v
@@ -2307,7 +2322,7 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
             "--ploidy-read-phase 须配 --ploidy：read-backed 组件分相只服务多倍体位点召回".into(),
         ));
     }
-    if cfg.ploidy_read_phase && !cfg.local_assemble {
+    if cfg.ploidy_read_phase && !cfg.run_local_assemble() {
         return Err(ParseError(
             "--ploidy-read-phase 须配 --local-assemble：复用其按 region 分箱的 reads 作连锁证据"
                 .into(),
@@ -2510,7 +2525,10 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     let has_reads = !cfg.left.is_empty() || !cfg.single.is_empty();
     if cfg.contigs.is_some()
         && !has_reads
-        && (cfg.fill_gaps_explicit || cfg.local_assemble || cfg.ploidy_read_ref || cfg.ploidy_read_phase)
+        && (cfg.fill_gaps_explicit
+            || cfg.local_assemble_explicit
+            || cfg.ploidy_read_ref
+            || cfg.ploidy_read_phase)
     {
         return Err(ParseError(
             "--contigs 模式下 --fill-gaps/--local-assemble/--ploidy-read-* 需要 reads（--left/--single）"
@@ -2519,7 +2537,7 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     }
     if cfg.contigs.is_some()
         && !(cfg.left.is_empty() && cfg.right.is_empty() && cfg.single.is_empty())
-        && !(cfg.fill_gaps_explicit || cfg.local_assemble)
+        && !(cfg.fill_gaps_explicit || cfg.local_assemble_explicit)
     {
         return Err(ParseError(
             "--contigs 不能与 --left/--right/--single 同时使用（--fill-gaps/--local-assemble 补洞除外）"
@@ -2591,7 +2609,11 @@ mod tests {
         assert!(!parse(&["--left", "a.fq", "--right", "b.fq", "--no-fill-gaps"]).unwrap().run_fill_gaps());
         // 单个 --species 会归一化成单参考画布（默认开）；≥2 个才是真 pan 默认关。
         assert!(parse(&["--species", "A=a.fa:a.gff", "r.fq"]).unwrap().run_fill_gaps());
-        assert!(!parse(&[
+        assert!(parse(&["--left", "a.fq", "--right", "b.fq"]).unwrap().run_local_assemble());
+        assert!(!parse(&["--left", "a.fq", "--right", "b.fq", "--no-local-assemble"])
+            .unwrap()
+            .run_local_assemble());
+        let pan = parse(&[
             "--species",
             "A=a.fa:a.gff",
             "--species",
@@ -2600,8 +2622,8 @@ mod tests {
             "l.tsv",
             "r.fq",
         ])
-        .unwrap()
-        .run_fill_gaps());
+        .unwrap();
+        assert!(!pan.run_fill_gaps() && !pan.run_local_assemble());
         // indel-aware 分段投影默认开启；保留显式回退与兼容 no-op 正开关。
         assert!(parse(&["--left", "a.fq", "--right", "b.fq"]).unwrap().indel_aware_paint);
         assert!(!parse(&[
@@ -3597,10 +3619,25 @@ mod tests {
         )
         .unwrap();
         assert!(c.ploidy_read_phase);
+        // local-assemble 默认开启，可直接启用 read-backed 分相。
         assert!(parse(
             &[
                 &base[..],
                 &["--ploidy", "4", "--ploidy-read-phase", "reads.fq"][..]
+            ]
+            .concat()
+        )
+        .is_ok());
+        assert!(parse(
+            &[
+                &base[..],
+                &[
+                    "--ploidy",
+                    "4",
+                    "--no-local-assemble",
+                    "--ploidy-read-phase",
+                    "reads.fq",
+                ][..]
             ]
             .concat()
         )

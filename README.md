@@ -98,7 +98,7 @@ Angiosperms353 的 353 个低拷贝核标记用于系统发育；`reseq2gene` �
 | 单样本 C > 90% 的数量 | 5 / 13 | **12 / 13**（单样本增益 +0.7 ~ +13.2 pp） | — |
 
 其中 `--indel-aware-paint` 现已在 CLI 与 `TargetParams::defaults()` **默认开启**；
-`--fill-gaps` 在单参考 `assembly` 中也已**默认开启**（`--no-fill-gaps` 可关闭；pan 画布需显式 `--fill-gaps`）。另提供 opt-in `--fill-self-anchor`（自锚定迭代补洞，
+`--fill-gaps` 与 `--local-assemble` 在单参考 `assembly` 中也已**默认开启**（分别可用 `--no-fill-gaps` / `--no-local-assemble` 关闭；pan 画布需显式给）。`--local-assemble` 在已复核的 4 个样本上相对上一档再带来 +0.1 ~ +0.7 pp 的 protein C 提升；13 样本全量复跑值待补。另提供 opt-in `--fill-self-anchor`（自锚定迭代补洞，
 与 `--phase` 互斥）及 `--fill-ref-bait` 参数，细节见
 [docs/assembly.md](docs/assembly.md)。注：不同样本的参考本身重复拷贝（BUSCO D）
 比例不同，读面板结果时建议将 C 与 S 一起核对。
