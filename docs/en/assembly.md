@@ -47,6 +47,7 @@ Main outputs:
 | `out.target_summary.json` | region counts, coverage, dna/protein source statistics |
 | `out.target_pseudo.fa` | pseudo-chromosomes: sample bases filled in at reference coordinates, N elsewhere, 1000-N pads at both ends |
 | `out.target_pseudo.gff3` | reference gene coordinates on the pseudo-chromosomes, with status |
+| `out.target_predict.fa` | optional (`--polish-reads`): predictor-oriented FASTA after read realignment and consensus polishing (SNP/small-indel fixes; do not pair with `target_pseudo.gff3` coordinates) |
 | `out.target_gene_manifest.tsv` | one row per gene: status, covered, identity, source |
 | `out.target_purged.fa` | purged allele/redundant contigs (alt per locus) |
 | `out.target_alleles.tsv` | allele-group details (primary/alt, concordance, overlap) |
@@ -96,6 +97,15 @@ Common options:
 | `--fill-ref-bait` | only with `--fill-self-anchor`: fall back to reference region k-mers to locate reads the self index misses (coordinates only, never writes reference bases) |
 | `--indel-aware-paint` | project DNA placements as colinear blocks split at anchor-offset indels, avoiding tail frame-shifts and artificial duplications/deletions when stitching adjacent contigs; large gain for ANNEVO/protein delivery (**on by default**; `--no-indel-aware-paint` reverts to legacy projection) |
 | `--local-assemble` | local assembly inside regions to fill remaining long gaps (**on by default in single-reference assembly**; explicit `--local-assemble` required for pan canvases; `--no-local-assemble` disables) |
+| `--polish-reads` | **optional fallback (opt-in, off by default; most samples do not need it)**: realign `target_pseudo.fa` to the real reads and fix residual projection/gap-fill SNPs and small indels with `samtools consensus`, writing a separate `out.target_predict.fa`; recommended only when default-flow protein BUSCO remains low or for highly fragmented/repetitive assemblies. Requires an optional external aligner (default `minibwa`, switchable to `minimap2`) and `samtools` (with `consensus`); see `environment-polish.yml`. The canonical `target_pseudo.fa` / `target_pseudo.gff3` coordinate contract is unchanged |
+| `--polish-aligner S` | short-read aligner for `--polish-reads`: `minibwa` (default, faster on large full-scale runs; builds a BWT index first) or `minimap2` (fast in-memory index, marginally higher protein BUSCO) |
+| `--minimap2-bin P` | minimap2 executable for `--polish-reads` (default: PATH lookup) |
+| `--minibwa-bin P` | minibwa executable for `--polish-reads --polish-aligner minibwa` (default: PATH lookup) |
+| `--samtools-bin P` | samtools executable for `--polish-reads` (default: PATH lookup) |
+| `--polish-min-mq INT` | minimum mapping quality for polishing consensus, default 20 |
+| `--polish-min-depth INT` | minimum depth for polishing consensus, default 1 |
+| `--polish-call-fract F` | majority-base fraction threshold for polishing consensus, default 0.75 |
+| `--polish-threads INT` | polishing threads, default 0 = follow `--cpu` |
 | `--pseudo-mode chrom\|region` | pseudo-chromosome layout (default chrom, coordinates = reference + pad) |
 | `--pseudo-pad INT` | leading/trailing N length on pseudo-chromosomes, default 1000 |
 | `--alt-pseudo` | additionally output a second (alt-allele) pseudo-genome |
@@ -108,3 +118,19 @@ Common options:
 `--contigs FASTA` skips rebuilding contigs and re-runs gene-region extraction
 on an existing `out.contigs.fa`; `--links TSV` restores paired-end (PE)
 linkage information.
+
+`--polish-reads` is an **optional fallback post-processing step, off by default**;
+most samples do not need it. It is recommended for samples whose default-flow
+protein BUSCO is still low, or whose assemblies are highly fragmented/repetitive
+(e.g. polyploid/WGD), as a further recovery attempt. It writes only the separate
+`out.target_predict.fa` and never modifies `out.target_pseudo.fa` or
+`out.target_pseudo.gff3` (indels in the read consensus change sequence length, so
+the reference coordinate contract no longer applies). It targets de novo
+predictors such as ANNEVO. Records omitted by `samtools consensus` (for example
+uncovered or all-N contigs) are restored in the original order, and the header
+`length=` field is updated accordingly. Intermediate BAM/sort files live in
+`out.target_pseudo.fa.polish_work/` and are removed on exit (never written to
+`/tmp`). With `--polish-aligner minibwa`, the BWT index is built temporarily in
+the same work directory and cleaned up with it. External dependencies are kept
+out of the main environment in `environment-polish.yml`. Currently restricted to
+single-reference assembly (not multi-reference pan canvases).

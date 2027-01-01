@@ -105,6 +105,22 @@ pub struct Config {
     pub local_min_reads: usize,
     pub local_min_contig: usize,
     pub local_max_branch: usize,
+    /// Read-backed polishing（opt-in）：对 target_pseudo.fa 重新比对 reads，
+    /// 用样本共识修正残留 SNP/小 indel，输出独立的 target_predict.fa。
+    pub polish_reads: bool,
+    /// polishing 短读比对器：minibwa（默认）或 minimap2。
+    pub polish_aligner: String,
+    /// minimap2 可执行文件名/路径。
+    pub minimap2_bin: String,
+    /// minibwa 可执行文件名/路径（含 index/map 子命令）。
+    pub minibwa_bin: String,
+    /// samtools 可执行文件名/路径（需含 consensus 子命令）。
+    pub samtools_bin: String,
+    pub polish_min_mq: u32,
+    pub polish_min_depth: u32,
+    pub polish_call_fract: f64,
+    /// 0 = 跟随 --cpu。
+    pub polish_threads: usize,
     pub protein_k: usize,
     pub pseudo_mode: PseudoMode,
     pub pseudo_pad: usize,
@@ -282,6 +298,15 @@ impl Default for Config {
             local_min_reads: 20,
             local_min_contig: 100,
             local_max_branch: 2,
+            polish_reads: false,
+            polish_aligner: "minibwa".into(),
+            minimap2_bin: "minimap2".into(),
+            minibwa_bin: "minibwa".into(),
+            samtools_bin: "samtools".into(),
+            polish_min_mq: 20,
+            polish_min_depth: 1,
+            polish_call_fract: 0.75,
+            polish_threads: 0,
             protein_k: 5,
             pseudo_mode: PseudoMode::Chrom,
             pseudo_pad: 1000,
@@ -746,6 +771,25 @@ reseq2gene assembly — 利用近缘种参考招募编码区并构建样本伪�
   --local-min-reads INT  一个 region 至少多少 reads 才组装（默认 20）
   --local-min-contig INT  输出 contig 最短长度（默认 100）
   --local-max-branch INT  链化最多允许分支数，超过即停止（默认 2）
+  --polish-reads    备选后处理（opt-in，默认关闭；多数样本无需开启）：
+                    用真实 reads 对 target_pseudo.fa 做参考-free polishing，
+                    重新比对后经 samtools consensus 修正投影/补洞残留的
+                    SNP 与小 indel，额外输出 out.target_predict.fa（与原
+                    target_pseudo.fa/GFF 坐标契约分离；供 ANNEVO 等从头预测
+                    器使用）。建议只在默认流程蛋白 BUSCO 仍偏低或组装高度
+                    碎片化/高重复样本上尝试；需要外部可选依赖（默认
+                    minibwa，可 --polish-aligner minimap2）与 samtools，
+                    见 environment-polish.yml
+  --polish-aligner S    polishing 比对器：minibwa（默认，全量大规模短读更快；
+                    需先建 BWT 索引，峰值内存约 2×）或 minimap2（内存索引快、
+                    蛋白 BUSCO 略高，无需预建索引）
+  --minimap2-bin P  minimap2 可执行文件（默认查 PATH）
+  --minibwa-bin P   minibwa 可执行文件（默认查 PATH）
+  --samtools-bin P  samtools 可执行文件（默认查 PATH）
+  --polish-min-mq INT    polishing 共识最低比对质量（默认 20）
+  --polish-min-depth INT polishing 共识最低深度（默认 1）
+  --polish-call-fract F  polishing 共识主碱基占比阈值（默认 0.75）
+  --polish-threads INT   polishing 线程数（默认 0 = 跟随 --cpu）
   --pseudo-mode chrom|region  伪染色体组织方式（默认 chrom：每条参考序列一条，
                      坐标=参考坐标+pad；region：每个基因区一条）
   --pseudo-pad INT   伪染色体首尾 N 长度（默认 1000）
@@ -1308,6 +1352,35 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Par
                 cfg.local_max_branch = v
                     .parse()
                     .map_err(|_| ParseError(format!("--local-max-branch 需要整数: {v}")))?;
+            }
+            "--polish-reads" => cfg.polish_reads = true,
+            "--polish-aligner" => cfg.polish_aligner = next_val("--polish-aligner")?,
+            "--minimap2-bin" => cfg.minimap2_bin = next_val("--minimap2-bin")?,
+            "--minibwa-bin" => cfg.minibwa_bin = next_val("--minibwa-bin")?,
+            "--samtools-bin" => cfg.samtools_bin = next_val("--samtools-bin")?,
+            "--polish-min-mq" => {
+                let v = next_val("--polish-min-mq")?;
+                cfg.polish_min_mq = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--polish-min-mq 需要非负整数: {v}")))?;
+            }
+            "--polish-min-depth" => {
+                let v = next_val("--polish-min-depth")?;
+                cfg.polish_min_depth = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--polish-min-depth 需要正整数: {v}")))?;
+            }
+            "--polish-call-fract" => {
+                let v = next_val("--polish-call-fract")?;
+                cfg.polish_call_fract = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--polish-call-fract 需要数值: {v}")))?;
+            }
+            "--polish-threads" => {
+                let v = next_val("--polish-threads")?;
+                cfg.polish_threads = v
+                    .parse()
+                    .map_err(|_| ParseError(format!("--polish-threads 需要非负整数: {v}")))?;
             }
             "--protein-k" => {
                 let v = next_val("--protein-k")?;
@@ -2455,6 +2528,32 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
     if cfg.local_max_branch == 0 {
         return Err(ParseError("--local-max-branch 必须 ≥1".into()));
     }
+    if cfg.polish_aligner != "minimap2" && cfg.polish_aligner != "minibwa" {
+        return Err(ParseError(format!(
+            "--polish-aligner 取 minimap2|minibwa: {}",
+            cfg.polish_aligner
+        )));
+    }
+    if cfg.polish_min_mq > 255 {
+        return Err(ParseError("--polish-min-mq 必须在 [0,255]".into()));
+    }
+    if cfg.polish_min_depth == 0 {
+        return Err(ParseError("--polish-min-depth 必须 ≥1".into()));
+    }
+    if !(cfg.polish_call_fract > 0.0 && cfg.polish_call_fract <= 1.0) {
+        return Err(ParseError("--polish-call-fract 必须在 (0,1]".into()));
+    }
+    if cfg.polish_reads && (cfg.reference.is_none() || cfg.gff.is_none()) {
+        return Err(ParseError(
+            "--polish-reads 须配 --ref 与 --gff：polishing 的输入是参考引导生成的 target_pseudo.fa"
+                .into(),
+        ));
+    }
+    if cfg.polish_reads && !cfg.species.is_empty() {
+        return Err(ParseError(
+            "--polish-reads 仅支持单参考 assembly；pan 多画布请逐参考运行".into(),
+        ));
+    }
     if cfg.pseudo_pad > 1_000_000 {
         return Err(ParseError("--pseudo-pad 不能超过 1,000,000".into()));
     }
@@ -2523,24 +2622,30 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
         ));
     }
     let has_reads = !cfg.left.is_empty() || !cfg.single.is_empty();
+    if cfg.polish_reads && !has_reads {
+        return Err(ParseError(
+            "--polish-reads 需要 reads（--left/--right 或 --single）".into(),
+        ));
+    }
     if cfg.contigs.is_some()
         && !has_reads
         && (cfg.fill_gaps_explicit
             || cfg.local_assemble_explicit
             || cfg.ploidy_read_ref
-            || cfg.ploidy_read_phase)
+            || cfg.ploidy_read_phase
+            || cfg.polish_reads)
     {
         return Err(ParseError(
-            "--contigs 模式下 --fill-gaps/--local-assemble/--ploidy-read-* 需要 reads（--left/--single）"
+            "--contigs 模式下 --fill-gaps/--local-assemble/--ploidy-read-*/--polish-reads 需要 reads（--left/--single）"
                 .into(),
         ));
     }
     if cfg.contigs.is_some()
         && !(cfg.left.is_empty() && cfg.right.is_empty() && cfg.single.is_empty())
-        && !(cfg.fill_gaps_explicit || cfg.local_assemble_explicit)
+        && !(cfg.fill_gaps_explicit || cfg.local_assemble_explicit || cfg.polish_reads)
     {
         return Err(ParseError(
-            "--contigs 不能与 --left/--right/--single 同时使用（--fill-gaps/--local-assemble 补洞除外）"
+            "--contigs 不能与 --left/--right/--single 同时使用（--fill-gaps/--local-assemble/--polish-reads 需要 reads 的步骤除外）"
                 .into(),
         ));
     }
@@ -2677,6 +2782,79 @@ mod tests {
             "r.fq",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn polish_reads_flags_and_dependencies() {
+        let base = parse(&[
+            "--left", "a.fq", "--right", "b.fq", "--ref", "r.fa", "--gff", "g.gff",
+        ])
+        .unwrap();
+        assert!(!base.polish_reads);
+        assert_eq!(base.polish_aligner, "minibwa");
+        assert_eq!(base.minimap2_bin, "minimap2");
+        assert_eq!(base.minibwa_bin, "minibwa");
+        assert_eq!(base.samtools_bin, "samtools");
+        assert_eq!(base.polish_min_mq, 20);
+        assert_eq!(base.polish_min_depth, 1);
+        assert!((base.polish_call_fract - 0.75).abs() < 1e-12);
+        assert_eq!(base.polish_threads, 0);
+
+        let c = parse(&[
+            "--left", "a.fq", "--right", "b.fq", "--ref", "r.fa", "--gff", "g.gff",
+            "--polish-reads", "--polish-aligner", "minibwa",
+            "--minimap2-bin", "/opt/mm2", "--minibwa-bin", "/opt/mb",
+            "--samtools-bin", "/opt/st",
+            "--polish-min-mq", "30", "--polish-min-depth", "2",
+            "--polish-call-fract", "0.6", "--polish-threads", "8",
+        ])
+        .unwrap();
+        assert!(c.polish_reads);
+        assert_eq!(c.polish_aligner, "minibwa");
+        assert_eq!(c.minimap2_bin, "/opt/mm2");
+        assert_eq!(c.minibwa_bin, "/opt/mb");
+        assert_eq!(c.samtools_bin, "/opt/st");
+        assert_eq!(c.polish_min_mq, 30);
+        assert_eq!(c.polish_min_depth, 2);
+        assert!((c.polish_call_fract - 0.6).abs() < 1e-12);
+        assert_eq!(c.polish_threads, 8);
+
+        // 缺参考/注释、缺 reads、或参数越界均报错。
+        assert!(parse(&[
+            "--left", "a.fq", "--right", "b.fq", "--ref", "r.fa", "--polish-reads",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--contigs", "c.fa", "--ref", "r.fa", "--gff", "g.gff", "--polish-reads",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--left", "a.fq", "--right", "b.fq", "--ref", "r.fa", "--gff", "g.gff",
+            "--polish-reads", "--polish-min-depth", "0",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--left", "a.fq", "--right", "b.fq", "--ref", "r.fa", "--gff", "g.gff",
+            "--polish-reads", "--polish-call-fract", "0",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--left", "a.fq", "--right", "b.fq", "--ref", "r.fa", "--gff", "g.gff",
+            "--polish-reads", "--polish-aligner", "wfmash",
+        ])
+        .is_err());
+        // 多参考 pan 不是该步骤的目标。
+        assert!(parse(&[
+            "--species", "A=a.fa:a.gff", "--species", "B=b.fa:b.gff",
+            "--pan-loci", "l.tsv", "r.fq", "--polish-reads",
+        ])
+        .is_err());
+        // --contigs + reads 时显式 --polish-reads 被允许。
+        assert!(parse(&[
+            "--contigs", "c.fa", "--left", "a.fq", "--right", "b.fq",
+            "--ref", "r.fa", "--gff", "g.gff", "--polish-reads",
+        ])
+        .is_ok());
     }
 
     #[test]

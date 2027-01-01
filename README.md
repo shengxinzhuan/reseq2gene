@@ -103,6 +103,17 @@ Angiosperms353 的 353 个低拷贝核标记用于系统发育；`reseq2gene` �
 [docs/assembly.md](docs/assembly.md)。注：不同样本的参考本身重复拷贝（BUSCO D）
 比例不同，读面板结果时建议将 C 与 S 一起核对。
 
+另提供 **opt-in 备选后处理 `--polish-reads`**（默认关闭，多数样本不需要）：
+把 `target_pseudo.fa` 重新比对真实 reads 并用 samtools consensus 修正残留
+SNP/小 indel，额外输出独立的 `out.target_predict.fa`（不改原坐标契约）。推荐
+只在默认流程蛋白 BUSCO 仍偏低、组装高度碎片化/高重复（如多倍化/WGD）样本上
+作为兜底尝试；默认比对器 `minibwa`（可 `--polish-aligner minimap2`）。在高度
+碎片化/多倍化的匿名 30× 难样本上，默认流程蛋白 BUSCO C 86.4% → polishing 后
+minimap2 91.6% / minibwa 91.0%，端到端耗时 minibwa 约 35 分钟（minimap2 约 48
+分钟）。外部依赖不进入主环境，见 `environment-polish.yml`（`conda env create -f
+environment-polish.yml`，再 `PATH=$CONDA_PREFIX/envs/reseq2gene-polish/bin:$PATH
+reseq2gene assembly ... --polish-reads`）与 [docs/assembly.md](docs/assembly.md)。
+
 ## 安装与快速开始
 
 依赖版本由 `environment.yml` 与 `Cargo.lock` 固定：
@@ -189,6 +200,7 @@ reseq2gene predict out --ref-gff near_species.gff3
 | 多倍体位点召回 | `--ploidy` 按声明的倍性在特定位点召回多条等位拷贝并给出剂量；默认基因级（每个基因一个 locus，`--ploidy-regions` 回旧区域级）+ 默认参考同源池考据（`--no-ploidy-ref-allele` 关闭），默认输出每对差异最大的一对（sub1/sub2），`--ploidy-all` 写全量等位序列；多画布另有 opt-in `--ploidy-pan` 跨画布联合诊断 | 可选 | [docs/ploidy.md](docs/ploidy.md) |
 | 拼接收纳引擎 | miniprot 剪接比对通道；属内高分歧、多外显子基因的主要收纳来源 | 默认开启，`--no-spliced` 关闭 | [docs/spliced.md](docs/spliced.md) |
 | predict | 在样本数据上自训练 Augustus 模型并预测基因结构，附 gffcompare 评估 | 可选第二步，非默认推荐 | [docs/predict.md](docs/predict.md) |
+| read-backed polishing（备选） | `--polish-reads`：reads 重新比对 + 共识修正残留 SNP/小 indel，额外输出 `target_predict.fa` | 可选/备选，默认关闭 | [docs/assembly.md](docs/assembly.md) |
 | 实测与性能 | dup、泛基因组、属内收纳 A/B 实测；运行时间与内存 | — | [docs/bench.md](docs/bench.md) |
 | 方法学取舍 | 文献依据、判据来源、暂缓方案与重启条件 | — | [docs/references.md](docs/references.md) |
 | 开发 | 测试与静态检查 | — | [docs/dev.md](docs/dev.md) |

@@ -44,6 +44,7 @@ reseq2gene assembly \
 | `out.target_summary.json` | 区域数、覆盖度以及 dna/protein 来源的统计 |
 | `out.target_pseudo.fa` | 伪染色体：按参考坐标填入样本序列，其余为 N，首尾各 1000 N |
 | `out.target_pseudo.gff3` | 参考基因在伪染色体上的坐标与状态 |
+| `out.target_predict.fa` | 可选（`--polish-reads`）：reads 重新比对并共识修正后的预测用 FASTA（含 SNP/小 indel 修正，不能与 `target_pseudo.gff3` 直接按坐标配对） |
 | `out.target_gene_manifest.tsv` | 每个基因一行：状态、覆盖度、一致性、来源 |
 | `out.target_purged.fa` | 被清理的等位/冗余 contig（每个 locus 的 alt） |
 | `out.target_alleles.tsv` | 等位组明细（primary/alt、一致性、重叠） |
@@ -91,6 +92,15 @@ reseq2gene assembly \
 | `--fill-ref-bait` | 仅配 `--fill-self-anchor`：自锚定没命中时再用参考 region k-mer 定位 reads（只借坐标，不写参考碱基） |
 | `--indel-aware-paint` | DNA placement 按唯一锚点 offset 分段投影：contig 内有 indel 时在断点拆成多个 colinear 块，避免尾部整体错位及相邻 contig 拼接产生人工重复/缺失；对 ANNEVO/蛋白交付的提升显著，**默认开启**；用 `--no-indel-aware-paint` 回退旧投影 |
 | `--local-assemble` | 在区域内做局部组装，填补剩余的长缺口（**单参考 assembly 默认开启**；pan 画布需显式 `--local-assemble`；`--no-local-assemble` 关闭） |
+| `--polish-reads` | **备选推荐（opt-in，默认关闭；多数样本不需要）**：把 `target_pseudo.fa` 重新比对回真实 reads，用 `samtools consensus` 修正投影/补洞残留的 SNP 与小 indel，额外输出 `out.target_predict.fa`；建议只在默认流程蛋白 BUSCO 仍偏低、组装高度碎片化/高重复样本上尝试。需要外部可选依赖比对器（默认 `minibwa`，可切 `minimap2`）与 `samtools`（含 consensus 子命令），可建 `environment-polish.yml` 独立环境。原 `target_pseudo.fa` / `target_pseudo.gff3` 坐标契约保持不变 |
+| `--polish-aligner S` | `--polish-reads` 短读比对器：`minibwa`（默认，全量大规模短读更快，需先建 BWT 索引）或 `minimap2`（内存索引快、蛋白 BUSCO 略高） |
+| `--minimap2-bin P` | `--polish-reads` 的 minimap2 可执行文件（默认查 PATH） |
+| `--minibwa-bin P` | `--polish-reads --polish-aligner minibwa` 的 minibwa 可执行文件（默认查 PATH） |
+| `--samtools-bin P` | `--polish-reads` 的 samtools 可执行文件（默认查 PATH） |
+| `--polish-min-mq INT` | polishing 共识最低比对质量，默认 20 |
+| `--polish-min-depth INT` | polishing 共识最低深度，默认 1 |
+| `--polish-call-fract F` | polishing 共识主碱基占比阈值，默认 0.75 |
+| `--polish-threads INT` | polishing 线程数，默认 0 = 跟随 `--cpu` |
 | `--pseudo-mode chrom\|region` | 伪染色体的组织方式（默认 chrom，坐标 = 参考坐标 + pad） |
 | `--pseudo-pad INT` | 伪染色体首尾的 N 长度，默认 1000 |
 | `--alt-pseudo` | 额外输出第二套等位伪染色体 |
@@ -102,3 +112,15 @@ reseq2gene assembly \
 
 `--contigs FASTA` 可以跳过 contig 的重新构建，直接载入已有的 `out.contigs.fa`
 重跑基因区提取；`--links TSV` 用于恢复双端（PE）连接信息。
+
+`--polish-reads` 是**备选的后处理步骤，默认不开启**，多数样本在默认流程下无需
+它；推荐用于默认流程之后蛋白 BUSCO 仍偏低、组装高度碎片化或高重复（如多倍化/
+WGD）的样本，作为进一步兜底尝试。它只写独立的 `out.target_predict.fa`，不修改
+`out.target_pseudo.fa` 或 `out.target_pseudo.gff3`（reads 共识中的 indel 会改变
+序列长度，参考坐标契约不再成立）。`out.target_predict.fa` 面向 ANNEVO 等从头
+预测器；`samtools consensus` 未输出的记录（例如无 reads 覆盖或全 N 的 contig）
+会按原顺序原样补回，header 的 `length=` 字段同步更新；中间 BAM/排序文件写在
+`out.target_pseudo.fa.polish_work/` 并在结束后自动清理（不会写入 `/tmp`）。
+`--polish-aligner minibwa` 会在同一工作目录内临时构建 BWT 索引后映射，索引随
+工作目录一起清理。外部依赖不进入主环境，见 `environment-polish.yml`；当前仅
+支持单参考 assembly（不用于多参考 pan 画布）。

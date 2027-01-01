@@ -14,6 +14,7 @@ use reseq_common::timer::vm_field_kb;
 use reseq_graph::builder::{build_unitigs, SolidView};
 use reseq_graph::cleanup::{cleanup, cleanup_with_ledger, CleanupParams, Graveyard};
 use reseq_graph::output;
+use reseq_graph::polish;
 use reseq_graph::protein;
 use reseq_graph::scaffold::{
     scaffold_contigs, scaffold_from_pair_source, ScaffoldLink, ScaffoldParams, ScaffoldStats,
@@ -283,6 +284,7 @@ struct Artifacts {
     target_summary: PathBuf,
     target_pseudo: PathBuf,
     target_pseudo_gff: PathBuf,
+    target_predict: PathBuf,
     target_purged: PathBuf,
     target_alleles: PathBuf,
     target_het: PathBuf,
@@ -329,6 +331,7 @@ fn artifact_paths(output: &Path) -> std::io::Result<Artifacts> {
             target_summary: PathBuf::from(format!("{}.target_summary.json", base.display())),
             target_pseudo: PathBuf::from(format!("{}.target_pseudo.fa", base.display())),
             target_pseudo_gff: PathBuf::from(format!("{}.target_pseudo.gff3", base.display())),
+            target_predict: PathBuf::from(format!("{}.target_predict.fa", base.display())),
             target_purged: PathBuf::from(format!("{}.target_purged.fa", base.display())),
             target_alleles: PathBuf::from(format!("{}.target_alleles.tsv", base.display())),
             target_het: PathBuf::from(format!("{}.target_het.tsv", base.display())),
@@ -373,6 +376,7 @@ fn artifact_paths(output: &Path) -> std::io::Result<Artifacts> {
             target_summary: PathBuf::from(format!("{s}.target_summary.json")),
             target_pseudo: PathBuf::from(format!("{s}.target_pseudo.fa")),
             target_pseudo_gff: PathBuf::from(format!("{s}.target_pseudo.gff3")),
+            target_predict: PathBuf::from(format!("{s}.target_predict.fa")),
             target_purged: PathBuf::from(format!("{s}.target_purged.fa")),
             target_alleles: PathBuf::from(format!("{s}.target_alleles.tsv")),
             target_het: PathBuf::from(format!("{s}.target_het.tsv")),
@@ -2005,6 +2009,63 @@ fn write_target_artifacts(
         eprintln!("[reseq2gene] → {}", art.target_pseudo_alt.display());
         eprintln!("[reseq2gene] → {}", art.target_pseudo_alt_gff.display());
     }
+    if cfg.polish_reads {
+        if !cfg.species.is_empty() {
+            return Err(
+                "--polish-reads 仅支持单参考 assembly；pan 多画布请逐参考运行".into(),
+            );
+        }
+        let threads = if cfg.polish_threads == 0 {
+            cfg.cpu.max(1)
+        } else {
+            cfg.polish_threads.max(1)
+        };
+        let aligner = polish::PolishAligner::parse(&cfg.polish_aligner).ok_or_else(|| {
+            format!(
+                "--polish-aligner 取 minimap2|minibwa: {}",
+                cfg.polish_aligner
+            )
+        })?;
+        let pp = polish::PolishParams {
+            aligner,
+            minimap2_bin: cfg.minimap2_bin.clone(),
+            minibwa_bin: cfg.minibwa_bin.clone(),
+            samtools_bin: cfg.samtools_bin.clone(),
+            threads,
+            min_mq: cfg.polish_min_mq,
+            min_depth: cfg.polish_min_depth,
+            call_fract: cfg.polish_call_fract,
+        };
+        let work = PathBuf::from(format!("{}.polish_work", art.target_pseudo.display()));
+        eprintln!(
+            "[reseq2gene] read polishing: {} 比对 reads → samtools consensus (threads={}, minMQ={}, minDepth={}, callFract={})",
+            aligner.as_str(),
+            threads,
+            pp.min_mq,
+            pp.min_depth,
+            pp.call_fract
+        );
+        let st = polish::polish_with_reads(
+            &art.target_pseudo,
+            &cfg.left,
+            &cfg.right,
+            &cfg.single,
+            &art.target_predict,
+            &work,
+            &pp,
+        )?;
+        eprintln!(
+            "[reseq2gene] read polishing: records={} (polished={} restored={}) bp {}→{} N {}→{}",
+            st.input_records,
+            st.polished_records,
+            st.restored_records,
+            st.input_bp,
+            st.output_bp,
+            st.input_n,
+            st.output_n
+        );
+        eprintln!("[reseq2gene] → {}", art.target_predict.display());
+    }
     Ok(())
 }
 
@@ -3024,6 +3085,22 @@ fn run_assembly(cfg: Config) -> Result<(), Box<dyn Error>> {
     // 炸（默认路径不许让用户跑完 40 分钟组装才告知引擎缺失；硬报错不降级）。
     if !cfg.no_spliced && (cfg.gff.is_some() || !cfg.species.is_empty() || cfg.pan_loci.is_some()) {
         spliced::resolve_miniprot(&cfg.miniprot_bin)?;
+    }
+    // --polish-reads 的外部可选依赖（minimap2/samtools consensus）同样在重活
+    // 之前预检，缺工具立即报错，避免跑完组装才失败。
+    if cfg.polish_reads {
+        let aligner = polish::PolishAligner::parse(&cfg.polish_aligner).ok_or_else(|| {
+            format!(
+                "--polish-aligner 取 minimap2|minibwa: {}",
+                cfg.polish_aligner
+            )
+        })?;
+        polish::check_tools(
+            aligner,
+            &cfg.minimap2_bin,
+            &cfg.minibwa_bin,
+            &cfg.samtools_bin,
+        )?;
     }
 
     // ---- 1-6. 计数 → unitig → 清理 → scaffolding（或 --contigs 直接载入） ----

@@ -16,6 +16,7 @@ pub mod panploidy;
 pub mod panorth;
 pub mod phase;
 pub mod ploidy;
+pub mod polish;
 pub mod protein;
 pub mod scaffold;
 pub mod spliced;

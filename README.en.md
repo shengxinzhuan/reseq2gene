@@ -133,6 +133,20 @@ downstream ANNEVO → `gffread -M -y` → BUSCO protein protocol unchanged
 Note that reference samples differ in their natural BUSCO duplication (D)
 fraction, so panel results are best read with C and S together.
 
+An **opt-in fallback post-process `--polish-reads`** is also available (off by
+default; most samples do not need it): it realigns `target_pseudo.fa` to real
+reads and fixes residual SNPs/small indels with samtools consensus, writing a
+separate `out.target_predict.fa` (the original coordinate contract is
+unchanged). Use it only as a fallback when default-flow protein BUSCO remains
+low or for highly fragmented/repetitive assemblies such as polyploids/WGD. The
+default aligner is `minibwa` (`--polish-aligner minimap2` switches back). On an
+anonymous 30× highly fragmented/polyploid hard sample, protein BUSCO C went
+from 86.4% to 91.6% (minimap2) / 91.0% (minibwa), with end-to-end polishing
+about 35 min for minibwa (vs 48 min for minimap2). External dependencies are
+kept out of the main environment in `environment-polish.yml` (`conda env create
+-f environment-polish.yml`, then `PATH=$CONDA_PREFIX/envs/reseq2gene-polish/bin:$PATH
+reseq2gene assembly ... --polish-reads`); see [docs/en/assembly.md](docs/en/assembly.md).
+
 ## Installation and quick start
 
 Dependency versions are pinned by `environment.yml` and `Cargo.lock`:
@@ -228,6 +242,7 @@ paired one-to-one with the English mirror.
 | Polyploid locus recall | `--ploidy` recalls multiple allele copies at a locus according to the declared ploidy and reports dosages; gene-level by default (one locus per gene, `--ploidy-regions` restores the legacy region-level view) plus reference homolog-pool accounting (disable with `--no-ploidy-ref-allele`), outputs the most divergent pair per locus (sub1/sub2), with `--ploidy-all` for full allele sequences; multi-canvas opt-in `--ploidy-pan` adds cross-canvas joint recall | optional | [docs/en/ploidy.md](docs/en/ploidy.md) |
 | Spliced acceptance | miniprot spliced-alignment channel; the main rescue route under within-genus divergence and for multi-exon genes | on by default (`--no-spliced` turns it off) | [docs/en/spliced.md](docs/en/spliced.md) |
 | predict | sample-specific Augustus self-training and prediction, with gffcompare evaluation | optional step 2, not the default advice | [docs/en/predict.md](docs/en/predict.md) |
+| Read-backed polishing (fallback) | `--polish-reads`: realign reads + consensus fix residual SNPs/small indels, extra `target_predict.fa` output | Optional/fallback, off by default | [docs/en/assembly.md](docs/en/assembly.md) |
 | Benchmarks & performance | dup, pangenome and within-genus acceptance A/B measurements; wall time and memory | — | [docs/en/bench.md](docs/en/bench.md) |
 | Methods & trade-offs | literature basis, criteria sources, deferred channels and restart conditions | — | [docs/references.md](docs/references.md) (Chinese) |
 | Development | tests and lints | — | [docs/en/dev.md](docs/en/dev.md) |
@@ -276,6 +291,7 @@ scripts/predict_genes.py   Augustus conservative training-set selection, trainin
 scripts/eval_prediction.py gffcompare evaluation of predicted GFF vs reference annotation
 environment.yml            full environment (Rust 1.96 + Python + miniprot + Augustus + gffread + gffcompare)
 environment.predict.yml    lean prediction environment (no Rust)
+environment-polish.yml     optional read-backed polishing environment (minibwa/minimap2/samtools)
 scripts/install.sh         conda env create + cargo build --locked + install into the env's bin/
 work/                      benchmark data and outputs (not tracked)
 ```

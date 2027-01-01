@@ -1,0 +1,15 @@
+# read-backed polishing（--polish-reads，备选后处理）的可选环境
+# 主环境 reseq2gene 不包含比对器与 samtools；多数样本不需要 polishing，
+# 只在默认流程蛋白 BUSCO 仍偏低、组装高度碎片化/高重复样本上按需启用。
+# 创建：conda env create -f environment-polish.yml
+# 使用：PATH=$CONDA_PREFIX/envs/reseq2gene-polish/bin:$PATH reseq2gene assembly ... --polish-reads
+# 或显式指定 --minibwa-bin / --minimap2-bin / --samtools-bin
+name: reseq2gene-polish
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  # 默认比对器 minibwa；--polish-aligner minimap2 可切回旧比对器
+  - minibwa=0.6
+  - minimap2=2.31
+  - samtools=1.25
