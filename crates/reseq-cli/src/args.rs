@@ -2359,9 +2359,10 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
                 .into(),
         ));
     }
-    if cfg.fill_self_anchor && !cfg.fill_gaps {
+    if cfg.fill_self_anchor && !cfg.run_fill_gaps() {
         return Err(ParseError(
-            "--fill-self-anchor 须配 --fill-gaps：自锚定是补洞阶段的锚定来源选项".into(),
+            "--fill-self-anchor 须配 --fill-gaps：自锚定是补洞阶段的锚定来源选项（pan 画布须显式给 --fill-gaps）"
+                .into(),
         ));
     }
     if cfg.fill_self_anchor && cfg.phase {
@@ -2374,9 +2375,9 @@ fn validate(cfg: &Config) -> Result<(), ParseError> {
             "--fill-ref-bait 须配 --fill-self-anchor：它是自锚定无命中时的回退开关".into(),
         ));
     }
-    if cfg.ploidy_read_ref && !cfg.fill_gaps {
+    if cfg.ploidy_read_ref && !cfg.run_fill_gaps() {
         return Err(ParseError(
-            "--ploidy-read-ref 须配 --fill-gaps：复用补洞阶段的锚定 reads 逐列 pileup，未开补洞没有 read 列计数"
+            "--ploidy-read-ref 须配 --fill-gaps：复用补洞阶段的锚定 reads 逐列 pileup，未开补洞没有 read 列计数（pan 画布须显式给 --fill-gaps）"
                 .into(),
         ));
     }
@@ -2782,6 +2783,84 @@ mod tests {
             "r.fq",
         ])
         .is_err());
+        // pan 画布 fill 默认关：依赖 fill 的 companion 旗标必须配显式 --fill-gaps。
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+            "--fill-self-anchor",
+            "r.fq",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+            "--fill-gaps",
+            "--fill-self-anchor",
+            "r.fq",
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+            "--ploidy",
+            "4",
+            "--ploidy-read-ref",
+            "r.fq",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+            "--ploidy",
+            "4",
+            "--fill-gaps",
+            "--ploidy-read-ref",
+            "r.fq",
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+            "--ploidy",
+            "4",
+            "--ploidy-read-phase",
+            "r.fq",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--species",
+            "A=a.fa:a.gff",
+            "--species",
+            "B=b.fa:b.gff",
+            "--pan-loci",
+            "l.tsv",
+            "--ploidy",
+            "4",
+            "--local-assemble",
+            "--ploidy-read-phase",
+            "r.fq",
+        ])
+        .is_ok());
     }
 
     #[test]
